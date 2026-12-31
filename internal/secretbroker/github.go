@@ -596,6 +596,9 @@ func (b *Broker) githubAllowedIn(ctx context.Context, q querier, rt root, repo s
 		}
 		return nil
 	}
+	if rt.Owner.ShellID != "" {
+		return b.shellGitHub(ctx, q, rt, repo)
+	}
 	if rt.Owner.RunID != "" {
 		var own string
 		if err := q.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,

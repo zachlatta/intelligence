@@ -4,6 +4,7 @@
 //	intelligence host       run on a host: stream its Paseo daemon and its plans' usage to the server, run the server's commands, and stay on its version
 //	intelligence probe      run as root on a Linux host: the eBPF probe that charges each agent's CPU and OOM kills
 //	intelligence workflow   move a workflow run, from its agents on a host (intelligence workflow -h)
+//	intelligence shell      open a shell in an idle V2 container on this host, with the agents ready in it (intelligence shell -h)
 //	intelligence sql        read any Intelligence state with read-only SQL, with this host's key (intelligence sql -h)
 //	intelligence schema     list the tables and views to query; intelligence describe <name>: one's columns
 //	intelligence readme     print the SQL guide: where things live and example queries
@@ -116,6 +117,9 @@ func main() {
 	case "ssh":
 		// one SSH session to a granted target, through the gateway, inside a V2 run's container
 		os.Exit(sshaccess.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+	case "shell":
+		// a person's shell in a V2 container of its own, gone when it ends
+		os.Exit(runShell(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, nil))
 	case "runner":
 		// a V2 run container's command: prepare the checkout, run its Paseo daemon, checkpoint
 		os.Exit(runner.Main(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
@@ -171,7 +175,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, bot-guard, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, clean-transcripts, vapid-keys, release-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, shell, runner, workflow, agent-token, bot, bot-guard, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, clean-transcripts, vapid-keys, release-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

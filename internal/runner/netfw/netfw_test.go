@@ -503,6 +503,27 @@ func TestReconcileRewiresLiveNetworksAndDropsOrphanRules(t *testing.T) {
 	}
 }
 
+// Another process may make a run's network, then its rules, while this one reconciles: they stay.
+func TestReconcileKeepsRulesMadeMeanwhile(t *testing.T) {
+	n, _ := NamesFor(testRun)
+	listed := false
+	f := &fakeRunner{respond: func(c call) ([]byte, error) {
+		switch {
+		case c.name == "docker" && c.args[1] == "ls":
+			listed = true // it is made just after
+		case c.name == "nft" && slices.Contains(c.args, "list") && listed:
+			return json.Marshal(map[string]any{"nftables": []map[string]any{{"chain": map[string]any{"family": "inet", "table": Table, "name": n.ForwardChain}}}})
+		case c.name == "nft" && slices.Contains(c.args, "list"):
+			return []byte(`{"nftables":[]}`), nil
+		}
+		return nil, nil
+	}}
+	rep, err := (&Manager{Runner: f}).Reconcile(context.Background())
+	if err != nil || len(rep.Removed) != 0 {
+		t.Fatalf("report = %+v (%v)", rep, err)
+	}
+}
+
 func TestReconcileWithNoTableYetInstallsTheBase(t *testing.T) {
 	f := &fakeRunner{respond: func(c call) ([]byte, error) {
 		if c.name == "nft" && slices.Contains(c.args, "list") {

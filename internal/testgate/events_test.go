@@ -123,7 +123,7 @@ func TestBotGateDockerEvidence(t *testing.T) {
 	f.write("internal/runner/bot_gate.go", "changed")
 	c := f.host(runner, gates)[1]
 	const name = "TestBotGateOnDocker"
-	other := event("web", "TestBotTranscriptOnDocker", "pass", "") + event("web", "TestRunTranscriptOnDocker", "pass", "")
+	other := event("web", "TestBotTranscriptOnDocker", "pass", "") + event("web", "TestRunTranscriptOnDocker", "pass", "") + event("web", "TestShellOnDocker", "pass", "")
 	if err := c.verify(strings.NewReader(other+event("web", name, "pass", "")), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}

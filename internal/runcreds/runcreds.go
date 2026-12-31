@@ -64,13 +64,14 @@ var (
 )
 
 // Owner is what a root credential belongs to: one workflow run, one turn of a container bot
-// (README, Bots: V2 container turns), one container merge train, or one routine gate of a container
-// bot (GateID: its bot_gate_run command's id). Exactly one is set.
+// (README, Bots: V2 container turns), one container merge train, one routine gate of a container
+// bot (GateID: its bot_gate_run command's id), or one shell session (shell_sessions). Exactly one is set.
 type Owner struct {
 	RunID     string
 	BotTurnID string
 	TrainID   string
 	GateID    string
+	ShellID   string
 }
 
 func (o Owner) valid() bool {
@@ -87,6 +88,9 @@ func (o Owner) valid() bool {
 	if o.GateID != "" {
 		n++
 	}
+	if o.ShellID != "" {
+		n++
+	}
 	return n == 1
 }
 
@@ -101,6 +105,8 @@ func (o Owner) ok() bool {
 		return isUUID(o.TrainID)
 	case o.GateID != "":
 		return isUUID(o.GateID)
+	case o.ShellID != "":
+		return isUUID(o.ShellID)
 	default:
 		return false
 	}
@@ -115,6 +121,8 @@ func (o Owner) column() (string, string) {
 		return "train_id", o.TrainID
 	case o.GateID != "":
 		return "gate_command_id", o.GateID
+	case o.ShellID != "":
+		return "shell_id", o.ShellID
 	default:
 		return "run_id", o.RunID
 	}
@@ -302,6 +310,21 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 			if gateBot, err = placedGate(ctx, tx, r.AccountID, r.Host, owner); err != nil {
 				return err
 			}
+		} else if col == "shell_id" {
+			var ended bool
+			// Locking the session serializes mints for it.
+			err := tx.QueryRow(ctx, `SELECT host, ended_at IS NOT NULL FROM shell_sessions WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
+				owner, r.AccountID).Scan(&host, &ended)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				return ErrNotFound
+			case err != nil:
+				return err
+			case host != r.Host:
+				return ErrNotPlaced
+			case ended:
+				return ErrEnded
+			}
 		} else if col == "train_id" {
 			var state string
 			// Locking the merge train serializes mints for it.
@@ -380,12 +403,12 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		cred = Credential{AccountID: r.AccountID, Owner: r.Owner, Host: r.Host, ContainerID: r.ContainerID,
 			Generation: r.Generation, Scopes: scopes, CreatedAt: now, HardExpiresAt: now.Add(ttl), IdleTimeout: idle}
 		if err := tx.QueryRow(ctx, `INSERT INTO run_credentials
-			(account_id, run_id, bot_turn_id, train_id, gate_command_id, gate_bot_id, host, container_id, generation, token_hash, scopes,
+			(account_id, run_id, bot_turn_id, train_id, gate_command_id, gate_bot_id, shell_id, host, container_id, generation, token_hash, scopes,
 			 created_at, last_used_at, idle_timeout, hard_expires_at)
-			VALUES ($1, nullif($2, '')::uuid, nullif($11, '')::uuid, nullif($12, '')::uuid, nullif($13, '')::uuid, $14::uuid, $3, $4, $5, $6, $7, $8, $8, $9, $10)
+			VALUES ($1, nullif($2, '')::uuid, nullif($11, '')::uuid, nullif($12, '')::uuid, nullif($13, '')::uuid, $14::uuid, nullif($15, '')::uuid, $3, $4, $5, $6, $7, $8, $8, $9, $10)
 			RETURNING id::text`,
 			r.AccountID, r.Owner.RunID, r.Host, r.ContainerID, r.Generation, hash, scopes,
-			now, idle, cred.HardExpiresAt, r.Owner.BotTurnID, r.Owner.TrainID, r.Owner.GateID, gateBot).Scan(&cred.ID); err != nil {
+			now, idle, cred.HardExpiresAt, r.Owner.BotTurnID, r.Owner.TrainID, r.Owner.GateID, gateBot, r.Owner.ShellID).Scan(&cred.ID); err != nil {
 			return err
 		}
 		return audit(ctx, tx, r.AccountID, "mint", r.Owner.RunID, cred.ID, "", r.Host, r.ContainerID, "", "run credential")
@@ -433,10 +456,10 @@ func (s *Store) Authenticate(ctx context.Context, tok string, b Binding) (Creden
 		revoked, suspended bool
 	)
 	err := s.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''), coalesce(train_id::text, ''),
-			coalesce(gate_command_id::text, ''), host, container_id, generation, scopes, created_at, hard_expires_at, idle_timeout,
+			coalesce(gate_command_id::text, ''), coalesce(shell_id::text, ''), host, container_id, generation, scopes, created_at, hard_expires_at, idle_timeout,
 			coalesce(last_used_at, created_at), revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE token_hash = $1`, hash).
-		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.BotTurnID, &c.Owner.TrainID, &c.Owner.GateID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
+		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.BotTurnID, &c.Owner.TrainID, &c.Owner.GateID, &c.Owner.ShellID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
 			&c.CreatedAt, &c.HardExpiresAt, &c.IdleTimeout, &lastUsed, &revoked, &suspended)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -600,12 +623,16 @@ func (s *Store) Run(ctx context.Context, every time.Duration, logf func(format s
 	}
 }
 
+// shellRoutes are the secret-injection routes a shell session's gateway token may have.
+var shellRoutes = []string{"git", "pdw", "secrets"}
+
 // MintGateway derives an igt_ from the root presented with b. It is bound to the root's host,
 // expires no later than the root, and is revoked with it. Its token cap covers the whole run: the
 // one asked for, else the larger of the Store's default and three times the median tokens of the
 // workflow's succeeded runs (once it has three: workflow_token_baselines), so a workflow's history
 // never lowers it below the default. A run whose gateway access was revoked (RevokeRunGateway)
-// gets no token. A routine gate's root derives one for PDW alone.
+// gets no token. A routine gate's root derives one for PDW alone, and a shell's none to push, land or
+// open SSH with (shellRoutes).
 func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
@@ -616,6 +643,9 @@ func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec Gat
 		return Secret{}, Gateway{}, err
 	}
 	if root.Owner.GateID != "" && (len(spec.Providers) > 0 || !slices.Equal(spec.Routes, []string{"pdw"})) {
+		return Secret{}, Gateway{}, ErrBadRequest
+	}
+	if root.Owner.ShellID != "" && slices.ContainsFunc(spec.Routes, func(r string) bool { return !slices.Contains(shellRoutes, r) }) {
 		return Secret{}, Gateway{}, ErrBadRequest
 	}
 	now := s.now()

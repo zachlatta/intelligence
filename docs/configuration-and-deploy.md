@@ -367,6 +367,9 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_RUNNER`: `on` lets this host run V2 run containers (Run containers (V2), above: the
   `run_container_*` commands); default `off`, and the host refuses them. It needs Docker and nft,
   and a Docker login that can pull the private runtime image (`deploy/runtime/registry-login`).
+  `intelligence shell` needs the same `HOST_RUNNER_` settings. What its own environment lacks it reads from
+  `~/.config/intelligence/host.env` and then `runner.env`, which wins: keep them in one of those two, not only in the
+  host client's service.
 - `HOST_RUNNER_GATEWAY_URL`: required with `HOST_RUNNER`; the gateway's provider routes as run
   containers reach them, `https://<gateway>:<port>` (their `INTELLIGENCE_GATEWAY_URL`).
 - `HOST_RUNNER_GATEWAY_ADDRS`: required with `HOST_RUNNER`; the gateway's addresses,

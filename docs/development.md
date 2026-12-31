@@ -27,8 +27,8 @@ before starting checks, including checks in a separate environment.
      The check runs all of the dedicated `internal/web/browsertest` package and verifies that real
      drivers passed there.
    - Changes under `internal/runner` run its real Docker tests (`dockerTests` in
-     `internal/testgate/gate.go`) and `TestBotGateOnDocker` in `internal/web`. That last one also runs
-     when the other code of a container bot's gate changes (`botGateCode`, same file). The check requires
+     `internal/testgate/gate.go`) and `webDockerTests` in `internal/web`. Those also run
+     when the other code of a container bot's gate or of `intelligence shell` changes (`botGateCode`, same file). The check requires
      a working daemon and reports optional registry, bridge, nftables and private-image skips. A V2
      container without one refuses these changes or an unknown diff: make those with a V1 run.
    - Other changes need no host tests. If Git cannot determine the changes, both groups run.

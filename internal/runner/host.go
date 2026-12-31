@@ -254,6 +254,8 @@ type state struct {
 	StandbyID string `json:"standby_id,omitempty"` // original Docker label after a claim
 	// Gate: it is a container bot's routine gate (bot_gate.go), RunID its command's.
 	Gate bool `json:"-"`
+	// Shell: it is an `intelligence shell` session's (shell.go), RunID the session's id.
+	Shell bool `json:"-"`
 	// KeepSession is the session the container's removal keeps for the bot's next turn (bot_sessions.go).
 	KeepSession *BotSession `json:"keep_session,omitempty"`
 	// Failed marks the record a failed start leaves (its container, network and credential gone,
@@ -275,8 +277,11 @@ type state struct {
 	Start *startRecord `json:"start,omitempty"`
 }
 
-// owner is the server path of the run (or bot turn) the container belongs to.
+// owner is the server path of the run (or bot turn, or shell) the container belongs to.
 func (s state) owner() string {
+	if s.Shell {
+		return "/api/v2/shells/" + s.RunID
+	}
 	if s.BotID != "" {
 		return botTurnPath(s.RunID)
 	}
@@ -362,7 +367,7 @@ type Manager struct {
 	bg       context.Context
 	bgCancel context.CancelFunc
 	bgDone   sync.WaitGroup // of what ends by itself
-	sweeping sync.WaitGroup // the bots' kept sessions, until Close
+	sweeping sync.WaitGroup // the bots' kept sessions and the shells, until Close
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -1112,8 +1117,8 @@ func (r *run) currentRoot() string {
 }
 
 func (m *Manager) save(r *run) error {
-	if r.try != nil {
-		return nil // a try is never picked up again: its record is tryRecordName
+	if r.try != nil || r.st.Shell {
+		return nil // neither is picked up again: their records are tryRecordName and shellRecordName
 	}
 	b, err := json.Marshal(r.st)
 	if err != nil {
@@ -2148,6 +2153,7 @@ func (m *Manager) Resume(ctx context.Context) error {
 	m.sweepBotSessions()
 	m.pruneServiceImages(ctx)
 	m.resumeSetupBuild(ctx)
+	m.watchShells()
 	if m.saved != nil {
 		m.background(m.saved.sweep)
 		if !m.cfg.SavedSetups {

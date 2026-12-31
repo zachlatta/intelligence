@@ -117,3 +117,48 @@ func resolveV2Repo(ctx context.Context, q repoQuerier, account int64, raw string
 	}
 	return "", bad("%s has different origins on this account's hosts (%s): name the repository's https URL", raw, strings.Join(clones, ", "))
 }
+
+var ownerRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
+
+// NamedRepository is the clone URL of the GitHub repository a person names for a container: in any form
+// a V2 run's may be named, as <owner>/<repo>, or by its last name alone when exactly one repository that
+// the account's hosts report has it. It refuses anything else with the reason (a Refusal).
+func NamedRepository(ctx context.Context, q pgx.Tx, account int64, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if ownerRepoRE.MatchString(raw) {
+		raw = "github.com/" + raw
+	}
+	if clone, ok := v2RepoURL(raw); ok || path.IsAbs(raw) {
+		if !ok {
+			var err error
+			if clone, err = resolveV2Repo(ctx, q, account, raw); err != nil {
+				return "", err
+			}
+		}
+		if canonicalRepo(clone) == "" {
+			return "", bad("%s is not a GitHub repository", raw)
+		}
+		return clone, nil
+	}
+	if !githubRepoRE.MatchString(raw) {
+		return "", bad("%q names no GitHub repository: want <owner>/<repo>", raw)
+	}
+	reported, err := containerRepos(ctx, q, account)
+	if err != nil {
+		return "", err
+	}
+	var found []string
+	for _, r := range reported {
+		_, clone, _ := strings.Cut(r, " ")
+		if canonicalRepo(clone) != "" && strings.EqualFold(path.Base(clone), strings.TrimSuffix(raw, ".git")) {
+			found = append(found, clone)
+		}
+	}
+	switch len(found) {
+	case 1:
+		return found[0], nil
+	case 0:
+		return "", bad("no host of this account reports a repository called %s: name it as <owner>/<repo>", raw)
+	}
+	return "", bad("%s could be any of %s: name one", raw, strings.Join(found, ", "))
+}

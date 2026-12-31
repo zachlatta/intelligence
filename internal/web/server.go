@@ -724,6 +724,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets", a.write(a.submitRunSecrets))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/fetch", a.fetchRunSecret)
 	a.runCredentialRoutes(mux)
+	a.shellRoutes(mux)
 	a.runContainerRoutes(mux)
 	a.secretBrokerRoutes(mux)
 	a.settingsRoutes(mux)

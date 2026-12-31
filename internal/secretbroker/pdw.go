@@ -450,6 +450,9 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	if rt.Owner.GateID != "" {
 		return b.gatePDWPolicy(ctx, rt, pol)
 	}
+	if rt.Owner.ShellID != "" {
+		return b.shellPDWPolicy(ctx, rt, pol)
+	}
 	run := rt.Owner.args()
 	var asked *string
 	var admitted string // read as JSON: "" on a schema that has no admitted_access yet
@@ -663,6 +666,13 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 		req.Name = PDWBotChildPrefix + turn
 		req.Labels = map[string]string{"bot_id": pol.botSlug, "turn_id": turn, "host": rt.Host}
 	}
+	if rt.Owner.ShellID != "" {
+		// It only reads, so it asserts no principal, in the shape PDW knows a run's child by.
+		principal = ""
+		shell := "shell-" + rt.Owner.ShellID
+		req.Name = PDWChildPrefix + shell
+		req.Labels = map[string]string{"run_id": shell, "workflow_id": "shell", "host": rt.Host}
+	}
 	req.ParentPrincipal = principal
 	child, err := b.PDW.mintChild(ctx, issuer, req)
 	var pe *pdwError
@@ -688,6 +698,9 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 		expires = now.Add(ttl)
 	}
 	asserted := "no principal (the issuer may not assert " + principal + ")"
+	if principal == "" {
+		asserted = "no principal (a shell only reads)"
+	}
 	if req.ParentPrincipal != "" {
 		asserted = "principal " + req.ParentPrincipal
 	}

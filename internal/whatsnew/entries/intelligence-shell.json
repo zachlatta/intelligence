@@ -1,0 +1,7 @@
+{
+  "id": "intelligence-shell",
+  "title": "Open a shell in a V2 container",
+  "summary": "On a computer that runs V2 containers, intelligence shell opens a full shell in a new, empty container, with Claude Code, Codex and Antigravity ready to run through the gateway. Add --repo owner/name to start in a checkout of a GitHub repository. No login or key is in the container. When you exit, the container and everything in it are removed, commits that nobody pushed included. Run intelligence shell -h for the details.",
+  "media": "intelligence-shell.gif",
+  "mediaAlt": "A terminal: intelligence shell opens a prompt in a new container within seconds. There the versions of Claude Code, Codex, Antigravity, Go and psql are printed, then exit returns to the computer's own prompt."
+}

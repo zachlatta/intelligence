@@ -2002,6 +2002,66 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   again from `run.json` in each run's directory, and goes on with a start whose environment was being
   made ready (Repository environments, A replaced host client).
 
+### Shell sessions (V2)
+
+`intelligence shell [--repo <owner>/<repo>]`, on a host with `HOST_RUNNER=on`, opens a person's shell
+in a V2 container of its own and removes the container when the shell ends. The container is a run's
+(Run containers (V2), above: the newest published runtime image, the fenced network, the hardening, the
+host's binary and tools), but no run, agent or Paseo daemon is in it: idle, it takes about 55 MB of
+memory and no CPU, and it may take 16 GiB. Any number run at once, each with its own id, network,
+directory and credential. The code is `internal/runner/shell.go`.
+
+- **What is in it.** Claude Code, Codex and Antigravity work through the gateway, as a run's agents do:
+  the runner serves the gateway relay on the container's loopback and the shell holds only its placeholder
+  (Credentials, above). `git` reads the repository, `pdw` reads PDW, and proxy secrets are at
+  `$INTELLIGENCE_SECRETS_URL/<name>/<path>`. The shell starts in the checkout, on the default branch, or
+  in the empty `/work/home` with no `--repo`. The repository's environment
+  (`.intelligence/environment.yaml`) is not set up: its services and setup are a run's.
+- **`--repo`** takes `<owner>/<repo>`, a GitHub URL or ssh remote, a directory that a host of the account
+  reports, or the repository's name alone when only one that the hosts report has it. The server settles it and asks
+  whether the GitHub App reaches it before the host makes anything; a refusal says why and where to
+  change it. The clone is a download: the host's saved copies are for runs.
+- **Who.** The host's own user, with the host's key: whoever can read the key, an agent on the host
+  included, can open one. A burst devbox opens none (403), and neither does a V2 container.
+- **What its credential opens.** A session has its own run credential (`run_credentials.shell_id`),
+  renewed while the shell is open, also after the host slept past its idle timeout. The secret broker
+  (`internal/secretbroker/shell.go`) gives it, and nothing else:
+  - read tokens for its own repository, and for a `github_app` entry granted to the account or repository.
+    It never pushes: `git push` is refused, and landing is a run's;
+  - PDW, read-only whatever the grant allows, when a grant of the account or the repository covers it.
+    Standing PDW does not: the owner gave that to V2 workflows, and a shell is none;
+  - static proxy secrets granted to the account or the repository. No value enters the container, and there is no SSH.
+
+  Nothing asks the owner for a shell, so whatever needs an approval (`per_run`, `per_use`) is refused, and
+  the refusal says so. A secret broker from before shells refuses them all three; the agents work all the same.
+- **The terminal.** `docker exec` puts the terminal in raw mode, follows its size and passes the shell's exit
+  status on. `TERM` and `COLORTERM` go in; a `TERM` that the image does not know becomes
+  `xterm-256color`. Input or output that is not a terminal gets no terminal inside:
+  `echo 'make test' | intelligence shell --repo acme/app` runs a script and exits with its status.
+- **The end.** The shell's exit, a closed terminal (SIGHUP), SIGINT or SIGTERM to the command, or a start
+  that fails: the command removes the container, tells the server (which revokes the credential and all
+  derived from it), removes the network, copies the agents' session files out as a run's removal does, and removes the
+  directory. **Everything in the container is gone then, commits that nobody pushed included.** After a signal it
+  exits with 128 and the signal's number.
+- **When the command itself is killed.** It holds a lock (`flock`) on `shell.json` in the session's directory
+  for as long as it lives. The host client looks every minute, and each new shell as it opens, for sessions whose lock is
+  free, and removes them (`lost`). So a host client that restarts never touches an open shell. What could not be removed
+  or told to the server is left with its record and tried again the same way.
+- **State.** `shell_sessions`: each session's host, repository, image, when it opened and ended, why
+  (`exit`, `failed`: it never opened, `lost`) and the shell's exit code. Opening and ending are in the
+  audit log. Its gateway requests are `gateway_requests` whose credential derives from its own:
+
+  ```sql
+  SELECT s.id, s.host, s.repo_url, s.created_at, count(g.*) AS requests
+  FROM shell_sessions s JOIN run_credentials r ON r.shell_id = s.id
+  JOIN derived_credentials d ON d.run_credential_id = r.id LEFT JOIN gateway_requests g ON g.credential_id = d.id
+  GROUP BY s.id ORDER BY s.created_at DESC LIMIT 20
+  ```
+
+**Docker test.** `INTELLIGENCE_NETFW_NFT="sudo -n nft" scripts/with-test-postgres --package go test -count=1 -v -run TestShellOnDocker ./internal/web`
+opens one as a script, one on a terminal and one that is cut off, in the published runtime image, and
+checks that nothing of any is left (the variables of `TestBotGateOnDocker`, below, serve it too).
+
 ### Repository environments (V2)
 
 A repository says in one committed file, `.intelligence/environment.yaml`, how it is set up, and a

@@ -221,6 +221,8 @@ type Config struct {
 	// relay is the loopback address of the gateway relay Supervise serves for the daemon's
 	// agents ("" when the container has no gateway).
 	relay string
+	// quiet: a person has the terminal that logf would write on (runShell).
+	quiet bool
 }
 
 var (
@@ -670,7 +672,11 @@ func (c *Config) cloneOnto(ctx context.Context, env []string, cloneURL, tmp stri
 	if err := c.pinEnvironment(ctx, env, tmp, start, restoring); err != nil {
 		return base, "", err
 	}
-	checkout := []string{"checkout", "--no-track", "-B", c.Branch, "refs/remotes/origin/" + base}
+	branch := c.Branch
+	if branch == "" { // a shell's: the base branch itself
+		branch = base
+	}
+	checkout := []string{"checkout", "--no-track", "-B", branch, "refs/remotes/origin/" + base}
 	if copied {
 		// With the data here, writing the files is most of the start: half the time with four at it.
 		checkout = append([]string{"-c", "checkout.workers=4"}, checkout...)
@@ -1241,6 +1247,9 @@ func (c *Config) serveRelay() (addr string, stop func(), err error) {
 
 // logf writes a line to stderr with any token redacted.
 func (c *Config) logf(format string, args ...any) {
+	if c.quiet {
+		return
+	}
 	_, _ = fmt.Fprintln(os.Stderr, "intelligence runner: "+Redact(fmt.Sprintf(format, args...)))
 }
 
@@ -1485,6 +1494,9 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 	}
 	if len(args) >= 1 && args[0] == "bot-gate" {
 		return mainBotGate(ctx, args[1:], getenv, environ, stdout, stderr)
+	}
+	if len(args) >= 1 && args[0] == "shell" {
+		return mainShell(ctx, args[1:], getenv, environ, os.Stdin, stdout, stderr)
 	}
 	c, err := ConfigFromEnv(getenv)
 	if err != nil {

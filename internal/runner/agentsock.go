@@ -393,7 +393,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.serverHealth(w, r)
 		return
 	}
-	if p.r.st.BotID == "" && (r.URL.Path == scheduleRoutes || strings.HasPrefix(r.URL.Path, scheduleRoutes+"/")) {
+	if p.r.st.BotID == "" && !p.r.st.Shell && (r.URL.Path == scheduleRoutes || strings.HasPrefix(r.URL.Path, scheduleRoutes+"/")) {
 		sockMessage(w, http.StatusForbidden, scheduleRefusal)
 		return
 	}
@@ -401,7 +401,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sockMessage(w, http.StatusForbidden, "the run's agent socket serves only its git-credential and workflow-run routes")
 		return
 	}
-	if p.r.st.BotID == "" && r.URL.Path == TryRoute {
+	if p.r.st.BotID == "" && !p.r.st.Shell && r.URL.Path == TryRoute {
 		p.serveTry(w, r)
 		return
 	}
@@ -436,6 +436,9 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		target, body, withRoot, withContainer = "/api/bot-turns/"+m[1]+"/"+m[2], bytes.NewReader(b), true, true
+	case p.r.st.Shell && r.URL.Path != gitCredentialRoute:
+		sockMessage(w, http.StatusForbidden, "a shell's agent socket serves only git's credentials")
+		return
 	case r.URL.Path == gitCredentialRoute:
 		var in struct {
 			Host string `json:"host"`

@@ -502,6 +502,9 @@ func (m *Manager) Reconcile(ctx context.Context) (ReconcileReport, error) {
 	if err := m.script(ctx, RenderBase()); err != nil {
 		return rep, err
 	}
+	// Before the networks: another process (`intelligence shell`) may make a run's meanwhile, always the
+	// network before its rules, so rules seen here with no network after are nobody's.
+	shorts, wiredErr := m.wiredRuns(ctx)
 	out, err := m.docker(ctx, "network", "ls", "-q", "--no-trunc", "--filter", "label="+LabelPolicy)
 	if err != nil {
 		return rep, err
@@ -536,9 +539,8 @@ func (m *Manager) Reconcile(ctx context.Context) (ReconcileReport, error) {
 		}
 		rep.Applied = append(rep.Applied, e.Name)
 	}
-	shorts, err := m.wiredRuns(ctx)
-	if err != nil {
-		return rep, errors.Join(append(errs, err)...)
+	if wiredErr != nil {
+		errs = append(errs, wiredErr)
 	}
 	for _, s := range shorts {
 		if live[s] {

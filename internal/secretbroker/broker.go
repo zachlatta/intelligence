@@ -89,12 +89,14 @@ func (b *Broker) now() time.Time {
 }
 
 // Owner is what a request is for: one workflow run, one turn of a container bot (for PDW only),
-// one container merge train (for GitHub only), or one routine gate of a container bot (for PDW only).
+// one container merge train (for GitHub only), one routine gate of a container bot (for PDW only), or
+// one shell session (shell.go).
 type Owner struct {
 	RunID     string `json:"run_id,omitempty"`
 	BotTurnID string `json:"bot_turn_id,omitempty"`
 	TrainID   string `json:"train_id,omitempty"`
 	GateID    string `json:"gate_id,omitempty"`
+	ShellID   string `json:"shell_id,omitempty"`
 }
 
 func (o Owner) ok() bool { return isUUID(o.RunID) }
@@ -478,13 +480,15 @@ func (b *Broker) liveRootIn(ctx context.Context, q querier, cond string, arg any
 			return r, errTrainRoot
 		case r.Owner.GateID != "":
 			return r, errGateRoot
+		case r.Owner.ShellID != "":
+			return r, errShellRoot
 		}
 	}
 	return r, err
 }
 
-// liveGitHubRoot reads a live root credential for GitHub: accepts workflow runs and container
-// merge trains, never bot turns.
+// liveGitHubRoot reads a live root credential for GitHub: accepts workflow runs, container
+// merge trains and shells, never bot turns.
 func (b *Broker) liveGitHubRoot(ctx context.Context, cond string, arg any) (root, error) {
 	return b.liveGitHubRootIn(ctx, b.DB, cond, arg)
 }
@@ -501,8 +505,8 @@ func (b *Broker) liveGitHubRootIn(ctx context.Context, q querier, cond string, a
 	return r, err
 }
 
-// liveAnyRootIn reads any live run credential (run, bot turn, or container merge train). train_id
-// and the gate columns are read via to_jsonb(run_credentials) so a broker deployed before the server
+// liveAnyRootIn reads any live run credential (run, bot turn, container merge train or shell). train_id,
+// shell_id and the gate columns are read via to_jsonb(run_credentials) so a broker deployed before the server
 // applies their migrations still serves workflow runs and bot turns without failing on 42703.
 func (b *Broker) liveAnyRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
 	var (
@@ -513,10 +517,11 @@ func (b *Broker) liveAnyRootIn(ctx context.Context, q querier, cond string, arg 
 	err := q.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''),
 			coalesce(to_jsonb(run_credentials) ->> 'train_id', ''),
 			coalesce(to_jsonb(run_credentials) ->> 'gate_command_id', ''), coalesce(to_jsonb(run_credentials) ->> 'gate_bot_id', ''),
+			coalesce(to_jsonb(run_credentials) ->> 'shell_id', ''),
 			host, container_id, generation, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
 			revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE `+cond, arg).
-		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.BotTurnID, &r.Owner.TrainID, &r.Owner.GateID, &r.GateBot, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
+		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.BotTurnID, &r.Owner.TrainID, &r.Owner.GateID, &r.GateBot, &r.Owner.ShellID, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrUnauthorized
 	}
@@ -607,7 +612,7 @@ func (b *Broker) Proxy(ctx context.Context, req ProxyRequest) (Lease, error) {
 	// The token, its route and its run credential are read again in the delivery's transaction,
 	// after the vault read (check).
 	check := func(ctx context.Context, q querier) (root, error) {
-		rt, routes, err := b.gatewayRootIn(ctx, q, hash, req.Host)
+		rt, routes, err := b.gatewaySecretRootIn(ctx, q, hash, req.Host)
 		if err != nil {
 			return root{}, err
 		}
@@ -635,6 +640,15 @@ func (b *Broker) gatewayRoot(ctx context.Context, hash []byte, host string) (roo
 
 // gatewayRootIn is gatewayRoot read through q (a delivery's transaction). Strictly run-only.
 func (b *Broker) gatewayRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
+	rt, routes, err := b.gatewaySecretRootIn(ctx, q, hash, host)
+	if err == nil && rt.Owner.ShellID != "" {
+		return rt, nil, errShellRoot
+	}
+	return rt, routes, err
+}
+
+// gatewaySecretRootIn is gatewayRootIn that also takes a shell's gateway token: for proxy secrets only.
+func (b *Broker) gatewaySecretRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
 	rt, routes, err := b.gatewayRawRootIn(ctx, q, hash, host)
 	if err == nil {
 		switch {
@@ -649,7 +663,7 @@ func (b *Broker) gatewayRootIn(ctx context.Context, q querier, hash []byte, host
 	return rt, routes, err
 }
 
-// gatewayAnyRootIn is gatewayRootIn that also takes a bot turn's or a routine gate's gateway token: for PDW only.
+// gatewayAnyRootIn is gatewayRootIn that also takes a bot turn's, a routine gate's or a shell's gateway token: for PDW only.
 // Container merge trains are refused here.
 func (b *Broker) gatewayAnyRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
 	rt, routes, err := b.gatewayRawRootIn(ctx, q, hash, host)
@@ -751,6 +765,10 @@ func (b *Broker) deliver(ctx context.Context, rt root, check recheck, name, want
 // and the grant the broker picks, the delivery, and the approval it waits on (useID: the per_use
 // approval it uses).
 func (b *Broker) policy(ctx context.Context, q querier, rt root, name, want string, gateway bool, approvalID, why, cost string) (resolved, string, error) {
+	if rt.Owner.ShellID != "" {
+		r, err := b.shellSecret(ctx, q, rt, name, gateway)
+		return r, "", err
+	}
 	p, err := b.principals(ctx, q, rt.AccountID, rt.Owner)
 	if err != nil {
 		return resolved{}, "", err

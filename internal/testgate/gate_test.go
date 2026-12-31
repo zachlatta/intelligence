@@ -326,6 +326,8 @@ func TestHostBotGateCode(t *testing.T) {
 		"internal/hostclient/bot_transcript.go":      {gates},
 		"internal/web/bot_gate_docker_test.go":       {browsers, gates},
 		"internal/web/run_credentials.go":            {browsers, gates},
+		"internal/secretbroker/shell.go":             {gates},
+		"internal/web/shells.go":                     {browsers, gates},
 		"internal/web/bots.go":                       {browsers},
 		"internal/secretbroker/workflow_pdw.go":      nil,
 		"internal/gateway/secrets.go":                nil,

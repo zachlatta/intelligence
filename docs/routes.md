@@ -719,6 +719,16 @@ origin (another site's request is refused with 403), and those with a body must 
   is not a published runtime image (`runtime_images.digest`: the container-image allowlist, checked
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
+- `intelligence shell`'s routes (Shell sessions (V2) in `docs/runtime-and-security.md`), each with the host key:
+  - `POST /api/v2/shells` `{"repo"}` (empty for none): opens a session on the calling host. 201 `{"id", "image",
+    "repo", "providers"}`, with `repo` the URL to clone; 400 for a name that is no GitHub repository or could
+    be several, 403 for a burst devbox, 409 when the GitHub App does not reach it (with why and where to
+    change that) or no runtime image is published, 502 when GitHub did not answer.
+  - `POST /api/v2/shells/{id}/credentials`, as `POST /api/v2/runs/{id}/credentials` for the session's container:
+    403 for one of another host, 404 for none in the account, 409 for one that has ended.
+  - `POST /api/v2/shells/{id}/end` `{"reason", "exit_code"}` (`exit`, `failed` or `lost`): it is over, and its
+    credential revoked. 200 `{"ended": true}`, also when it had ended before, which stands; 404 for one that is
+    not the calling host's.
 - `POST /api/v2/run-credentials/heartbeat` `{"container_id"}`, `.../revoke` `{"container_id",
   "reason"}` (`container_exit`, `manual` or `anomaly`) and `.../gateway-tokens` `{"container_id",
   "providers", "routes", "budget_usd", "cap_tokens", "ttl_seconds"}`, each with the host key and the root in
