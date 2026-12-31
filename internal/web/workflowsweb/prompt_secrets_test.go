@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -18,7 +18,7 @@ func TestWorkflowRefusesCredentialNotesRepliesAndLaterSteps(t *testing.T) {
 	d := workflow.Starting
 	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 	run := startRun(t, h, createWorkflow(t, h, d), "Fix tests")
-	succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(t, b, b.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 	token := "pdw_" + strings.Repeat("a", 12) + "_" + strings.Repeat("x", 40)
 	for _, action := range []map[string]string{
 		{"move": "ask", "note": token}, {"move": "back", "why": token, "step": "build"}, {"move": "next", "summary": token},

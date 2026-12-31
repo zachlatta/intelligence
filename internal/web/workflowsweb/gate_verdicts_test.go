@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"bytes"
@@ -37,7 +37,7 @@ type verdictRig struct {
 
 func newVerdictRig(t *testing.T) *verdictRig {
 	t.Helper()
-	g := &verdictRig{t: t, d: dbtest.New(t), clock: &fakeClock{t: time.Now().UTC().Truncate(time.Second)}, host: "host-1", orch: "orch", dir: t.TempDir()}
+	g := &verdictRig{t: t, d: dbtest.New(t), clock: newClock(time.Now().UTC().Truncate(time.Second)), host: "host-1", orch: "orch", dir: t.TempDir()}
 	g.h = newServer(t, g.d, g.d.Owner, "v", func(c *Config) { c.Now = g.clock.Now; c.QueueInterval = time.Hour })
 	g.b = openStream(t, g.h, g.host)
 	g.report()
@@ -78,7 +78,7 @@ func (g *verdictRig) useKey(host string) {
 func (g *verdictRig) start() {
 	g.t.Helper()
 	g.id = startRun(g.t, g.h, g.wf, "Change the app")
-	for ws := g.b.command(); ; ws = g.b.command() {
+	for ws := g.b.Command(); ; ws = g.b.Command() {
 		if ws.Kind == hostclient.CreateWorkspaceKind {
 			g.agents = append(g.agents, hostclient.Agent{ID: g.orch, WorkspaceID: "ws-run", Title: "Orchestrator", Provider: "claude", Status: "running", CreatedAt: g.clock.Now(), UpdatedAt: g.clock.Now()})
 			g.report()
@@ -94,7 +94,7 @@ func (g *verdictRig) report() {
 	rep.Name, rep.CollectedAt = g.host, g.clock.Now()
 	rep.Paseo.Workspaces = append(rep.Paseo.Workspaces, hostclient.Workspace{ID: "ws-run", Name: "Run", Kind: "worktree", Directory: g.work, Project: "app", ProjectRoot: "/w/app"})
 	rep.Paseo.Agents = slices.Clone(g.agents)
-	if ack := g.b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+	if ack := g.b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		g.t.Fatalf("report refused: %s", ack.Error)
 	}
 }

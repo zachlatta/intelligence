@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"testing"
@@ -12,7 +12,7 @@ func TestStartExpiryReconcilesWithoutAHostUpdate(t *testing.T) {
 	h, db := dbServer(t)
 	b := sendReport(t, h, wfReport())
 	run := startRun(t, h, createWorkflow(t, h, workflow.Starting), "expired")
-	c := b.command()
+	c := b.Command()
 	// Fleet expiry has no host command_update frame. Reconciliation must find it.
 	if _, err := db.Owner.Exec(t.Context(), "UPDATE commands SET status='expired', error='expired with no result from the host: it may or may not have run' WHERE id=$1", c.ID); err != nil {
 		t.Fatal(err)
@@ -30,7 +30,7 @@ func TestStartExpiryReconcilesWithoutAHostUpdate(t *testing.T) {
 	if err := e.RetryStarts(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	next := b.command()
+	next := b.Command()
 	if next.IdempotencyKey != c.ID {
 		t.Fatal(next)
 	}

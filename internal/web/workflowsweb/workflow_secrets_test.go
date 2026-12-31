@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"context"
@@ -15,67 +15,12 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-func dbServerWithSecrets(t *testing.T, box *secretbox.Box) (http.Handler, dbtest.DB) {
-	t.Helper()
-	d := dbtest.New(t)
-	return newServer(t, d, d.Owner, "test", func(c *Config) { c.SecretBox = box }), d
-}
-
 func setupRunningWorkflow(t *testing.T, h http.Handler, d dbtest.DB) (hostKey, runID string) {
 	t.Helper()
 	return setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "do", Kind: workflow.KindStep, Title: "Do the work", Instructions: "work"})
 }
 
 // otherAccount signs up "other" with its own host, workflow and running run.
-func otherAccount(t *testing.T, h http.Handler, d dbtest.DB) (headers map[string]string, hostKey, runID string) {
-	t.Helper()
-	signUpRec := call(t, anon(h), http.MethodPost, "/api/accounts", `{"username":"other","password":"correct-horse-battery"}`, sameOriginFetch)
-	if signUpRec.Code != http.StatusCreated {
-		t.Fatalf("signup other = %d %s", signUpRec.Code, signUpRec.Body.String())
-	}
-	c := signUpRec.Result().Cookies()[0]
-	headers = map[string]string{"Origin": "http://example.com", "Cookie": c.Name + "=" + c.Value}
-	enrRec := call(t, anon(h), http.MethodPost, "/api/host-enrollments", `{"host":"other-host"}`, nil)
-	if enrRec.Code != http.StatusCreated {
-		t.Fatalf("enroll other-host = %d %s", enrRec.Code, enrRec.Body.String())
-	}
-	var enr struct{ ID, Code, Secret string }
-	_ = json.Unmarshal(enrRec.Body.Bytes(), &enr)
-	if rec := call(t, anon(h), http.MethodPost, "/api/host-enrollments/claim", fmt.Sprintf(`{"code":%q}`, enr.Code), headers); rec.Code != http.StatusOK {
-		t.Fatalf("claim other-host = %d %s", rec.Code, rec.Body.String())
-	}
-	keyRec := call(t, anon(h), http.MethodPost, "/api/host-enrollments/"+enr.ID+"/key", `{}`, map[string]string{"Authorization": "Bearer " + enr.Secret})
-	if keyRec.Code != http.StatusOK {
-		t.Fatalf("collect key other-host = %d %s", keyRec.Code, keyRec.Body.String())
-	}
-	var keyOut struct{ Key string }
-	_ = json.Unmarshal(keyRec.Body.Bytes(), &keyOut)
-	if _, err := d.Owner.Exec(context.Background(), `INSERT INTO hosts (name, connected, last_seen) VALUES ('other-host', true, now())`); err != nil {
-		t.Fatal(err)
-	}
-	def := workflow.Starting
-	def.Trigger = workflow.TriggerManual
-	def.Host = "other-host"
-	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
-	def.Steps = []workflow.Step{{ID: "do", Kind: workflow.KindStep, Title: "Do work", Instructions: "work"}}
-	wfRec := call(t, anon(h), http.MethodPost, "/api/workflows", wfBody(t, "Other WF", def), headers)
-	if wfRec.Code != http.StatusCreated {
-		t.Fatalf("create wf for other = %d %s", wfRec.Code, wfRec.Body.String())
-	}
-	var wfOut struct{ ID string }
-	_ = json.Unmarshal(wfRec.Body.Bytes(), &wfOut)
-	runRec := call(t, anon(h), http.MethodPost, "/api/workflow-runs", fmt.Sprintf(`{"workflowId":%q,"input":"Test run"}`, wfOut.ID), headers)
-	if runRec.Code != http.StatusCreated {
-		t.Fatalf("start run for other = %d %s", runRec.Code, runRec.Body.String())
-	}
-	var runOut struct{ ID string }
-	_ = json.Unmarshal(runRec.Body.Bytes(), &runOut)
-	if _, err := d.Owner.Exec(context.Background(), `UPDATE workflow_runs SET status = 'running', step = 0, orchestrator_id = 'orch-other', workspace_id = 'ws-other' WHERE id = $1`, runOut.ID); err != nil {
-		t.Fatal(err)
-	}
-	return headers, keyOut.Key, runOut.ID
-}
-
 func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 	t.Parallel()
 	logs := captureServerLog(t)
@@ -528,7 +473,7 @@ func newInputRig(t *testing.T, box *secretbox.Box) *inputRig {
 	_, g.token = issueAgentToken(t, h, g.key, `{"scope":"all","actions":["input"],"ttl":"1h"}`)
 	_, g.api = issueAPIKey(t, h, g.wf, "caller")
 	ts := h.(*testServer)
-	mcp, err := ts.store.CreateMCPToken(t.Context(), ts.acct)
+	mcp, err := ts.Store.CreateMCPToken(t.Context(), ts.Account)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +484,7 @@ func newInputRig(t *testing.T, box *secretbox.Box) *inputRig {
 
 func (g *inputRig) start() {
 	g.t.Helper()
-	succeed(g.t, g.host, g.host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	succeed(g.t, g.host, g.host.Command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 }
 
 // inputSenders is who can send a run more input, and how the orchestrator is told of each.
@@ -615,7 +560,7 @@ func TestInputThatLooksLikeASecretIsSealed(t *testing.T) {
 			if sender != "browser" && !strings.Contains(strings.ReplaceAll(answer, `\"`, `"`), `"storedAsSecret":true`) {
 				t.Errorf("the answer does not say it was stored as a secret: %s", answer)
 			}
-			cmd := g.host.command()
+			cmd := g.host.Command()
 			g.wantSealed(sender, commandText(t, cmd), "Input credential", value)
 			assertNoLeak(t, g.d, g.run, map[string]string{"the answer": answer, "the log": logs(),
 				"the run page": get(t, g.h, "/workflow-runs/"+g.run, nil).Body.String()}, inputSecret)
@@ -625,7 +570,7 @@ func TestInputThatLooksLikeASecretIsSealed(t *testing.T) {
 			if code, answer := g.send(sender, plain); code/100 != 2 || strings.Contains(strings.ReplaceAll(answer, `\"`, `"`), `"storedAsSecret":true`) {
 				t.Fatalf("plain input = %d %s", code, answer)
 			}
-			if text := commandText(t, g.host.command()); !strings.Contains(text, plain) {
+			if text := commandText(t, g.host.Command()); !strings.Contains(text, plain) {
 				t.Errorf("plain input arrived as %s", text)
 			}
 		})
@@ -646,7 +591,7 @@ func TestSealedInputToAQueuedRun(t *testing.T) {
 	if code, answer := g.send("agent token", second); code != http.StatusOK {
 		t.Fatalf("input = %d %s", code, answer)
 	}
-	start := g.host.command()
+	start := g.host.Command()
 	if s := string(start.Args); strings.Contains(s, "Zach attached") || strings.Contains(s, "Input credential") {
 		t.Errorf("the orchestrator's start speaks of the secrets: %s", s)
 	}
@@ -685,7 +630,7 @@ func TestSealedInputGoesAgainWithItsSender(t *testing.T) {
 	if code, answer := g.send("bot session", inputSecret); code != http.StatusOK {
 		t.Fatalf("input = %d %s", code, answer)
 	}
-	failCommand(t, g.host, g.host.command(), "not connected to the Paseo daemon")
+	failCommand(t, g.host, g.host.Command(), "not connected to the Paseo daemon")
 	if code, answer := g.send("browser", "Carry on."); code != http.StatusNoContent {
 		t.Fatalf("input = %d %s", code, answer)
 	}

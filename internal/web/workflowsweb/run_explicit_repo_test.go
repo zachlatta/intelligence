@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -65,7 +65,7 @@ func TestExplicitRepoSkipsProjectFinderForProposalsRunsAndRetries(t *testing.T) 
 	if runRes.Rows[0][1] != workflow.StartingOrchestrator || runRes.Rows[0][2] != "/w/intel" || runRes.Rows[0][3] != true || runRes.Rows[0][4] != true {
 		t.Fatalf("proposal run = %+v, want starting /w/intel true true", runRes.Rows[0])
 	}
-	cmd := s.command()
+	cmd := s.Command()
 	if cmd.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("proposal run command = %s, want %s (finder must be skipped)", cmd.Kind, hostclient.CreateWorkspaceKind)
 	}
@@ -93,7 +93,7 @@ func TestExplicitRepoSkipsProjectFinderForProposalsRunsAndRetries(t *testing.T) 
 	if retryRes.Rows[0][1] != workflow.StartingOrchestrator || retryRes.Rows[0][2] != "/w/intel" || retryRes.Rows[0][3] != true || retryRes.Rows[0][4] != true {
 		t.Fatalf("retry run = %+v, want starting /w/intel true true", retryRes.Rows[0])
 	}
-	retryCmd := s.command()
+	retryCmd := s.Command()
 	if retryCmd.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("retry command = %s, want %s", retryCmd.Kind, hostclient.CreateWorkspaceKind)
 	}
@@ -113,7 +113,7 @@ func TestExplicitRepoSkipsProjectFinderForProposalsRunsAndRetries(t *testing.T) 
 	if retry2Res.Rows[0][0] != workflow.StartingOrchestrator || retry2Res.Rows[0][1] != "/w/intel" || retry2Res.Rows[0][2] != true || retry2Res.Rows[0][3] != true {
 		t.Fatalf("2nd retry run = %+v, want starting /w/intel true true", retry2Res.Rows[0])
 	}
-	retry2Cmd := s.command()
+	retry2Cmd := s.Command()
 	if retry2Cmd.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("2nd retry command = %s, want %s", retry2Cmd.Kind, hostclient.CreateWorkspaceKind)
 	}
@@ -136,7 +136,7 @@ func TestExplicitRepoSkipsProjectFinderForProposalsRunsAndRetries(t *testing.T) 
 	if code != http.StatusOK || len(directRes.Rows) != 1 || directRes.Rows[0][0] != workflow.StartingOrchestrator || directRes.Rows[0][1] != "/w/intel" || directRes.Rows[0][2] != true {
 		t.Fatalf("direct run with repo = %d %+v, want starting /w/intel true", code, directRes)
 	}
-	directCmd := s.command()
+	directCmd := s.Command()
 	if directCmd.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("direct run command = %s, want %s", directCmd.Kind, hostclient.CreateWorkspaceKind)
 	}
@@ -156,7 +156,7 @@ func TestExplicitRepoSkipsProjectFinderForProposalsRunsAndRetries(t *testing.T) 
 	if directRetryRes.Rows[0][0] != workflow.StartingOrchestrator || directRetryRes.Rows[0][1] != "/w/intel" || directRetryRes.Rows[0][2] != true || directRetryRes.Rows[0][3] != true {
 		t.Fatalf("direct retry run = %+v, want starting /w/intel true true", directRetryRes.Rows[0])
 	}
-	directRetryCmd := s.command()
+	directRetryCmd := s.Command()
 	if directRetryCmd.Kind != hostclient.CreateWorkspaceKind {
 		t.Fatalf("direct retry command = %s, want %s", directRetryCmd.Kind, hostclient.CreateWorkspaceKind)
 	}
@@ -178,7 +178,7 @@ func TestExplicitRepoSkipsProjectFinderForProposalsRunsAndRetries(t *testing.T) 
 	if code != http.StatusOK || len(noRepoRes.Rows) != 1 || noRepoRes.Rows[0][0] != workflow.FindingProject || noRepoRes.Rows[0][1] != "" || noRepoRes.Rows[0][2] != false {
 		t.Fatalf("run without repo = %d %+v, want finding_project '' false", code, noRepoRes)
 	}
-	finderCmd := s.command()
+	finderCmd := s.Command()
 	if finderCmd.Kind != hostclient.CreateAgentKind {
 		t.Fatalf("run without repo command = %s, want %s", finderCmd.Kind, hostclient.CreateAgentKind)
 	}

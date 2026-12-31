@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"bytes"
@@ -30,7 +30,7 @@ func TestStartRetryRebuildsInputAndResolvesImages(t *testing.T) {
 			rep.Paseo.Connected = false
 			rep.Paseo.Workspaces = nil
 			rep.Paseo.Projects = nil
-			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			var img bytes.Buffer
@@ -55,11 +55,11 @@ func TestStartRetryRebuildsInputAndResolvesImages(t *testing.T) {
 				input += " " + attachment.Reference
 			}
 			run := startRun(t, h, createWorkflow(t, h, def), input)
-			c := b.command()
+			c := b.Command()
 			if !fixed && !strings.Contains(string(c.Args), "This host has no repositories") {
 				t.Fatal("test did not start with empty catalog")
 			}
-			if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
+			if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			var due time.Time
@@ -70,14 +70,14 @@ func TestStartRetryRebuildsInputAndResolvesImages(t *testing.T) {
 				t.Fatal(err)
 			}
 			rep = wfReport()
-			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			e := workflow.NewEngine(db.Owner, func() time.Time { return due })
 			if err := e.RetryStarts(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			next := b.command()
+			next := b.Command()
 			if next.ID == c.ID || next.IdempotencyKey != c.ID {
 				t.Fatal("lost stable creation key")
 			}
@@ -117,7 +117,7 @@ func TestOfflineStartupCommandsExpireAndReachDeadline(t *testing.T) {
 			h, db := dbServer(t)
 			b := sendReport(t, h, wfReport())
 			run := startRun(t, h, createWorkflow(t, h, workflow.Starting), "offline start")
-			c := b.command()
+			c := b.Command()
 			if _, err := db.Owner.Exec(t.Context(), "UPDATE commands SET status=$2 WHERE id=$1", c.ID, status); err != nil {
 				t.Fatal(err)
 			}
@@ -157,8 +157,8 @@ func TestOfflineHostDoesNotConsumeRetryOrLookReady(t *testing.T) {
 			h, db := dbServer(t)
 			b := sendReport(t, h, wfReport())
 			run := startRun(t, h, createWorkflow(t, h, workflow.Starting), "offline retry")
-			c := b.command()
-			if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "daemon unavailable"}}); ack.Error != "" {
+			c := b.Command()
+			if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "daemon unavailable"}}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
 			var due time.Time

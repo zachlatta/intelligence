@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -15,7 +15,7 @@ import (
 func TestWorkflowPDWAccessRoutes(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
-	acct := h.(*testServer).fixture.acct
+	acct := h.(*testServer).Fixture.Account
 	key := keyOf(t, h, "host-a")
 	var wf string
 	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'Pilot', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {

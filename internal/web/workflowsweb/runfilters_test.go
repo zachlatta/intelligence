@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"fmt"
@@ -27,7 +27,7 @@ func TestWaitingRunBannerIgnoresStatusFilter(t *testing.T) {
 		}
 	}
 	bob := extraAccountFor(t, h, "bob")
-	page := call(t, h, http.MethodGet, "/workflows?status=completed", "", nil, sessionFor(t, h.store, bob))
+	page := call(t, h, http.MethodGet, "/workflows?status=completed", "", nil, sessionFor(t, h.Store, bob))
 	if strings.Contains(page.Body.String(), "is asking you:") {
 		t.Fatal("other account can see waiting banner")
 	}
@@ -96,7 +96,7 @@ func TestRunStatusTabsFilterBeforeLimitAndCountAllRuns(t *testing.T) {
 		t.Error("unknown filter should select all")
 	}
 	bob := extraAccountFor(t, h, "bob")
-	page := call(t, h, http.MethodGet, "/workflows?status=queued", "", nil, sessionFor(t, h.store, bob))
+	page := call(t, h, http.MethodGet, "/workflows?status=queued", "", nil, sessionFor(t, h.Store, bob))
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "No Queued runs.") {
 		t.Fatal("missing filtered empty state")
 	}

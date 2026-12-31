@@ -37,16 +37,6 @@ func startRunOn(t *testing.T, h http.Handler, wf, input, host string) (int, stri
 	return rec.Code, rec.Body.String()
 }
 
-// startNamed is startRun on host, which the run then keeps.
-func startNamed(t *testing.T, h http.Handler, wf, input, host string) string {
-	t.Helper()
-	code, run := startRunOn(t, h, wf, input, host)
-	if code != http.StatusCreated {
-		t.Fatalf("start on %s = %d %s", host, code, run)
-	}
-	return run
-}
-
 func runHost(t *testing.T, h http.Handler, run string) (string, bool) {
 	t.Helper()
 	code, r := sqlPost(t, h, q(`SELECT host, host_chosen FROM workflow_runs WHERE id = '`+run+`'`))

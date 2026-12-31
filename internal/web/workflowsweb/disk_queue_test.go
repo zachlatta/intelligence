@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"net/http"
@@ -15,7 +15,7 @@ import (
 
 func sendCapacity(t *testing.T, b *rawHost, rep capacity.Report) {
 	t.Helper()
-	if ack := b.call(hostclient.Frame{Type: hostclient.CapacityFrame, Capacity: &rep}); ack.Error != "" {
+	if ack := b.Call(hostclient.Frame{Type: hostclient.CapacityFrame, Capacity: &rep}); ack.Error != "" {
 		t.Fatalf("capacity frame: %s", ack.Error)
 	}
 }
@@ -23,7 +23,7 @@ func sendCapacity(t *testing.T, b *rawHost, rep capacity.Report) {
 func TestWorkflowQueueHoldsWhenHostLowOnDisk(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := newClock(time.Now().UTC().Truncate(time.Minute))
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 
 	sendReport(t, h, wfReport())
@@ -68,7 +68,7 @@ func TestWorkflowQueueHoldsWhenHostLowOnDisk(t *testing.T) {
 	}
 
 	// Once a fresh capacity report is above the 10 GiB floor, the run dequeues and /hosts clears the warning.
-	clock.t = clock.t.Add(30 * time.Second)
+	clock.Add(30 * time.Second)
 	hostMinuteWithSize(t, b, clock.Now(), 8, 15, 16*g, 12*g)
 	sendCapacity(t, b, capacity.Report{
 		Arch:           "amd64",
@@ -92,7 +92,7 @@ func TestWorkflowQueueHoldsWhenHostLowOnDisk(t *testing.T) {
 func TestWorkflowQueueDiskFloorUsesFreshestRootOrCapacityAndSupportsOverrideAndReplacement(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := newClock(time.Now().UTC().Truncate(time.Minute))
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 
 	b1 := sendReport(t, h, hostReport("host-1", "/w/app"))
@@ -110,7 +110,7 @@ func TestWorkflowQueueDiskFloorUsesFreshestRootOrCapacityAndSupportsOverrideAndR
 		DiskFree:       50 * g,
 		SystemReserved: capacity.DefaultReserved,
 	})
-	clock.t = clock.t.Add(30 * time.Second)
+	clock.Add(30 * time.Second)
 	rep := resources.Report{Minutes: []resources.Minute{{
 		Minute:          clock.Now(),
 		Samples:         12,
@@ -128,7 +128,7 @@ func TestWorkflowQueueDiskFloorUsesFreshestRootOrCapacityAndSupportsOverrideAndR
 			Available: 25 * g / 10,
 		}},
 	}}}
-	if ack := b1.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+	if ack := b1.Call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
 	hostMinuteWithSize(t, b2, clock.Now(), 8, 15, 16*g, 12*g)
@@ -177,7 +177,7 @@ func TestWorkflowQueueDiskFloorUsesFreshestRootOrCapacityAndSupportsOverrideAndR
 func TestImmediateAndStartNowHoldWhenHostLowOnDisk(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	clock := newClock(time.Now().UTC().Truncate(time.Minute))
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 
 	sendReport(t, h, wfReport())
@@ -219,14 +219,14 @@ func TestImmediateAndStartNowHoldWhenHostLowOnDisk(t *testing.T) {
 
 	// A queued run already marked started_by_hand also stays queued during startNext while disk is low.
 	ownerExec(t, d, "UPDATE workflow_runs SET started_by_hand = true WHERE id = $1", immID)
-	clock.t = clock.t.Add(30 * time.Second)
+	clock.Add(30 * time.Second)
 	hostMinuteWithSize(t, b, clock.Now(), 8, 15, 16*g, 12*g)
 	if s := runField(t, h, immID, "status"); s != "queued" {
 		t.Fatalf("started_by_hand run should remain queued on low disk, got %v", s)
 	}
 
 	// Once a fresh report is above the floor, the run dequeues.
-	clock.t = clock.t.Add(30 * time.Second)
+	clock.Add(30 * time.Second)
 	sendCapacity(t, b, capacity.Report{
 		Arch:           "amd64",
 		CPUs:           8,

@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -14,22 +14,6 @@ import (
 
 // variantBody is a workflow request for d that names its source (or "" to detach); a nil source
 // leaves variantOf out.
-func variantBody(t *testing.T, name string, d workflow.Definition, source *string) string {
-	t.Helper()
-	if d.Host == "" {
-		d.Host = "host-1"
-	}
-	body := map[string]any{"name": name, "description": "for a test", "definition": d}
-	if source != nil {
-		body["variantOf"] = *source
-	}
-	b, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
-
 // current reads a workflow's version, definition and source through the owner.
 func current(t *testing.T, d dbtest.DB, id string) (int, workflow.Definition, string) {
 	t.Helper()
@@ -206,8 +190,8 @@ func TestAVariantNeedsASourceOfItsOwnAccountThatIsNoVariant(t *testing.T) {
 		t.Errorf("a source with variants becoming a variant = %d %s", rec.Code, rec.Body)
 	}
 	bob := extraAccountFor(t, ts, "bob")
-	joinHost(t, ts.store, bob, "bobs-host")
-	asBob := sessionFor(t, ts.store, bob)
+	joinHost(t, ts.Store, bob, "bobs-host")
+	asBob := sessionFor(t, ts.Store, bob)
 	bobs := fast
 	bobs.Host = "bobs-host"
 	if rec := call(t, h, http.MethodPost, "/api/workflows", variantBody(t, "Bob's", bobs, &source), sameOriginFetch, asBob); rec.Code != http.StatusNotFound {

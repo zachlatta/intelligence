@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"fmt"
@@ -201,7 +201,7 @@ func TestTheRunsListPagesThroughHistoryAndSearchesIt(t *testing.T) {
 	// another account sees none of them
 	ts := h.(*testServer)
 	bob := extraAccountFor(t, ts, "bob")
-	rec := call(t, h, http.MethodGet, "/workflows?q=old", "", nil, sessionFor(t, ts.store, bob))
+	rec := call(t, h, http.MethodGet, "/workflows?q=old", "", nil, sessionFor(t, ts.Store, bob))
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Old run") {
 		t.Error("bob found alice's runs")
 	}

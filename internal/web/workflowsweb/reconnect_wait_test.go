@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"net/http"
@@ -19,17 +19,17 @@ func reconnectWaitRun(t *testing.T) (http.Handler, *rawHost, hostclient.Report, 
 	t.Helper()
 	d := dbtest.New(t)
 	clock := onlineClock()
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; clock.keepOnline(c) })
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; keepOnline(clock, c) })
 	rep := wfReport()
 	b := sendReport(t, h, rep)
 	run := startRun(t, h, fixedWorkflow(t, h), "admitted just before the daemon link dropped")
-	cmd := b.command()
-	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed,
+	cmd := b.Command()
+	if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed,
 		Error: "workspace.create.request: paseo connection closed: use of closed network connection"}}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
 	rep.Paseo.Connected = false
-	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+	if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
 	var due time.Time
@@ -92,7 +92,7 @@ func TestAStartRetryWaitsInTheQueueForItsHostToReconnect(t *testing.T) {
 
 	// The daemon reconnects: the retry goes at once, as retry 1 of 3, and the run starts.
 	rep.Paseo.Connected = true
-	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+	if ack := b.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
 	if code, r := sqlPost(t, h, q(`SELECT disconnected_since IS NULL FROM hosts WHERE name = 'host-1'`)); code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != true {
@@ -106,7 +106,7 @@ func TestAStartRetryWaitsInTheQueueForItsHostToReconnect(t *testing.T) {
 	if got := runField(t, h, run, "start_retries"); got != float64(1) {
 		t.Fatalf("start_retries = %v, want 1 (the one retry, sent on reconnect): %v", got, runField(t, h, run, "queue_reason"))
 	}
-	next := b.command()
+	next := b.Command()
 	if next.ID == cmd.ID {
 		t.Fatal("no new start command sent on reconnect")
 	}

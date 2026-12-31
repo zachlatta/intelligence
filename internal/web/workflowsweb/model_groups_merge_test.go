@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -121,10 +121,10 @@ func TestModelTokensInApprovedQueuedRunSummaryAndStartRetry(t *testing.T) {
 			t.Fatalf("unexpanded or incomplete prompt: %s", ws.Agent.Prompt)
 		}
 	}
-	cmd := b.command()
+	cmd := b.Command()
 	checkPrompt(cmd)
 	count(1)
-	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed, Error: "daemon unavailable"}}); ack.Error != "" {
+	if ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed, Error: "daemon unavailable"}}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
 	var due time.Time
@@ -137,7 +137,7 @@ func TestModelTokensInApprovedQueuedRunSummaryAndStartRetry(t *testing.T) {
 	if err := workflow.NewEngine(d.Owner, func() time.Time { return due }).RetryStarts(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	checkPrompt(b.command())
+	checkPrompt(b.Command())
 	count(2)
 	if page := get(t, h, "/workflow-runs/"+run, nil).Body.String(); !strings.Contains(page, "Build with a balanced model") || !strings.Contains(page, "Suggested GPT Sol (High) on Test plan for {{frontier_model}}") {
 		t.Fatal("run page lost summary or suggestion")

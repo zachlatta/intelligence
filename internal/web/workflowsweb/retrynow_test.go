@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"net/http"
@@ -18,16 +18,16 @@ func TestStartRetryNowSkipsQueue(t *testing.T) {
 	d := dbtest.New(t)
 	clock := onlineClock()
 	h := newServer(t, d, d.Owner, "v", func(c *Config) {
-		clock.keepOnline(c)
+		keepOnline(clock, c)
 		c.QueueInterval = time.Hour
 	})
 	b := sendReport(t, h, wfReport())
 	wf := createWorkflow(t, h, workflow.Starting)
 	run := startRun(t, h, wf, "First run")
-	original := b.command()
+	original := b.Command()
 	fail := func(id string) {
 		t.Helper()
-		ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{
+		ack := b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{
 			ID: id, Status: hostclient.CommandFailed, Error: "temporary startup error",
 		}})
 		if ack.Error != "" {

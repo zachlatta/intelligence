@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/scheduler"
+	"github.com/zachlatta/intelligence/internal/web"
 )
 
 // The server runs V2's pool scheduler: a container run waiting in its pool is placed on a container
@@ -55,7 +56,7 @@ func TestServerRunsThePoolScheduler(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	h := New(Config{Context: ctx, Version: "test", DB: d.Owner, Readonly: d.Readonly, SchedulerInterval: 20 * time.Millisecond,
+	h := web.New(Config{Context: ctx, Version: "test", DB: d.Owner, Readonly: d.Readonly, SchedulerInterval: 20 * time.Millisecond,
 		VoiceMemoInterval: time.Hour})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
@@ -86,13 +87,4 @@ func TestServerRunsThePoolScheduler(t *testing.T) {
 	if n := countRows(t, d, `SELECT count(*) FROM run_placements WHERE run_id = $1`, v1); n != 0 {
 		t.Errorf("V1 run has %d placements", n)
 	}
-}
-
-func countRows(t *testing.T, d dbtest.DB, q string, args ...any) int {
-	t.Helper()
-	var n int
-	if err := d.Owner.QueryRow(t.Context(), q, args...).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
 }

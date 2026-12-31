@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -29,7 +29,7 @@ type limited struct {
 func newLimited(t *testing.T, on bool) *limited {
 	t.Helper()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Second)}
+	clock := newClock(time.Now().UTC().Truncate(time.Second))
 	limits := workflow.DefaultLimits()
 	limits.RepositoryLimit = on
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour; c.QueueLimits = &limits })
@@ -297,7 +297,7 @@ func TestARunIsHeldOnceItsFinderChoseAFullRepository(t *testing.T) {
 	l.wf = createWorkflow(t, l.h, workflow.Starting)
 	_, l.token = issueAgentToken(t, l.h, l.key, `{"scope":"workflow","scopeValue":"`+l.wf+`","actions":["launch"]}`)
 	run := l.launch("Add a dark theme")
-	succeed(t, b, b.command(), `{"agentId":"finder-1"}`)
+	succeed(t, b, b.Command(), `{"agentId":"finder-1"}`)
 	if code, msg := move(t, l.h, l.key, run, map[string]string{"move": "project", "directory": "/w/app"}); code != http.StatusOK {
 		t.Fatalf("project = %d %s", code, msg)
 	}

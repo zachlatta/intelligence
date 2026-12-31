@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -20,7 +20,7 @@ func TestAFailingPreflightKeepsARunOutOfItsFirstGate(t *testing.T) {
 	b := openStream(t, h, "host-1")
 	wf := createWorkflow(t, h, workflow.Starting)
 	run := startRun(t, h, wf, "Add a widget")
-	succeed(t, b, b.command(), `{"agentId":"finder-1"}`)
+	succeed(t, b, b.Command(), `{"agentId":"finder-1"}`)
 	if code, msg := move(t, h, key, run, map[string]string{"move": "project", "directory": "/w/app"}); code != http.StatusOK {
 		t.Fatalf("project: %d %s", code, msg)
 	}

@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"strings"
@@ -12,7 +12,7 @@ import (
 func activityRevisionRun(t *testing.T) (*testServer, *fakeClock, string, string) {
 	t.Helper()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Second)}
+	clock := newClock(time.Now().UTC().Truncate(time.Second))
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
@@ -54,7 +54,7 @@ func assertActivityRemaining(t *testing.T, h *testServer, clock *fakeClock, run 
 	t.Helper()
 	var remaining *float64
 	var estimated bool
-	err := h.d.Owner.QueryRow(t.Context(), `SELECT extract(epoch from (activity_eta-$2::timestamptz))::double precision,activity_eta_estimated FROM workflow_runs WHERE id=$1`, run, clock.Now()).Scan(&remaining, &estimated)
+	err := h.DB.Owner.QueryRow(t.Context(), `SELECT extract(epoch from (activity_eta-$2::timestamptz))::double precision,activity_eta_estimated FROM workflow_runs WHERE id=$1`, run, clock.Now()).Scan(&remaining, &estimated)
 	if err != nil || remaining == nil {
 		t.Fatalf("missing ETA: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestActivityEstimateExpiry(t *testing.T) {
 	}
 	assertActivityRemaining(t, h, clock, run, 3000)
 	// SQL clients have the same expiry-safe projection as the pages.
-	if _, err := h.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET activity_eta=now()-interval '1 second' WHERE id=$1`, run); err != nil {
+	if _, err := h.DB.Owner.Exec(t.Context(), `UPDATE workflow_runs SET activity_eta=now()-interval '1 second' WHERE id=$1`, run); err != nil {
 		t.Fatal(err)
 	}
 	code, r := sqlPost(t, h, q("SELECT activity_eta,activity_eta_estimated FROM workflow_run_activity WHERE run_id='"+run+"'"))
@@ -133,7 +133,7 @@ func TestActivityReplyClearsResolvedWait(t *testing.T) {
 func TestActivitySendBackUsesCurrentVisit(t *testing.T) {
 	t.Parallel()
 	h, clock, key, run := activityRevisionRun(t)
-	if _, err := h.d.Owner.Exec(t.Context(), `UPDATE workflow_run_events SET at=$2 WHERE run_id=$1 AND kind='workspace'`, run, clock.Now().Add(-20*time.Minute)); err != nil {
+	if _, err := h.DB.Owner.Exec(t.Context(), `UPDATE workflow_run_events SET at=$2 WHERE run_id=$1 AND kind='workspace'`, run, clock.Now().Add(-20*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if code, msg := move(t, h, key, run, map[string]string{"move": "next"}); code != 200 {
@@ -161,7 +161,7 @@ func TestActivityTransitionsPreserveAgentETA(t *testing.T) {
 		}
 		var at time.Time
 		var estimated bool
-		if err := h.d.Owner.QueryRow(t.Context(), `SELECT activity_eta,activity_eta_estimated FROM workflow_runs WHERE id=$1`, run).Scan(&at, &estimated); err != nil || at.UTC().Format(time.RFC3339) != eta || estimated {
+		if err := h.DB.Owner.QueryRow(t.Context(), `SELECT activity_eta,activity_eta_estimated FROM workflow_runs WHERE id=$1`, run).Scan(&at, &estimated); err != nil || at.UTC().Format(time.RFC3339) != eta || estimated {
 			t.Fatalf("agent ETA changed: %v %v %v", at, estimated, err)
 		}
 	}

@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -14,7 +14,7 @@ import (
 func TestRunGatewayRevokeRoute(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
-	acct := h.(*testServer).fixture.acct
+	acct := h.(*testServer).Fixture.Account
 	keyA := keyOf(t, h, "host-a")
 	other := extraAccountFor(t, h, "other")
 	newRun := func(account int64) string {

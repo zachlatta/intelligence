@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"net/http"
@@ -11,7 +11,7 @@ import (
 func TestWorkflowMapOnWorkflows(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
-	d := h.(*testServer).d
+	d := h.(*testServer).DB
 	srv := newServer(t, d, d.Owner, "v")
 
 	js := get(t, srv, "/workflow_dag.js", nil)

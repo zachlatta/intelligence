@@ -1,4 +1,4 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
@@ -216,7 +216,7 @@ func TestModelGroupBalancesHeadroomAcrossResetPhases(t *testing.T) {
 	stream := openStream(t, h, "host-1")
 	startRun(t, h, wf, "Balance plan usage")
 	var ws hostclient.CreateWorkspaceArgs
-	if err := json.Unmarshal(stream.command().Args, &ws); err != nil {
+	if err := json.Unmarshal(stream.Command().Args, &ws); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(ws.Agent.Prompt, "Use Neon Medium via antigravity/gemini-4-neon-medium") {
@@ -316,7 +316,7 @@ func TestModelGroupNames(t *testing.T) {
 	// Names are scoped to the app account, and a deleted name may be used again.
 	ts := h.(*testServer)
 	other := extraAccountFor(t, ts, "group-names")
-	rec = call(t, h, "POST", "/api/model-groups", body("Frontier", 0), sameOriginFetch, sessionFor(t, ts.store, other))
+	rec = call(t, h, "POST", "/api/model-groups", body("Frontier", 0), sameOriginFetch, sessionFor(t, ts.Store, other))
 	if rec.Code != 201 {
 		t.Errorf("other account: %d %s", rec.Code, rec.Body)
 	}
@@ -454,7 +454,7 @@ func TestModelGroupRankingAndWorkflowExpansion(t *testing.T) {
 	wf := createWorkflow(t, h, def)
 	stream := openStream(t, h, "host-1")
 	run := startRun(t, h, wf, "Literal {{frontier_model}}")
-	cmd := stream.command()
+	cmd := stream.Command()
 	var ws hostclient.CreateWorkspaceArgs
 	json.Unmarshal(cmd.Args, &ws)
 	inline := "Claude Opus 5.5 (Medium) via claude/opus --thinking medium on one"
@@ -522,7 +522,7 @@ func TestModelGroupRankingAndWorkflowExpansion(t *testing.T) {
 	// Another account cannot read or mutate group state or use its token.
 	ts := h.(*testServer)
 	bob := extraAccountFor(t, ts, "group-reader")
-	cookie := sessionFor(t, ts.store, bob)
+	cookie := sessionFor(t, ts.Store, bob)
 	rec = call(t, h, "GET", "/api/sql?q=SELECT+token+FROM+model_groups", "", nil, cookie)
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "frontier_model") {
 		t.Fatalf("group leak: %d %s", rec.Code, rec.Body)
@@ -619,7 +619,7 @@ func TestModelGroupPenaltyIsAShareOfTheWindowUntilTheNextReading(t *testing.T) {
 	wf := createWorkflow(t, h, def)
 	stream := openStream(t, h, "host-1")
 	run := startRun(t, h, wf, "Check the build")
-	succeed(t, stream, stream.command(), `{"workspaceId":"work","agentId":"orch"}`)
+	succeed(t, stream, stream.Command(), `{"workspaceId":"work","agentId":"orch"}`)
 	key := keyOf(t, h, "host-1")
 	for i := 0; i < 2; i++ { // exercise the suggestion API, then bulk-seed the remaining 27 for 30 total
 		rec := call(t, anon(h), "POST", "/api/workflow-runs/"+run+"/suggestions", `{"token":"opus_model"}`, map[string]string{"Authorization": "Bearer " + key})
@@ -719,7 +719,7 @@ func TestModelGroupSwitchesToAHeldLogin(t *testing.T) {
 	wf := createWorkflow(t, h, def)
 	stream := openStream(t, h, "host-1")
 	run := startRun(t, h, wf, "Check the build")
-	succeed(t, stream, stream.command(), `{"workspaceId":"work","agentId":"orch"}`)
+	succeed(t, stream, stream.Command(), `{"workspaceId":"work","agentId":"orch"}`)
 	key := keyOf(t, h, "host-1")
 	suggest := func() string {
 		t.Helper()
@@ -745,7 +745,7 @@ func TestModelGroupSwitchesToAHeldLogin(t *testing.T) {
 	if !strings.Contains(msg, "No eligible model in opus_model") || !strings.Contains(msg, "switch host-1's claude login to two") || strings.Contains(msg, "--provider claude/opus") {
 		t.Fatalf("switch suggestion: %s", msg)
 	}
-	cmd := stream.command()
+	cmd := stream.Command()
 	var args hostclient.SwitchLoginArgs
 	if err := json.Unmarshal(cmd.Args, &args); err != nil || cmd.Kind != hostclient.SwitchLoginKind || args.Provider != "claude" || args.Login != "two" || args.From != "one" || args.Why == "" {
 		t.Fatalf("command: %s %s", cmd.Kind, cmd.Args)

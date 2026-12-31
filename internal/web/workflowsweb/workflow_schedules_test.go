@@ -1,33 +1,14 @@
-package web
+package workflowsweb
 
 import (
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
-
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // scheduleWorkflow makes a one-step workflow that always runs in /w/app, which wfReport's host
 // reports, and returns its id.
-func scheduleWorkflow(t *testing.T, h http.Handler) string {
-	t.Helper()
-	d := workflow.Starting
-	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
-	d.Steps = []workflow.Step{{ID: "do", Kind: workflow.KindStep, Title: "Do the task", Instructions: "Do it."}}
-	return createWorkflow(t, h, d)
-}
-
-func scheduleStatus(t *testing.T, h http.Handler, id string) string {
-	t.Helper()
-	code, r := sqlPost(t, h, q("SELECT status FROM workflow_schedule_status WHERE id = '"+id+"'"))
-	if code != http.StatusOK || len(r.Rows) != 1 {
-		t.Fatalf("workflow_schedule_status %s: %d %+v", id, code, r)
-	}
-	return r.Rows[0][0].(string)
-}
-
 func TestWorkflowScheduleAPI(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
@@ -207,8 +188,6 @@ func TestAStagedScheduleIsApprovedPausedAndResumedByItsOwner(t *testing.T) {
 		t.Fatalf("owner resume after approval = %d, status %s", rec.Code, scheduleStatus(t, h, id))
 	}
 }
-
-func versionBody(version string) string { return `{"version":"` + version + `"}` }
 
 // What a browser does with a schedule that was never approved names the version its page showed: an older
 // one is 412, none is 400, and neither changes the schedule or starts a run.

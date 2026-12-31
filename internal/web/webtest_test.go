@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // What this package's tests share with internal/web/browsertest, by the names they use here.
@@ -41,6 +43,7 @@ var (
 	createWorkflow     = webtest.CreateWorkflow
 	enrollPushTestHost = webtest.EnrollHost
 	sampleReport       = webtest.SampleReport
+	startNamed         = webtest.StartNamed
 	startRun           = webtest.StartRun
 	t0                 = webtest.SampleTime
 	wfBody             = webtest.WorkflowBody
@@ -50,12 +53,8 @@ var (
 
 	addAudit            = webtest.AddAudit
 	fakeAssemblyAI      = webtest.FakeAssemblyAI
-	reviewDigest        = webtest.SSHReviewDigest
 	seedBotPages        = webtest.SeedBotPages
 	seedCardTestTargets = webtest.SeedCardTestTargets
-	seedRunAccess       = webtest.SeedRunAccess
-	sshTargetBodyOf     = webtest.SSHTargetBodyOf
-	synthHostKey        = webtest.SynthHostKey
 
 	demoText        = webtest.DemoText
 	demoTool        = webtest.DemoTool
@@ -87,6 +86,13 @@ var (
 	proposeBot          = webtest.ProposeBot
 	runSQLAPI           = webtest.RunSQLAPI
 	botMessageSearchSQL = webtest.BotMessageSearchSQL
+
+	countRows        = webtest.CountRows
+	scheduleWorkflow = webtest.ScheduleWorkflow
+	scheduleStatus   = webtest.ScheduleStatus
+	versionBody      = webtest.VersionBody
+	variantBody      = webtest.VariantBody
+	otherAccount     = webtest.OtherAccount
 )
 
 const (
@@ -126,4 +132,15 @@ func scopedBotToken(t *testing.T, h http.Handler, account int64, scope, value st
 func (s *testServer) proposalIs(t *testing.T, id string) string {
 	t.Helper()
 	return webtest.ProposalStatus(t, s.d, id)
+}
+
+func dbServerWithSecrets(t *testing.T, box *secretbox.Box) (http.Handler, dbtest.DB) {
+	t.Helper()
+	d := dbtest.New(t)
+	return newServer(t, d, d.Owner, "test", func(c *Config) { c.SecretBox = box }), d
+}
+
+func setupRunningWorkflow(t *testing.T, h http.Handler, d dbtest.DB) (hostKey, runID string) {
+	t.Helper()
+	return setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "do", Kind: workflow.KindStep, Title: "Do the work", Instructions: "work"})
 }
