@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -866,26 +868,37 @@ func (e *Engine) containerProject(ctx context.Context, tx pgx.Tx, r run, choice 
 	return "Project selected. The run's container restarts with " + repo + " checked out, and its orchestrator starts there. Stop now: end your turn.", nil
 }
 
-// containerRepos are the repositories a V2 finder may pick from: the https origins of every
-// repository the account's hosts report.
+// containerRepos lists one URL per repository with the account's reported visibility.
+// Only unanimous private reports qualify a repository for private results.
 func containerRepos(ctx context.Context, tx pgx.Tx, account int64) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT DISTINCT r.origin_url FROM host_repositories r JOIN host_keys k ON k.host = r.host
-		WHERE k.account_id = $1 AND r.origin_url <> '' ORDER BY 1`, account)
+	rows, err := tx.Query(ctx, `SELECT DISTINCT r.origin_url, r.visibility FROM host_repositories r JOIN host_keys k ON k.host = r.host
+		WHERE k.account_id = $1 AND r.origin_url <> ''`, account)
 	if err != nil {
 		return nil, err
 	}
-	origins, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, o := range origins {
-		u := httpsOrigin(o)
-		if u != "" && !seen[u] {
-			seen[u] = true
-			out = append(out, u)
+	visibility := make(map[string]string)
+	var origin, reported string
+	_, err = pgx.ForEachRow(rows, []any{&origin, &reported}, func() error {
+		u := httpsOrigin(origin)
+		if u == "" {
+			return nil
 		}
+		switch {
+		case reported == "public" || visibility[u] == "public":
+			visibility[u] = "public"
+		case reported == "private" && visibility[u] != "unknown":
+			visibility[u] = "private"
+		default:
+			visibility[u] = "unknown"
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := slices.Sorted(maps.Keys(visibility))
+	for i, u := range out {
+		out[i] = visibility[u] + " " + u
 	}
 	return out, nil
 }
@@ -896,15 +909,14 @@ var githubSSH = regexp.MustCompile(`^(?:ssh://)?[^@/:]+@github[.]com[:/](.+)$`)
 // httpsOrigin is a git remote as the https URL a container clones ("" if it has none): GitHub's
 // scp-like ssh form becomes https, and a trailing .git goes.
 func httpsOrigin(remote string) string {
-	remote = strings.TrimSpace(remote)
-	if m := githubSSH.FindStringSubmatch(remote); m != nil {
-		remote = "https://github.com/" + m[1]
-	}
-	remote = strings.TrimSuffix(strings.TrimSuffix(remote, "/"), ".git")
-	if !strings.HasPrefix(remote, "https://") || !v2Repo(remote) {
+	clone, ok := v2RepoURL(remote)
+	if !ok || !strings.HasPrefix(clone, "https://") {
 		return ""
 	}
-	return remote
+	if github := canonicalRepo(clone); github != "" {
+		return "https://" + github
+	}
+	return clone
 }
 
 // containerWaitEligible are the V2 runs whose wait states the watchdog keeps.

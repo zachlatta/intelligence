@@ -1073,10 +1073,15 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   run's branch, at `/work/<repo>`) and no provider check. The orchestrator's sub-agents start in
   the same daemon with `paseo run`, so every agent of the run is in its container. Answers, added
   input, the finder's archiving and the other agent commands of the run go the same way.
-- **Project.** The finder lists the https origins of the account's hosts' repositories and answers
-  with `intelligence workflow project <url>` (or `none`) through the agent socket. A URL restarts
-  the run in the next container generation, which clones it; `none` starts the orchestrator in the
-  finder's container's home.
+- **Project.** The finder starts without a checkout. It chooses from the task, workflow routing
+  instructions and the HTTPS URLs and visibility reported by the account's hosts. Instructions
+  in saved workflows to fetch candidates or inspect their READMEs and history do not apply here.
+  A private repository can be chosen for a code fix before the run has access to clone it.
+  For private results, all reports for a repository must say private. A public report takes
+  precedence and missing or unrecognized visibility counts as unknown.
+  The finder sends `intelligence workflow project --run <id> <https-url>` through the agent socket.
+  The next container generation clones that repository. With no suitable match, the finder sends
+  `none` in place of the URL and the orchestrator starts in the current container's home.
 - **Its schedule.** A run a workflow schedule started may end that schedule, if its owner allows it, and
   can do nothing else to any schedule (Workflow schedules, Ending from a run).
 - **Moves and the end.** Moves come through the container's agent socket as in V1. Each `next`,

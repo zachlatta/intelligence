@@ -497,39 +497,63 @@ func (v Vars) fill(s string) string {
 	return strings.NewReplacer("{{run}}", v.Run, "{{input}}", v.Input, "{{repo}}", v.Repo, "{{branch}}", v.Branch, "{{push}}", mergeCommand(v.MergeTarget, v.Run)).Replace(s)
 }
 
-// ProjectPrompt is what the project finder is told: its instructions, the input, the host's
-// repositories, routing guidance (including for saved definitions), and how to answer.
+// ProjectPrompt gives the finder host directories in V1 and reported repository URLs in V2.
 func ProjectPrompt(run string, d Definition, input string, repos []string) (string, error) {
 	var b strings.Builder
-	// The host reads the task and the list back by these headers to add fresh origin snapshots.
-	fmt.Fprintf(&b, "%s\n\n%s%s\n\n", strings.TrimSpace(d.Project.Instructions), hostclient.ProjectTaskHeader, strings.TrimSpace(input))
-	if len(repos) == 0 {
-		b.WriteString("This host has no repositories in Paseo yet.\n\n")
-	} else {
-		fmt.Fprintf(&b, "%s- %s\n\n", hostclient.ProjectReposHeader, strings.Join(repos, "\n- "))
+	// The V1 host reads the task and list back by these headers to add fresh origin snapshots.
+	instructions := strings.TrimSpace(d.Project.Instructions)
+	header, empty, choice := hostclient.ProjectReposHeader, "This host has no repositories in Paseo yet.", "<directory>"
+	rules := hostProjectInspection + "\n\n" + ProjectRule
+	if d.IsV2() {
+		b.WriteString(containerFinderLimits + "\n\n")
+		if instructions == Starting.Project.Instructions {
+			instructions = ""
+		}
+		header, empty, choice = "Reported repositories (visibility and HTTPS URL):\n\n", "No repository URLs were reported. Answer none.", "<https-url>"
+		rules = containerProjectSelection + "\n\n" + projectResultRule
 	}
-	b.WriteString(projectRoutingGuidance + "\n\n" + ProjectRule + "\n\n")
+	if instructions != "" {
+		b.WriteString(instructions + "\n\n")
+	}
+	fmt.Fprintf(&b, "%s%s\n\n", hostclient.ProjectTaskHeader, strings.TrimSpace(input))
+	if len(repos) == 0 {
+		b.WriteString(empty + "\n\n")
+	} else {
+		fmt.Fprintf(&b, "%s- %s\n\n", header, strings.Join(repos, "\n- "))
+	}
+	b.WriteString(projectRoutingGuidance + "\n\n" + rules + "\n\n")
 	fmt.Fprintf(&b, "Change nothing. When you have decided, run one of these, then stop:\n\n"+
-		"  intelligence workflow project --run %[1]s <directory>\n"+
+		"  intelligence workflow project --run %[1]s %[2]s\n"+
 		"  intelligence workflow project --run %[1]s none\n\n"+
-		"none means the task belongs in no repository: the orchestrator then works in the home directory.", run)
+		"none means the task belongs in no repository: the orchestrator then works in the home directory.", run, choice)
 	return agenttext.Checked(b.String())
 }
 
 const projectRoutingGuidance = `Choose by the requested work product, not by topic overlap or where source data lives.
 - Honor an explicit workspace choice in the task or workflow instructions. Mentioning a data source or a program name alone is not a workspace choice.
-- For one-off reports, analyses, decks, emails, research and similar deliverables, choose desk when it is among the candidates. desk is the general workspace for this work, even when it uses data or tools from another repository. Read desk's README before ruling it out.
+- For one-off reports, analyses, decks, emails, research and similar deliverables, choose desk when it is among the candidates. desk is the general workspace for this work, even when it uses data or tools from another repository.
 - Reading or querying a warehouse does not make its code repository the task's workspace. For example, a deck about program growth using warehouse data belongs in desk; a fix to the warehouse's pipeline or data models belongs in the warehouse repository.
 - Choose a code repository when the task calls for changes to a repository's code, tests, configuration or maintained documentation, or investigation of that repository's behavior. Do not turn a one-off deliverable into a code change merely because its subject appears in a README or recent commits.
-- Local main checkouts can lag behind origin's default branch (run worktrees branch from fresh origin/main, not the local checkout). Always inspect each candidate's fresh remote default branch: fetch origin first (git -C <dir> fetch --no-tags origin) or use the refreshed origin/<default> ref, and read it with git ls-tree, git show origin/main:README.md, git log -n 10 --oneline origin/main and git grep <term> origin/main (using the repo's default branch if not main). Never rule out a repository or answer none just because a feature is missing from a stale local checkout.
 - Dictated requests may misspell or shorten component names. When zachlatta/intelligence is among the candidates, Plans, Hosts and Workflows are parts of zachlatta/intelligence. Still apply the work-product and visibility rules above: code, UI or behavior fixes for those parts belong in zachlatta/intelligence, while one-off reports, analyses, decks or metrics about them belong in desk.
 - If desk is absent, use another candidate only if the requested work belongs there; otherwise answer none. Do not invent a checkout path.`
 
-// ProjectRule is appended to every finder's prompt after the routing guidance, so saved workflows
-// get it too. A finder that picks the repository a report's data comes from publishes the report
-// when that repository is public.
+const hostProjectInspection = `Read desk's README before ruling it out.
+Local main checkouts can lag behind origin's default branch (run worktrees branch from fresh origin/main, not the local checkout). Always inspect each candidate's fresh remote default branch: fetch origin first (git -C <dir> fetch --no-tags origin) or use the refreshed origin/<default> ref, and read it with git ls-tree, git show origin/main:README.md, git log -n 10 --oneline origin/main and git grep <term> origin/main (using the repo's default branch if not main). Never rule out a repository or answer none just because a feature is missing from a stale local checkout.`
+
+// The finder runs before the broker can grant the run access to its own repository.
+// Saved workflows can still ask for inspection, so explicitly override that part.
+const containerFinderLimits = `Choose a repository for this V2 run. This container has no checkout or GitHub login. Intelligence clones the selected repository in the next container.
+Use the workflow instructions below only for routing. Ignore any instructions to inspect repositories, READMEs, commits or branches before choosing. Do not fetch, clone, run gh, request access or search other systems.`
+
+const containerProjectSelection = `Decide now from the task, routing instructions and list above.
+For a code fix, match the named project to the repository name, allowing for spaces and hyphens. A private repository is eligible. Pass only its listed HTTPS URL. If there is no clear match, answer none.
+Treat unknown visibility as public. For a private result, choose only a repository marked private or answer none.`
+
+// ProjectRule tells a V1 finder how to check visibility. Both runtimes protect private results.
 const ProjectRule = "Check a candidate's visibility before you pick it (gh repo view <owner/name> --json visibility, " +
-	"with owner/name from its git remote). Never pick a public repository for a result for Zach (a report, deck, analysis, " +
+	"with owner/name from its git remote). " + projectResultRule
+
+const projectResultRule = "Never pick a public repository for a result for Zach (a report, deck, analysis, " +
 	"metrics, a data pull or export, research, an email or an answer), even when its data comes from that repository: " +
 	"everything a run commits there is published. Such results go to a private repository."
 

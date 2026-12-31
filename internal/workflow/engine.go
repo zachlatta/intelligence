@@ -1470,6 +1470,8 @@ func (e *Engine) projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.R
 	if outcomes, oerr := loadDependencyOutcomes(ctx, tx, r.ID); oerr == nil && len(outcomes) > 0 {
 		input = strings.TrimSpace(input) + "\n\n" + formatDependencyContext(outcomes)
 	}
+	// Match the prompt to the runtime that supplied the catalog, including on restart.
+	r.Def.Runtime = r.Runtime
 	prompt, err := ProjectPrompt(r.ID, r.Def, input, repos)
 	if err != nil {
 		return nil, credentialRefusal(err)
