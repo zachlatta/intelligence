@@ -35,7 +35,7 @@
       <li>A run pushes its reviewed work to Intelligence. The run is over.</li>
       <li>Intelligence merges it into the project, one piece of work at a time, and keeps its commits.</li>
       <li>It runs the project's checks on the result, sends it to GitHub, and looks whether it is live.</li>
-      <li>If the work conflicts or a check fails, it is stuck: you are told, and the rest goes on.</li>
+      <li>If it conflicts, a check fails, or three wait for one project, an agent steps in; if that still fails, it is stuck, you are told, and the rest goes on.</li>
     </ol>
     <div class="form-actions">{{if .Off}}<button class="btn" type="button" data-act="on">Switch merging on</button>{{else}}<button class="btn danger" type="button" data-act="off">Stop all merging</button>{{end}}</div>
   </div>
@@ -45,7 +45,7 @@
   <div class="card-head"><h2>{{.Name}}</h2><span class="badge{{with .Level}} {{.}}{{end}}">{{len .Branches}}</span><span class="meta">{{.Says}}</span></div>
   <div class="card-body"><ul class="merge-list">{{range .Branches}}<li data-merge="{{.ID}}">
     <a href="/workflow-runs/{{.Run}}">{{.Title}}</a>
-    <p class="meta">{{.Project}} into {{.Target}} · {{if .LiveSince}}live {{at .LiveSince "minute"}}, {{.Waited}} after it was pushed{{else}}pushed {{at .Pushed "minute"}}, {{.Waited}} ago{{end}}{{if .Merged}} · {{with .CommitURL}}<a href="{{.}}" rel="noreferrer">{{end}}{{short .Merged}}{{if .CommitURL}}</a>{{end}}{{end}}</p>
+    <p class="meta">{{.Project}} into {{.Target}} · {{if .LiveSince}}live {{at .LiveSince "minute"}}, {{.Waited}} after it was pushed{{else}}pushed {{at .Pushed "minute"}}, {{.Waited}} ago{{end}}{{if .AgentRun}} · <a href="/workflow-runs/{{.AgentRun}}">merge agent</a>{{end}}{{if .Merged}} · {{with .CommitURL}}<a href="{{.}}" rel="noreferrer">{{end}}{{short .Merged}}{{if .CommitURL}}</a>{{end}}{{end}}</p>
     {{if and .Moves (or (eq .State "waiting") (eq .State "merging"))}}<p>{{.Target}} moved, or was busy, {{if eq .Moves 1}}once{{else}}{{.Moves}} times{{end}} just as this was ready. It is tried again each time.</p>{{end}}
     {{with .Detail}}<p class="detail">{{.}}</p>{{end}}
     {{if or (eq .State "stuck") (eq .State "waiting")}}<div class="form-actions">{{if eq .State "stuck"}}<button class="btn" type="button" data-act="retry">Try again</button>{{end}}<button class="btn" type="button" data-act="remove">Do not merge it</button></div>{{end}}

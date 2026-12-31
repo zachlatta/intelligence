@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // V2 run containers (README, Run containers). A host agent with the runner on calls these with its
@@ -53,6 +55,8 @@ func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints", a.hostWrite(a.createCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/latest", a.hostWrite(a.latestCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete", a.hostWrite(a.completeCheckpoint))
+	mux.HandleFunc("POST /api/v2/runs/{id}/merge-inputs", a.hostWrite(a.listMergeInputs))
+	mux.HandleFunc("POST /api/v2/runs/{id}/merge-inputs/{branch}", a.hostWrite(a.downloadMergeInput))
 	mux.HandleFunc("POST /api/v2/runs/{id}/environment", a.hostWrite(a.pinRunEnvironment))
 	mux.HandleFunc("POST /api/v2/runs/{id}/environment/pinned", a.hostWrite(a.pinnedRunEnvironment))
 	mux.HandleFunc("POST /api/v2/runs/{id}/environment/tries", a.hostWrite(a.startEnvironmentTry))
@@ -613,5 +617,63 @@ func (a *app) runGitCredential(_ accounts.Account, host string) http.HandlerFunc
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, map[string]any{"repo": t.Repo, "token": t.Token.Reveal(), "expires_at": t.ExpiresAt})
+	}
+}
+
+// listMergeInputs is POST /api/v2/runs/{id}/merge-inputs {"container_id"} with the container's run
+// credential: returns the waiting branches assigned to a merge-agent run (empty for ordinary runs).
+func (a *app) listMergeInputs(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		runID := r.PathValue("id")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		inputs, err := a.wf.MergeAgentInputs(r.Context(), acct.ID, runID)
+		if err != nil {
+			workflowResult(w, "", err)
+			return
+		}
+		if inputs == nil {
+			inputs = []workflow.MergeInput{}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, map[string]any{"inputs": inputs})
+	}
+}
+
+// downloadMergeInput is POST /api/v2/runs/{id}/merge-inputs/{branch} {"container_id"} with the
+// container's run credential: streams the raw Git bundle of a waiting branch assigned to run id.
+func (a *app) downloadMergeInput(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		runID := r.PathValue("id")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		branchID, err := strconv.ParseInt(r.PathValue("branch"), 10, 64)
+		if err != nil || branchID <= 0 {
+			workflowMessage(w, http.StatusNotFound, "no such merge input")
+			return
+		}
+		data, err := a.wf.MergeAgentBundle(r.Context(), acct.ID, runID, branchID)
+		if err != nil {
+			workflowResult(w, "", err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
 	}
 }

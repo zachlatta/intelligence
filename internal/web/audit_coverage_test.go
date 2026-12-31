@@ -313,6 +313,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/v2/runs/{id}/checkpoints":                       {ExemptReason: "high-frequency V2 run checkpoint upload initiation"},
 	"POST /api/v2/runs/{id}/checkpoints/latest":                {ExemptReason: "read-like presigned checkpoint download lookup"},
 	"POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete": {ExemptReason: "high-frequency V2 run checkpoint completion receipt"},
+	"POST /api/v2/runs/{id}/merge-inputs":                      {ExemptReason: "read-like lookup of waiting branch inputs assigned to a merge-agent container"},
+	"POST /api/v2/runs/{id}/merge-inputs/{branch}":             {ExemptReason: "read-like download of a sealed waiting branch bundle assigned to a merge-agent container"},
 	"POST /api/gateway-tokens":                                 {Trail: "audit_events"},
 	"POST /api/gateway-tokens/{id}/revoke":                     {Trail: "audit_events"},
 	"POST /api/workflow-runs/{id}/gateway/revoke":              {Trail: "secret_events"},

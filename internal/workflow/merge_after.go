@@ -133,9 +133,13 @@ func (e *Engine) deployLooked(ctx context.Context, tx pgx.Tx, b mergeBranch, t m
 // tellMerges tells whoever asked for a run's work, once, that it is live, or why it is not: the bot that started the run,
 // in the thread it asked in, else the owner. The owner hears of everything that needs somebody.
 func (e *Engine) tellMerges(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT id FROM merge_branches WHERE told <> CASE WHEN state = 'merged' THEN 'not_live' ELSE state END
-		AND (state IN ('live', 'stuck') OR state = 'merged' AND deploy_tries >= $1) AND updated_at > $2
-		OR told = '' AND state IN ('waiting', 'merging') AND moves >= $3 ORDER BY id LIMIT 50`, mergeDeployTries, e.Now().Add(-mergeWatchFor), mergeMoves)
+	rows, err := e.p.Query(ctx, `SELECT id FROM merge_branches m WHERE
+		NOT EXISTS (SELECT 1 FROM merge_branches c WHERE c.carried_by = m.id)
+		AND (
+			m.told <> CASE WHEN m.state = 'merged' THEN 'not_live' ELSE m.state END
+				AND (m.state IN ('live', 'stuck') OR m.state = 'merged' AND m.deploy_tries >= $1) AND m.updated_at > $2
+			OR m.told = '' AND m.state IN ('waiting', 'merging') AND m.moves >= $3
+		) ORDER BY m.id LIMIT 50`, mergeDeployTries, e.Now().Add(-mergeWatchFor), mergeMoves)
 	if err != nil {
 		return err
 	}
@@ -151,7 +155,7 @@ func (e *Engine) tellMerges(ctx context.Context) error {
 			var told, detail, live string
 			var moves int
 			err := tx.QueryRow(ctx, `SELECT `+mergeBranchCols+`, b.told, b.detail, b.deploy_url, b.moves FROM merge_branches b WHERE b.id = $1 FOR UPDATE`, id).
-				Scan(&b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries, &told, &detail, &live, &moves)
+				Scan(&b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries, &b.AgentTries, &b.AgentReason, &told, &detail, &live, &moves)
 			if err != nil {
 				return err
 			}

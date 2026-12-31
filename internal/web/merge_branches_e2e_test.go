@@ -221,7 +221,23 @@ func TestV2RunPushesItsBranchAndIsOver(t *testing.T) {
 		t.Fatal("main moved before the queue looked")
 	}
 
-	// A second one conflicts with the first, and a third fails a check: neither stops the line, or moves main.
+	defer func() {
+		if t.Failed() {
+			t.Log(g.one(`SELECT coalesce(string_agg(state || ' ' || why || ' ' || created_at, E'\n' ORDER BY created_at), '') FROM repo_merge_trains`))
+		}
+	}()
+	// Plain Go merges the single clean branch without waking a merge agent.
+	for range 3 {
+		if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		g.deliver()
+	}
+	if got := g.one(`SELECT state || ': ' || detail FROM merge_branches WHERE run_id = $1`, runs[0].id); !strings.HasPrefix(got, "live: ") {
+		t.Fatalf("branch 0 is %s", got)
+	}
+
+	// A second one conflicts with the first, and a third fails a check: plain Go hands each to a merge agent without moving main or stopping the line.
 	runs[1].commit(t, "Another one", map[string]string{"one.txt": "2\n"})
 	runs[2].commit(t, "Break", map[string]string{"broken.txt": "x\n"})
 	for _, r := range runs[1:] {
@@ -230,26 +246,21 @@ func TestV2RunPushesItsBranchAndIsOver(t *testing.T) {
 		}
 		g.moveTo(r, "next")
 	}
-	defer func() {
-		if t.Failed() {
-			t.Log(g.one(`SELECT coalesce(string_agg(state || ' ' || why || ' ' || created_at, E'\n' ORDER BY created_at), '') FROM repo_merge_trains`))
-		}
-	}()
 	for range 6 {
 		if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		g.deliver()
 	}
-	for i, want := range []string{"live", "stuck", "stuck"} {
+	for i, want := range []string{"live", "agent", "agent"} {
 		if got := g.one(`SELECT state || ': ' || detail FROM merge_branches WHERE run_id = $1`, runs[i].id); !strings.HasPrefix(got, want+": ") {
 			t.Fatalf("branch %d is %s", i, got)
 		}
 	}
-	if got := g.one(`SELECT detail FROM merge_branches WHERE run_id = $1`, runs[1].id); !strings.Contains(got, "one.txt") {
+	if got := g.one(`SELECT agent_reason || ': ' || detail FROM merge_branches WHERE run_id = $1`, runs[1].id); !strings.HasPrefix(got, "conflict: ") || !strings.Contains(got, "one.txt") {
 		t.Fatalf("the conflict says %q", got)
 	}
-	if got := g.one(`SELECT detail FROM merge_branches WHERE run_id = $1`, runs[2].id); !strings.Contains(got, "whole") {
+	if got := g.one(`SELECT agent_reason || ': ' || detail FROM merge_branches WHERE run_id = $1`, runs[2].id); !strings.HasPrefix(got, "checks_failed: ") || !strings.Contains(got, "whole") {
 		t.Fatalf("the failed check says %q", got)
 	}
 	merge := g.remoteGit("rev-parse", "main")

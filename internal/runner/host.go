@@ -738,6 +738,11 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 			return fail(fmt.Errorf("fetching the run's checkpoint: %w", err))
 		}
 	}
+	if spec.Repo != "" && spec.BotID == "" {
+		if err := m.fetchMergeInputs(ctx, r, filepath.Join(ioDir, MergeInputsName)); err != nil {
+			return fail(fmt.Errorf("fetching merge inputs: %w", err))
+		}
+	}
 	if len(spec.ClaudeModels) > 0 {
 		b, err := json.Marshal(spec.ClaudeModels)
 		if err == nil {

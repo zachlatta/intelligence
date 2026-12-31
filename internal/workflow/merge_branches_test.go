@@ -502,6 +502,8 @@ func TestAConflictOrAFailedCheckIsStuckAndSomebodyHears(t *testing.T) {
 	next, nextSHA := g.reviewed()
 	g.mustPush(run, sha)
 	g.mustPush(next, nextSHA)
+	// Exhaust agent tries so the conflict immediately becomes stuck and notifies the owner.
+	g.exec(`UPDATE merge_branches SET agent_tries = $2 WHERE run_id = $1`, run, mergeAgentTries)
 	w := g.begins(run)
 	g.reports(w, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeConflict, Items: []runner.ContainerTrainItemResult{{RunID: run, Status: runner.PlanConflict, ConflictFiles: []string{"app.go"}}}})
 	g.want(run, mergeStuck)

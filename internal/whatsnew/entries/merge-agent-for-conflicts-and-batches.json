@@ -1,0 +1,7 @@
+{
+  "id": "merge-agent-for-conflicts-and-batches",
+  "title": "A merge agent steps in for conflicts, failed checks, and batches",
+  "summary": "On Merging (/queue), plain code still merges one clean branch at a time, and an agent now steps in automatically when a branch conflicts, fails a check of its own, or three or more branches wait for the same target. Each branch in With an agent links directly to its merge-agent run, which gets a fresh review and risk sign-off before pushing its combined result.",
+  "media": "merge-agent-for-conflicts-and-batches.png",
+  "mediaAlt": "The Merging page showing the updated four-line overview and three waiting branches under With an agent, each linking to the active merge agent run, above a live branch."
+}

@@ -64,6 +64,7 @@ type mergeRow struct {
 	ID                           int64
 	Run, Title, Repo, Target     string
 	State, Detail, Merged        string
+	AgentRun, AgentReason        string
 	Moves                        int // how often the target moved just as it was ready
 	Pushed                       time.Time
 	Started, MergedAt, LiveSince *time.Time
@@ -121,16 +122,17 @@ func readMerges(ctx context.Context, p *pgxpool.Pool, now time.Time) (mergesPage
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return page, err
 	}
-	rows, err := p.Query(ctx, `(SELECT id, run_id::text, title, repo, target, state, detail, moves, merged_sha, pushed_at, started_at, merged_at, live_at
-			FROM merge_branches WHERE state IN ('waiting', 'merging', 'agent', 'stuck', 'merged') ORDER BY id LIMIT 500)
-		UNION ALL (SELECT id, run_id::text, title, repo, target, state, detail, moves, merged_sha, pushed_at, started_at, merged_at, live_at
-			FROM merge_branches WHERE state = 'live' ORDER BY live_at DESC, id DESC LIMIT $1)`, liveShown)
+	rows, err := p.Query(ctx, `(SELECT id, run_id::text, title, repo, target, state, detail, moves, merged_sha, coalesce(agent_run_id::text, ''), agent_reason, pushed_at, started_at, merged_at, live_at
+			FROM merge_branches m WHERE m.state IN ('waiting', 'merging', 'agent', 'stuck')
+				OR m.state = 'merged' AND NOT EXISTS (SELECT 1 FROM merge_branches c WHERE c.carried_by = m.id) ORDER BY id LIMIT 500)
+		UNION ALL (SELECT id, run_id::text, title, repo, target, state, detail, moves, merged_sha, coalesce(agent_run_id::text, ''), agent_reason, pushed_at, started_at, merged_at, live_at
+			FROM merge_branches m WHERE m.state = 'live' AND NOT EXISTS (SELECT 1 FROM merge_branches c WHERE c.carried_by = m.id) ORDER BY live_at DESC, id DESC LIMIT $1)`, liveShown)
 	if err != nil {
 		return page, err
 	}
 	all, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (mergeRow, error) {
 		var r mergeRow
-		return r, row.Scan(&r.ID, &r.Run, &r.Title, &r.Repo, &r.Target, &r.State, &r.Detail, &r.Moves, &r.Merged, &r.Pushed, &r.Started, &r.MergedAt, &r.LiveSince)
+		return r, row.Scan(&r.ID, &r.Run, &r.Title, &r.Repo, &r.Target, &r.State, &r.Detail, &r.Moves, &r.Merged, &r.AgentRun, &r.AgentReason, &r.Pushed, &r.Started, &r.MergedAt, &r.LiveSince)
 	})
 	if err != nil {
 		return page, err

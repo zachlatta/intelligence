@@ -629,6 +629,9 @@ func (c *Config) freshCheckout(ctx context.Context, st Status, cloneURL string) 
 	if err := setStartBase(ctx, env, tmp, start); err != nil {
 		return st, err
 	}
+	if err := applyMergeInputs(ctx, env, tmp, filepath.Join(c.IO, MergeInputsName)); err != nil {
+		return st, fmt.Errorf("applying merge inputs: %w", err)
+	}
 	if err := os.Rename(tmp, repo); err != nil {
 		return st, err
 	}

@@ -77,6 +77,9 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   all merging; `POST /api/merges/{id}/retry` `{}` puts a stuck branch back in line, and `POST /api/merges/{id}/remove`
   `{"why"?}` takes a waiting or stuck one out. For the owner's browser only: 200 `{"message"}`, 403, 404 for no
   such branch, 409 for one that is in another state now.
+- `POST /api/v2/runs/{id}/merge-inputs` and `POST /api/v2/runs/{id}/merge-inputs/{branch}` `{"container_id"}`
+  (host key + `X-Intelligence-Run-Token`): lists and streams the sealed Git bundles of waiting branches assigned to
+  merge-agent run `id` (empty list / 404 for any other run).
 - `POST /api/queue/items/{run_id}/remove` `{"why"?, "undo"?: true}`: takes a run's change out of the
   merge queue, or puts it back; `POST /api/queue/items/{run_id}/prioritize` `{}`: puts it first;
   `POST /api/queue/stop` and `/start` take `{"repo", "why"?}`. These routes and the settings route

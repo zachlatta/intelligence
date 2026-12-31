@@ -179,6 +179,27 @@ func (g MergeGate) Accept(ctx context.Context, p gitproxy.Push, c gitproxy.Commi
 			id, r.Account, hex.EncodeToString(sum[:]), len(c.Bundle), sealed); err != nil {
 			return err
 		}
+		// If this run is a merge agent woken for waiting/conflicting branches, link them (and re-link
+		// any branches carried by an earlier carrier this agent just replaced) so their merge/live
+		// timestamps and notifications follow this combined branch.
+		var maxAgentTries int
+		if err := tx.QueryRow(ctx, `WITH linked AS (
+				UPDATE merge_branches
+				SET state = 'agent',
+				    carried_by = $2,
+				    detail = 'Combined by a merge agent; waiting in line with its result.',
+				    updated_at = $3
+				WHERE agent_run_id = $1 AND state = 'agent'
+				  AND (carried_by IS NULL OR carried_by IN (SELECT id FROM merge_branches WHERE run_id = $1 AND state = 'replaced'))
+				RETURNING agent_tries
+			) SELECT coalesce(max(agent_tries), 0) FROM linked`, r.ID, id, now).Scan(&maxAgentTries); err != nil {
+			return err
+		}
+		if maxAgentTries > 0 {
+			if _, err := tx.Exec(ctx, `UPDATE merge_branches SET agent_tries = $2 WHERE id = $1`, id, maxAgentTries); err != nil {
+				return err
+			}
+		}
 		// From here on every commit on the target is matched with a merge record.
 		if _, err := tx.Exec(ctx, `INSERT INTO merge_targets (account_id, repo, branch, head_sha, read_at, next_read) VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT DO NOTHING`,
 			r.Account, p.Repo, target, c.TargetHead, now); err != nil {
@@ -215,7 +236,7 @@ func bundleAAD(branch int64) string { return fmt.Sprintf("merge_bundles:%d", bra
 
 // dropBranches takes the branches that where names (its arguments from $4 on) out of line, and deletes their commits.
 func dropBranches(ctx context.Context, tx pgx.Tx, now time.Time, state, why, where string, args ...any) error {
-	_, err := tx.Exec(ctx, `WITH gone AS (UPDATE merge_branches SET state = $1, detail = $2, updated_at = $3 WHERE `+where+` RETURNING id)
+	_, err := tx.Exec(ctx, `WITH gone AS (UPDATE merge_branches SET state = $1, train_id = NULL, detail = $2, updated_at = $3 WHERE `+where+` RETURNING id)
 		DELETE FROM merge_bundles WHERE branch_id IN (SELECT id FROM gone)`, append([]any{state, why, now}, args...)...)
 	return err
 }
@@ -295,7 +316,7 @@ func (e *Engine) LandingHeld(ctx context.Context, host, container string) (held 
 // RetryMerge puts a stuck branch back in line, and RemoveMerge takes a waiting or stuck one out for good.
 func (e *Engine) RetryMerge(ctx context.Context, a QueueActor, id int64) error {
 	return e.ownerMerge(ctx, a, id, "merges.retry", []string{mergeStuck}, "", func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'waiting', tries = 0, detail = '', files = '{}', told = '', next_try = NULL, moves = 0, asked_at = $2, updated_at = $2 WHERE id = $1`, id, e.Now())
+		_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'waiting', tries = 0, agent_run_id = NULL, agent_tries = 0, agent_reason = '', detail = '', files = '{}', told = '', next_try = NULL, moves = 0, asked_at = $2, updated_at = $2 WHERE id = $1`, id, e.Now())
 		return err
 	})
 }
@@ -306,7 +327,13 @@ func (e *Engine) RemoveMerge(ctx context.Context, a QueueActor, id int64, why st
 		return err
 	}
 	return e.ownerMerge(ctx, a, id, "merges.remove", []string{mergeStuck, mergeWaiting}, why, func(tx pgx.Tx) error {
-		return dropBranches(ctx, tx, e.Now(), mergeRemoved, strings.TrimSuffix("Taken out by the owner: "+why, ": "), "id = $4", id)
+		now := e.Now()
+		detail := strings.TrimSuffix("Taken out by the owner: "+why, ": ")
+		if err := dropBranches(ctx, tx, now, mergeRemoved, detail, "id = $4", id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'stuck', carried_by = NULL, detail = $2, updated_at = $3 WHERE carried_by = $1`, id, detail, now)
+		return err
 	})
 }
 

@@ -48,9 +48,11 @@ type mergeBranch struct {
 	Run, Repo, Target, SHA, Title string
 	State, Train                  string
 	Tries                         int
+	AgentTries                    int
+	AgentReason                   string
 }
 
-const mergeBranchCols = `b.id, b.account_id, b.run_id::text, b.repo, b.target, b.sha, b.title, b.state, coalesce(b.train_id::text, ''), b.tries`
+const mergeBranchCols = `b.id, b.account_id, b.run_id::text, b.repo, b.target, b.sha, b.title, b.state, coalesce(b.train_id::text, ''), b.tries, b.agent_tries, b.agent_reason`
 
 func (b mergeBranch) key() queueRepo { return queueRepo{b.Account, b.Repo} }
 
@@ -62,9 +64,18 @@ func (e *Engine) reconcileMerges(ctx context.Context) error {
 	now := e.Now()
 	errs := []error{
 		pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-			return dropBranches(ctx, tx, now, mergeRemoved, fellWhy, "id IN (SELECT b.id FROM merge_branches b WHERE b.state IN ('waiting', 'stuck') AND "+branchFell+")")
+			if err := dropBranches(ctx, tx, now, mergeRemoved, fellWhy,
+				"id IN (SELECT b.id FROM merge_branches b WHERE (b.state IN ('waiting', 'stuck') OR b.state = 'agent' AND b.agent_run_id IS NULL AND b.carried_by IS NULL) AND "+branchFell+")"); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `UPDATE merge_branches b
+				SET state = 'stuck', carried_by = NULL, detail = $1, updated_at = $2
+				WHERE b.state = 'agent' AND b.carried_by IN (SELECT c.id FROM merge_branches c WHERE c.state = 'removed')`,
+				"The merge agent's combined branch could not be merged: "+fellWhy, now)
+			return err
 		}),
 		e.settleMerges(ctx),
+		e.reconcileMergeAgents(ctx),
 	}
 	rows, err := e.p.Query(ctx, `SELECT DISTINCT b.account_id, b.repo FROM merge_branches b WHERE b.state = 'waiting'
 		AND NOT EXISTS (SELECT 1 FROM merge_switch w WHERE w.account_id = b.account_id AND w.stopped) ORDER BY 1, 2 LIMIT 500`)
@@ -163,7 +174,7 @@ func (e *Engine) mergeLane(ctx context.Context, tx pgx.Tx, k queueRepo) (string,
 
 func readMergeBranch(row pgx.Row) (mergeBranch, error) {
 	var b mergeBranch
-	err := row.Scan(&b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries)
+	err := row.Scan(&b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries, &b.AgentTries, &b.AgentReason)
 	return b, err
 }
 
@@ -501,20 +512,39 @@ func (e *Engine) mergeEnded(ctx context.Context, tx pgx.Tx, b mergeBranch, t mer
 		return err
 	}
 	stuck := false
+	agentReason := ""
 	switch tr.Outcome {
 	case runner.TrainOutcomeConflict:
-		stuck, why = true, "It conflicts with "+b.Target+" in "+listOf(item.ConflictFiles, 10)+"."
+		stuck, agentReason, why = true, agentReasonConflict, "It conflicts with "+b.Target+" in "+listOf(item.ConflictFiles, 10)+"."
 	case runner.TrainOutcomeChecksFailed:
 		why += failingOutput(tr.Checks)
 		if stuck = trainCulprit(tr); !stuck { // the target fails the check without it, or nobody could tell
 			return b.again(ctx, tx, why, now)
 		}
+		agentReason = agentReasonChecksFailed
 	case runner.TrainOutcomePolicyMismatch:
 		stuck = true
 	case runner.TrainOutcomeBaseMoved, runner.TrainOutcomeLaneTimeout: // costs it no try
 		return b.movedUnder(ctx, tx, now)
 	default:
 		return b.again(ctx, tx, why, now)
+	}
+	var carries bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM merge_branches WHERE carried_by = $1)`, b.ID).Scan(&carries); err != nil {
+		return err
+	}
+	if stuck && agentReason != "" && !carries && e.ContainerRuntime && b.AgentTries < mergeAgentTries {
+		_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'agent', train_id = NULL, agent_run_id = NULL, agent_reason = $2, detail = $3, files = $4, next_try = NULL, updated_at = $5 WHERE id = $1`,
+			b.ID, agentReason, why, notNil(item.ConflictFiles), now)
+		return err
+	}
+	if stuck && carries {
+		if err := dropBranches(ctx, tx, now, mergeRemoved, "Combined branch could not be merged: "+why, "id = $4", b.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'stuck', carried_by = NULL, detail = $2, files = $3, updated_at = $4 WHERE carried_by = $1`,
+			b.ID, why, notNil(item.ConflictFiles), now)
+		return err
 	}
 	state := mergeWaiting
 	if stuck {
@@ -538,6 +568,17 @@ func (b mergeBranch) again(ctx context.Context, tx pgx.Tx, why string, now time.
 	tries, state := b.Tries+1, mergeWaiting
 	if tries >= mergeTries {
 		state, why = mergeStuck, fmt.Sprintf("It was tried %d times without a result: %s", tries, why)
+		var carries bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM merge_branches WHERE carried_by = $1)`, b.ID).Scan(&carries); err != nil {
+			return err
+		}
+		if carries {
+			if err := dropBranches(ctx, tx, now, mergeRemoved, "Combined branch could not be merged: "+why, "id = $4", b.ID); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = 'stuck', carried_by = NULL, detail = $2, updated_at = $3 WHERE carried_by = $1`, b.ID, why, now)
+			return err
+		}
 	}
 	_, err := tx.Exec(ctx, `UPDATE merge_branches SET state = $2, train_id = NULL, detail = $3, tries = $4, updated_at = $5, asked_at = $5, next_try = $6 WHERE id = $1`,
 		b.ID, state, why, tries, now, now.Add(time.Duration(tries)*mergeTryAgain))
@@ -570,7 +611,7 @@ func (e *Engine) settleMerges(ctx context.Context) error {
 	}
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (o open, err error) {
 		b := &o.b
-		return o, row.Scan(&o.train, &b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries)
+		return o, row.Scan(&o.train, &b.ID, &b.Account, &b.Run, &b.Repo, &b.Target, &b.SHA, &b.Title, &b.State, &b.Train, &b.Tries, &b.AgentTries, &b.AgentReason)
 	})
 	if err != nil {
 		return err
@@ -660,7 +701,7 @@ func (e *Engine) afterMerge(ctx context.Context, b mergeBranch, merged bool) {
 		}
 		e.afterCommit(ctx, e.reconcileDependenciesBestEffort)
 	}
-	if err := errors.Join(e.startMerge(ctx, b.key()), e.tellMerges(ctx)); err != nil && ctx.Err() == nil {
+	if err := errors.Join(e.reconcileMergeAgents(ctx), e.startMerge(ctx, b.key()), e.tellMerges(ctx)); err != nil && ctx.Err() == nil {
 		log.Printf("after the merge of branch %d: %v", b.ID, err)
 	}
 }

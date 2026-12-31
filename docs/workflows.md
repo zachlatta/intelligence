@@ -3759,9 +3759,15 @@ repository's one line by when it was pushed.
 2. The landing step runs `git push origin HEAD:merge/<target branch>/<run>`, and the run is over.
 3. The queue merges a repository's branches one at a time, the oldest first: an ordinary Git merge that keeps the
    original commits, the checks on the result, then a push to GitHub. It is plain code, with no agent.
-4. A conflict or a failed check leaves the branch **stuck**: whoever asked is told, and the others go on. An agent that
-   resolves it is not built yet. Its place is there: the state `agent`, and `carried_by`, the branch that merges
-   others with it.
+4. An agent steps in only for a conflict, a failed check of the branch's own, or three or more branches waiting
+   for the same target (`internal/workflow/merge_agent.go`, built-in workflow `merge_agent`). The host fetches the
+   assigned sealed branch bundles (`POST /api/v2/runs/{id}/merge-inputs`) and unbundles them as local
+   `refs/heads/merge-input/<branch_id>` refs in the container checkout. The agent resolves the conflict or fixes the
+   check, gets a fresh sub-agent review and risk sign-off (asking the owner if the resolution touches risky paths),
+   and pushes its combined branch (`merge/<target>/<agent-run>`), ending immediately with zero waiting. Its pushed
+   branch carries the original branches (`carried_by`), so when plain Go merges it every original run gets its own
+   `merged_at`, `merged_sha`, `live_at`, and notification. On repeated failure (past two agent tries) the branch is
+   marked **stuck** and the owner and requester are told while the rest of the queue goes on.
 
 A run does this once the gateway takes pushes: `workflow_runs.merge_target` is recorded as its container is first made, if every live
 gateway says that it does (`gateway_heartbeats.takes_pushes`), and its prompts then say to push (`V2PushRule`), whatever the saved
@@ -3811,6 +3817,9 @@ No run waits for a merge. `/queue` shows every branch by state, and stops or sta
   without landing, as a release does. V1 landings, V2 landings and releases that ask later wait for it, those that asked earlier go before it, and
   the line's limits hold: a merge keeps the others waiting for 20 minutes at most, and a landing has 20 minutes to take its turn. It holds
   in a repository without a queue file too, while it has a branch to merge.
+- **Shadow queue retirement.** V2 runs with `workflow_runs.merge_target` set are excluded from the legacy shadow
+  planner (`findV2Queues`, `queueLine` in `internal/workflow/merge_queue.go`), so they never enroll repositories in
+  `repo_queue_settings` or duplicate plans in `repo_queue_items`. Legacy V1 runs continue using `/queue/releases`.
 - **A target that keeps moving.** What pushes to the target by itself, without `intelligence workflow land`, is in no line. When the target
   moved, or stayed busy, the branch loses no try. The page counts it (`merge_branches.moves`), and after five times whoever asked and the owner are told, once.
 - **The land service and a run that pushes.** `intelligence workflow land` refuses such a run with the push command, but for the very

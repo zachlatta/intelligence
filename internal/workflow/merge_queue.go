@@ -108,7 +108,7 @@ func (e *Engine) ReconcileMergeQueue(ctx context.Context) error {
 func (e *Engine) findV2Queues(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT DISTINCT r.account_id, r.repo, r.host, coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), '')
 		FROM workflow_runs r JOIN land_approvals a ON a.run_id = r.id
-		WHERE r.runtime = 'container' AND r.finished_at IS NULL
+		WHERE r.runtime = 'container' AND r.merge_target = '' AND r.finished_at IS NULL
 		  AND coalesce((SELECT c.sha FROM signoff_changes c WHERE c.run_id = r.id ORDER BY c.id DESC LIMIT 1), '') <> ''`)
 	if err != nil {
 		return err
@@ -363,7 +363,7 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 			GROUP BY p.checkpoint_id, p.head HAVING bool_and(p.uploaded_at IS NOT NULL) ORDER BY max(p.created_at) DESC LIMIT 1) n ON true
 		LEFT JOIN LATERAL (SELECT * FROM run_artifacts p WHERE p.run_id = r.id AND p.head = n.head AND p.kind = 'bundle' AND p.uploaded_at IS NOT NULL AND p.expires_at > $2
 			ORDER BY p.checkpoint_id = n.checkpoint_id DESC, p.created_at DESC LIMIT 1) p ON true
-		WHERE r.account_id = $1 AND r.finished_at IS NULL
+		WHERE r.account_id = $1 AND r.finished_at IS NULL AND r.merge_target = ''
 		  AND NOT EXISTS (SELECT 1 FROM workflow_run_events l WHERE l.run_id = r.id AND l.kind IN ('landed', 'land_landed') AND l.id > coalesce(c.approved_event_id, c.ask_event_id, 0))
 		ORDER BY i.priority_rank NULLS LAST, c.approved_at NULLS LAST, r.id`, k.account, e.Now())
 	if err != nil {
