@@ -218,6 +218,9 @@ func cliExec(args []string, home string, stderr io.Writer, probe func(string) er
 			env, routed, _, _ = RouteWithOverlay(os.Environ(), args, off, tok, probe)
 			note = fmt.Sprintf("agy's overlay: %v: starting %s on this host's own login", err, filepath.Base(args[0]))
 		}
+		for _, n := range o.Notes {
+			fmt.Fprintf(stderr, "client exec: %s\n", n)
+		}
 	}
 	args = routed
 	if note != "" {

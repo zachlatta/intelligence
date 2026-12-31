@@ -489,3 +489,16 @@ func TestExecPlanSendsABotsAgyThroughItsLanesRelayRoute(t *testing.T) {
 		}
 	}
 }
+
+// A note that comes with a routed agent (what agy's overlay left as it was) reaches stderr; the
+// agent stays routed.
+func TestExecPlanKeepsARoutedAgentsNote(t *testing.T) {
+	t.Parallel()
+	client := func(env, args []string) ([]string, []string, string, bool) {
+		return append(slices.Clone(env), "CLIENT_GATEWAY=agy"), args, "brain stays", true
+	}
+	gotEnv, _, notes, err := execPlan([]string{"HOME=" + t.TempDir()}, []string{"agy"}, time.Now(), relayUp, 0, client)
+	if err != nil || !has(gotEnv, "CLIENT_GATEWAY=agy") || !slices.Equal(notes, []string{"brain stays"}) {
+		t.Fatalf("%v %q %v", gotEnv, notes, err)
+	}
+}

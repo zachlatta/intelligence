@@ -234,7 +234,8 @@ func routeRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(ad
 // ClientRoute points a Paseo agent at the gateway with the host's client gateway token
 // (clientgw.AgentRoute, the same route `intelligence client exec` gives an interactive CLI). routed
 // false leaves env and args as they were, with note saying why when the client gateway is set up
-// but cannot take the agent; a host with no client gateway declines silently.
+// but cannot take the agent; a host with no client gateway declines silently. A routed agent's note
+// is something to report about its start.
 type ClientRoute func(env, args []string) (outEnv, outArgs []string, note string, routed bool)
 
 // CodexGatewayArgs is Codex's args (args[0] the binary) with the gateway's /openai route at base as

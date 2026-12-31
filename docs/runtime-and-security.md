@@ -1217,6 +1217,17 @@ each CLI behaves behind it.
       each start. agy evicts a credential a server rejects: through the overlay, a revoked token
       removes only the placeholder, and the host's own login is never sent to the gateway. New
       files agy writes at the top of the overlay stay there.
+      In an overlay of a Gemini directory (`--gemini-dir` or `GEMINI_HOME`, not `$HOME`), agy's
+      `brain` and `conversations` are kept in the source's app data directory, since T3 Code reads
+      there what a swarm is doing, follows no link, and stops a turn that looks idle for 15 minutes.
+      Each start makes them there (0700) if they are missing, and moves ones an earlier start left
+      in the overlay: directory and link change places in one step (`renameat2` on Linux,
+      `renamex_np` on macOS), under a lock on both app data directories. A move waits for a later
+      start while an agy uses the overlay or the source (by its flag, `GEMINI_HOME`, `HOME` or, on
+      Linux, an open file). Nothing is merged or overwritten: with a real directory on both sides, a
+      link or file that does not belong, or the two on different filesystems, they stay as they are.
+      agy starts in every case, with the reason on stderr. `worktrees` stays in the overlay, since
+      Git worktrees hold its absolute path.
     - Every other credential variable is dropped.
     - An endpoint variable already set to the gateway's own route (`ANTHROPIC_BASE_URL` to its
       `/anthropic`, `CLOUD_CODE_URL` to its `/google`; a T3 Code instance's environment) is routed

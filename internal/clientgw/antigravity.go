@@ -65,6 +65,8 @@ type Overlay struct {
 	AppData string
 	// Roots is the trust bundle written for SSL_CERT_FILE: BaseRoots (or the system's) and CA.
 	Roots, BaseRoots, CA string
+	// Notes is what BuildOverlay left as it was, and why, for the caller to say on stderr.
+	Notes []string
 }
 
 // geminiDirFlags and appDataFlags are agy's spellings of those flags.
@@ -224,7 +226,9 @@ var systemRoots = []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs
 // BuildOverlay makes o for one agy start: every entry of the source linked in but the app data
 // directory's token file (and, for a home, .gemini and the app data directory, made as
 // directories down to it), the placeholder written there with tok, and the trust bundle. Entries
-// already there are kept, so what agy wrote in the overlay stays.
+// already there are kept, so what agy wrote in the overlay stays, but for the stateDirs of a Gemini
+// directory's overlay, which are kept in the source (shareState). What that left alone is in
+// o.Notes, and is no error.
 func BuildOverlay(o *Overlay, tok string, now time.Time) error {
 	gem, gemSrc := o.Path, o.Source
 	if o.Home {
@@ -237,6 +241,9 @@ func BuildOverlay(o *Overlay, tok string, now time.Time) error {
 		return err
 	}
 	app, appSrc := filepath.Join(gem, o.AppData), filepath.Join(gemSrc, o.AppData)
+	if !o.Home {
+		o.shareState(app, appSrc)
+	}
 	if err := linkExcept(app, appSrc, agyTokenFile); err != nil {
 		return err
 	}

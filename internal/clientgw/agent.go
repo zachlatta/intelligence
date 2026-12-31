@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/sandbox"
@@ -16,7 +17,7 @@ import (
 // schedule's, a run's agy), and it gives each what `intelligence client exec` gives an interactive
 // CLI, with the setup and token in the agent's HOME. A host with no client gateway, a HOME-less
 // agent and a CLI it does not route are declined silently; any other refusal says why, and leaves
-// env and args as they were.
+// env and args as they were. A routed agy's note is what its overlay left alone (Overlay.Notes).
 func AgentRoute(probe func(gatewayURL string) error, now func() time.Time) sandbox.ClientRoute {
 	return func(env, args []string) ([]string, []string, string, bool) {
 		home := envValue(env, "HOME")
@@ -48,8 +49,9 @@ func AgentRoute(probe func(gatewayURL string) error, now func() time.Time) sandb
 			if err := BuildOverlay(o, tok, now()); err != nil {
 				return env, args, fmt.Sprintf("agy's overlay: %v: starting %s on this host's own login", err, filepath.Base(args[0])), false
 			}
+			note = strings.Join(o.Notes, "; ")
 		}
-		return outEnv, outArgs, "", true
+		return outEnv, outArgs, note, true
 	}
 }
 

@@ -144,6 +144,9 @@ func execPlan(env, args []string, now time.Time, dial func(string) error, leaseW
 					cEnv = routeBotAgy(cEnv, ra.Relay, id)
 				}
 			}
+			if cNote != "" {
+				return cEnv, cArgs, []string{cNote}, nil
+			}
 			return cEnv, cArgs, nil, nil
 		}
 		if cNote != "" {
