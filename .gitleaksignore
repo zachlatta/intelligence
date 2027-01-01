@@ -4,3 +4,5 @@
 1218a0187514d1cb67f4578d60e081e2b1e5f232:internal/web/credential_ask_test.go:generic-api-key:294
 # False positive: the name of a stored setting in QuietFor.kt (KEY_ENDED).
 55d2a4ca35d9b1cc820a2a476a15d0782cf96217:android/app/src/main/java/com/zachlatta/intelligence/QuietFor.kt:generic-api-key:94
+# False positive: the SHA-256 of the test word k:1 in TestTheOldTrailsAreInAudit.
+29f596852749dcc561ddc52cab328914cfbe0bf5:internal/db/audit_upgrade_test.go:generic-api-key:141
