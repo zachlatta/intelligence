@@ -93,3 +93,39 @@ func TestMintRefusesShellsItShouldNot(t *testing.T) {
 		t.Errorf("two owners: %v", err)
 	}
 }
+
+// A shell whose host went away for good ends by itself, and what was approved for it with it; one whose
+// host only slept goes on.
+func TestSweepEndsLostShells(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	lost, never, kept := f.shell(t, 1, "host-a"), f.shell(t, 1, "host-a"), f.shell(t, 1, "host-a")
+	f.mint(t, Owner{ShellID: lost}, "ir-l-g0", 0)
+	f.mint(t, Owner{ShellID: kept}, "ir-k-g0", 0)
+	f.clk.add(ShellLostAfter - time.Hour)
+	f.mint(t, Owner{ShellID: kept}, "ir-k-g0", 0) // after a long sleep
+	if _, err := f.s.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ended := func(id string) (reason string) {
+		t.Helper()
+		if err := f.d.Owner.QueryRow(ctx, `SELECT end_reason FROM shell_sessions WHERE id = $1`, id).Scan(&reason); err != nil {
+			t.Fatal(err)
+		}
+		return reason
+	}
+	if ended(lost)+ended(never)+ended(kept) != "" {
+		t.Error("ended within a day")
+	}
+	f.clk.add(2 * time.Hour)
+	if _, err := f.s.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ended(lost) != "lost" || ended(never) != "lost" || ended(kept) != "" {
+		t.Errorf("after a day: %q %q %q", ended(lost), ended(never), ended(kept))
+	}
+	var trail int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE action = 'shell.end' AND actor_kind = 'server'`).Scan(&trail); err != nil || trail != 2 {
+		t.Errorf("%d audit events (%v)", trail, err)
+	}
+}

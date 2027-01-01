@@ -614,7 +614,7 @@ func verifyAccountReviewTarget(ctx context.Context, tx pgx.Tx, account int64, ki
 	case "standing_input":
 		query = `SELECT 1 FROM workflow_standing_inputs WHERE account_id=$1 AND id=$2::uuid`
 	case "run_access":
-		query = `SELECT 1 FROM secret_approvals WHERE account_id=$1 AND id=$2::uuid`
+		query = `SELECT 1 FROM secret_approvals WHERE account_id=$1 AND id=$2::uuid AND run_id IS NOT NULL`
 	case "devbox":
 		query = `SELECT 1 FROM devbox_proposals WHERE account_id=$1 AND id=$2::uuid`
 	case "schedule":

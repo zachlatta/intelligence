@@ -45,7 +45,7 @@ One binary, with these commands:
 - `intelligence runner [checkpoint [--out DIR]]`: a V2 run container's command: it clones the run's
   repository, restores its checkpoint, serves its own Paseo daemon to the host on a socket, and
   writes checkpoints (Run containers (V2), below).
-- `intelligence shell [--repo <owner>/<repo>]`: a person's shell in an idle V2 container on their host,
+- `intelligence shell [--repo <owner>/<repo>] [--secret <name>]...`: a person's shell in an idle V2 container on their host,
   with the agents ready in it, removed when the shell ends (Shell sessions (V2) in `docs/runtime-and-security.md`).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key. `intelligence workflow input
@@ -562,7 +562,7 @@ The hierarchy is hosts > workspaces > agents:
 - Run credentials and the agent API gateway (V2; only the run-credential routes below write
   them, and nothing in V1 calls those):
   `shell_sessions` (each `intelligence shell`: its host, repository, image, start and end; ending one
-  revokes its credential),
+  revokes its credential), with the view `shell_approval_status` (what each asked its owner for),
   `run_credentials` (each run container's root credential: its run, host, container id, generation, scopes, the token's SHA-256
   only, last heartbeat, idle timeout, hard expiry, suspension, and revocation in `revoked_at` with
   `revoke_reason`; at most one live credential per run; revoking one revokes everything

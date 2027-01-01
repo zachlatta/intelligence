@@ -18,15 +18,23 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
-const shellUsage = `usage: intelligence shell [--repo <owner>/<repo>]
+const shellUsage = `usage: intelligence shell [--repo <owner>/<repo>] [--secret <name>]...
 
 Opens a shell in a new, idle V2 container on this host, and removes the container when the shell ends.
-Claude Code, Codex and Antigravity are ready in it, through the gateway, with the image's tools, git,
-read-only PDW and the proxy secrets ($INTELLIGENCE_SECRETS_URL/<name>/<path>) that are granted to the
-account or the repository and need no approval. No login or key is in the container.
+Claude Code, Codex and Antigravity are ready in it, through the gateway, with the image's tools and git.
+No login or key is in the container.
+
+Read-only PDW and proxy secrets need your yes for each shell, unless they are granted to the account or
+the repository with no approval. The shell opens at once and says what waits. You approve or deny it on
+the Shells page (/shells) of Intelligence, signed in. A yes is for that shell alone and ends with it. A
+no stands until you open another. PDW is asked for in every shell, when the account has it.
 
   --repo   check this GitHub repository out and start in it: <owner>/<repo>, its URL, or its name alone
            when this account's hosts report only one with it. Without it the shell starts in an empty home.
+
+  --secret ask for this proxy secret of the account (/proxy-secrets), by its name, as the shell opens;
+           repeatable. Using one asks for it too. Call it at $INTELLIGENCE_SECRETS_URL/<name>/<path>,
+           with each / in the name as %2F. Its value never enters the container.
 
 Everything in the container goes when the shell ends, commits that nobody pushed included, and a shell
 cannot push. Input that is not a terminal is run as a script: echo 'make test' | intelligence shell --repo <owner>/<repo>
@@ -41,6 +49,14 @@ func runShell(ctx context.Context, args []string, getenv func(string) string, st
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	repo := fs.String("repo", "", "")
+	var secrets []string
+	fs.Func("secret", "", func(v string) error {
+		if strings.TrimSpace(v) == "" {
+			return errors.New("want a secret's name")
+		}
+		secrets = append(secrets, strings.TrimSpace(v))
+		return nil
+	})
 	err := fs.Parse(args)
 	switch {
 	case errors.Is(err, flag.ErrHelp):
@@ -70,7 +86,7 @@ func runShell(ctx context.Context, args []string, getenv func(string) string, st
 
 	in, inTTY := termios(stdin)
 	_, outTTY := termios(stdout)
-	spec := runner.ShellSpec{Repo: *repo, TTY: inTTY && outTTY, Stdin: stdin, Stdout: stdout, Stderr: stderr}
+	spec := runner.ShellSpec{Repo: *repo, Secrets: secrets, TTY: inTTY && outTTY, Stdin: stdin, Stdout: stdout, Stderr: stderr}
 	for _, k := range []string{"TERM", "COLORTERM"} {
 		if v := getenv(k); v != "" && spec.TTY {
 			spec.Env = append(spec.Env, k+"="+v)

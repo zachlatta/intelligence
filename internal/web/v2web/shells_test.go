@@ -3,6 +3,7 @@ package v2web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/web/webtest/app"
 )
 
@@ -17,6 +19,7 @@ type shellRig struct {
 	t *testing.T
 	h *testServer
 	d dbtest.DB
+	b *secretbroker.Broker // what the server asks as a shell opens, as the broker's role
 }
 
 // demoAccess is the secret broker's access check: the App reaches github.com/example/demo alone.
@@ -32,8 +35,12 @@ func (demoAccess) GitHubAccess(_ context.Context, _ int64, repo string) (secretb
 
 func newShellRig(t *testing.T) shellRig {
 	t.Helper()
-	h, d := app.DBServer(t, func(c *Config) { c.GitHubAccess = demoAccess{} })
-	return shellRig{t, h, d}
+	g := shellRig{t: t, b: &secretbroker.Broker{}}
+	g.h, g.d = app.DBServer(t, func(c *Config) {
+		c.GitHubAccess, c.SecretRequests, c.PublicURL = demoAccess{}, g.b, "https://intelligence.example.com"
+	})
+	g.b.DB = dbtest.SecretBroker(t, g.d)
+	return g
 }
 
 func (g shellRig) post(key, path, body string, want int) string {
@@ -145,4 +152,81 @@ func TestShellSessionRepositories(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.post(key, "/api/v2/shells", `{"repo":""}`, http.StatusForbidden)
+}
+
+// A shell that opens asks for PDW and the secrets it names. The owner sees what each opens with SQL, and
+// decides in their browser alone: not with a host's key, not another account, and not once it has ended.
+func TestShellAccessIsTheOwnersToDecide(t *testing.T) {
+	t.Parallel()
+	g := newShellRig(t)
+	key := keyOf(t, g.h, "host-a")
+	publishTestImage(t, g.d, testImageDigest)
+	if s := g.open(key, ""); len(s.Access) != 0 || s.ApproveAt != "https://intelligence.example.com/shells" {
+		t.Errorf("an account with no PDW: %+v", s)
+	}
+	browser := func(path, body string, want int) string {
+		t.Helper()
+		rec := call(t, g.h, http.MethodPost, path, body, sameOriginFetch)
+		if rec.Code != want {
+			t.Fatalf("POST %s: %d %s, want %d", path, rec.Code, rec.Body, want)
+		}
+		return rec.Body.String()
+	}
+	browser("/api/secret-catalog", `{"name":"pdw","engine":"pdw","sensitivity":"high"}`, http.StatusCreated)
+	browser("/api/proxy-secrets", `{"name":"acme/BILLING_API","vault_item_id":"4f1c2b8e-1d2a-4c3b-9e8f-0a1b2c3d4e5f","host":"api.billing.example.com","path_prefix":"/v1/invoices","methods":["GET"],"header_name":"Authorization","header_scheme":"Bearer"}`, http.StatusCreated)
+	openWith := func(body string) (s runner.ShellSession) {
+		t.Helper()
+		if err := json.Unmarshal([]byte(g.post(key, "/api/v2/shells", body, http.StatusCreated)), &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	g.post(key, "/api/v2/shells", `{"secrets":["two words"]}`, http.StatusBadRequest)
+	first := openWith(`{"repo":"","secrets":["acme/BILLING_API","acme/NONE"]}`)
+	if fmt.Sprint(first.Access) != "[{pdw true awaiting_approval} {acme/BILLING_API false awaiting_approval} {acme/NONE false unknown}]" {
+		t.Errorf("access %v", first.Access)
+	}
+	second := openWith(`{"repo":"","secrets":["acme/BILLING_API"]}`)
+
+	approval := func(shell, name string) (id string) {
+		t.Helper()
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM shell_approval_status WHERE shell_id = $1 AND catalog_name = $2`, shell, name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	query := `{"query":"SELECT catalog_name, proxy_host, proxy_path, proxy_methods, effective_status FROM shell_approval_status WHERE shell_id = '` + first.ID + `' ORDER BY 1"}`
+	rows := g.post(key, "/api/sql", query, http.StatusOK)
+	for _, want := range []string{"api.billing.example.com", "/v1/invoices", "GET", `"pending"`} {
+		if !strings.Contains(rows, want) {
+			t.Errorf("SQL has no %s: %s", want, rows)
+		}
+	}
+	if strings.Contains(rows, "4f1c2b8e") || strings.Contains(rows, "Bearer") {
+		t.Errorf("SQL shows more than what it opens: %s", rows)
+	}
+	secret := "/api/secret-approvals/" + approval(first.ID, "acme/BILLING_API")
+	g.post(key, secret+"/approve", "{}", http.StatusUnauthorized) // the shell's own host
+	other := webtest.OtherAccountCookie(t, g.h, "other")
+	if rec := call(t, g.h, http.MethodPost, secret+"/approve", "{}", sameOriginFetch, other); rec.Code != http.StatusNotFound {
+		t.Errorf("another account: %d", rec.Code)
+	}
+	browser(secret+"/approve", "{}", http.StatusNoContent)
+	browser(secret+"/deny", "{}", http.StatusNotFound)
+	browser("/api/secret-approvals/"+approval(first.ID, "pdw")+"/deny", "{}", http.StatusNoContent)
+	var left int
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM shell_approval_status WHERE shell_id = $1 AND actionable`, second.ID).Scan(&left); err != nil || left != 2 {
+		t.Errorf("the other shell waits for %d, want its own 2 (%v)", left, err)
+	}
+	g.post(key, "/api/v2/shells/"+second.ID+"/end", `{"reason":"exit","exit_code":0}`, http.StatusOK)
+	if msg := browser("/api/secret-approvals/"+approval(second.ID, "pdw")+"/approve", "{}", http.StatusConflict); !strings.Contains(msg, "shell has ended") {
+		t.Errorf("after its end: %s", msg)
+	}
+	var run int
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM secret_approval_status) + (SELECT count(*) FROM pending_review_requests)`).Scan(&run); err != nil || run != 0 {
+		t.Errorf("%d of them show as a run's (%v)", run, err)
+	}
+	if rec := call(t, g.h, http.MethodGet, "/shells", "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/shells.js") {
+		t.Errorf("page: %d", rec.Code)
+	}
 }

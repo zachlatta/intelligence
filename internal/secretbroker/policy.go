@@ -147,6 +147,9 @@ var nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 
 // validName is whether n can be a catalog name: what secret_catalog's check allows, and no
 // credential.
-func validName(n string) bool {
+func validName(n string) bool { return ValidName(n) }
+
+// ValidName is validName for who passes a name on to the broker.
+func ValidName(n string) bool {
 	return nameRE.MatchString(n) && agenttext.Validate(n) == nil
 }

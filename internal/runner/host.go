@@ -59,6 +59,7 @@ type HostConfig struct {
 	Heartbeat          time.Duration // the run credential's heartbeat and renewal check; default a minute
 	RenewBefore        time.Duration // renew a credential or gateway token this long before it ends; default an hour
 	TryStop            time.Duration // how long a run's end waits for its environment try to remove itself, before it removes the try; default a minute
+	ShellPoll          time.Duration // how often an open shell looks for the owner's decision on its PDW; default 5 seconds
 	StopGrace          time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
 	SessionSyncTimeout time.Duration // pre-transition session metadata sync cap; default 3 seconds
 	// BeforeRemove, when set, is called just before a run's container stops: at its removal, after the last
@@ -396,7 +397,7 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 	for _, d := range []struct {
 		v   *time.Duration
 		def time.Duration
-	}{{&cfg.ReadyTimeout, 30 * time.Minute}, {&cfg.Heartbeat, time.Minute}, {&cfg.RenewBefore, time.Hour}, {&cfg.StopGrace, 30 * time.Second}, {&cfg.TryStop, time.Minute}, {&cfg.BuildPoll, 5 * time.Second}} {
+	}{{&cfg.ReadyTimeout, 30 * time.Minute}, {&cfg.Heartbeat, time.Minute}, {&cfg.RenewBefore, time.Hour}, {&cfg.StopGrace, 30 * time.Second}, {&cfg.TryStop, time.Minute}, {&cfg.BuildPoll, 5 * time.Second}, {&cfg.ShellPoll, 5 * time.Second}} {
 		if *d.v <= 0 {
 			*d.v = d.def
 		}

@@ -123,6 +123,10 @@ type shellRig struct {
 	net   *startNetwork
 	state string
 	repo  string // what the server settles --repo as
+	// access is what the server says of the session's PDW and secrets, and pdw the owner's decision on PDW.
+	access []ShellAccess
+	pdw    string
+	asked  any // the secrets it was asked for
 
 	mu     sync.Mutex
 	opened int
@@ -177,7 +181,10 @@ func newShellRig(t *testing.T, mod ...func(*HostConfig)) *shellRig {
 			if in["repo"] != "" {
 				repo = g.repo
 			}
-			_ = json.NewEncoder(w).Encode(ShellSession{ID: id, Image: shellImage + strings.Repeat("1", 64), Repo: repo, Providers: []string{"claude", "codex"}})
+			_ = json.NewEncoder(w).Encode(ShellSession{ID: id, Image: shellImage + strings.Repeat("1", 64), Repo: repo, Providers: []string{"claude", "codex"}, Access: g.access})
+			g.asked = in["secrets"]
+		case p == "/api/sql":
+			_ = json.NewEncoder(w).Encode(map[string]any{"rows": [][]any{{g.pdw}}})
 		case strings.HasSuffix(p, "/credentials"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"token": "irt_shell", "hard_expires_at": time.Now().Add(24 * time.Hour)})
 		case strings.HasSuffix(p, "/gateway-tokens"):
@@ -229,9 +236,15 @@ func (o *shellOutput) String() string {
 	return o.b.String()
 }
 
-func (g *shellRig) shell(ctx context.Context, script, repo string) (int, string, string, error) {
+func (g *shellRig) decide(status string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pdw = status
+}
+
+func (g *shellRig) shell(ctx context.Context, script, repo string, secrets ...string) (int, string, string, error) {
 	var out, errb shellOutput // a shell that ctx cut off goes on writing
-	code, err := g.m.Shell(ctx, ShellSpec{Repo: repo, Stdin: strings.NewReader(script), Stdout: &out, Stderr: &errb})
+	code, err := g.m.Shell(ctx, ShellSpec{Repo: repo, Secrets: secrets, Stdin: strings.NewReader(script), Stdout: &out, Stderr: &errb})
 	return code, out.String(), errb.String(), err
 }
 
@@ -272,6 +285,7 @@ func (g *shellRig) empty() bool {
 func TestShellHasWhatAnAgentHasAndLeavesNothing(t *testing.T) {
 	t.Parallel()
 	g := newShellRig(t)
+	g.access = []ShellAccess{{Name: "pdw", PDW: true, Status: "granted"}}
 	code, out, errb, err := g.shell(t.Context(), `pwd; echo "id:$INTELLIGENCE_SHELL_ID run:${INTELLIGENCE_RUN_ID-none}"
 echo "$INTELLIGENCE_RUN_TOKEN $INTELLIGENCE_GATEWAY_URL $PDW_API_URL $PDW_SECRET_TOKEN $INTELLIGENCE_SECRETS_URL"
 cat ~/.claude/CLAUDE.md | head -1; cat ~/.claude.json; touch ~/work; echo oops >&2; exit 3`, "")
@@ -294,6 +308,101 @@ cat ~/.claude/CLAUDE.md | head -1; cat ~/.claude.json; touch ~/work; echo oops >
 		}
 	}
 	g.gone(t, ShellExit, 3.0)
+}
+
+// The agents are told to use PDW only once it works: from the start, when the owner says yes, or never.
+// The person is told what waits and where to decide.
+func TestShellTellsAgentsOfPDWOnceItWorks(t *testing.T) {
+	t.Parallel()
+	const told = `grep -sc "^# Startup" ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md | tr '\n' ' '; echo "url:${PDW_API_URL:+set}"`
+	const none = "url:"
+	for name, c := range map[string]struct {
+		access []ShellAccess
+		pdw    string // the owner's decision
+		script string
+		want   string
+		says   string
+	}{
+		"granted":       {[]ShellAccess{{Name: "pdw", PDW: true, Status: "granted"}}, "", told, "1", ""},
+		"no PDW at all": {nil, "", told, none, ""},
+		"no broker":     {[]ShellAccess{{Name: "pdw", PDW: true, Status: ShellUnavailable}}, "", told, none, "read-only PDW: not available"},
+		"refused":       {[]ShellAccess{{Name: "pdw", PDW: true, Status: "denied"}}, "", told, none, "read-only PDW: not for a shell"},
+		"waiting":       {[]ShellAccess{{Name: "pdw", PDW: true, Status: shellWaits}}, "pending", "sleep 1;" + told, "url:set", "Waiting for approval, for shell 0123abcd alone: read-only PDW"},
+		"denied":        {[]ShellAccess{{Name: "pdw", PDW: true, Status: shellWaits}}, "denied", "sleep 1;" + told, "url:set", "/shells"},
+		"approved": {[]ShellAccess{{Name: "pdw", PDW: true, Status: shellWaits}}, "approved",
+			"mkdir -p ~/.codex; echo mine > ~/.codex/AGENTS.md; for i in $(seq 100); do grep -qs '^# Startup' ~/.gemini/GEMINI.md && break; sleep 0.1; done; sleep 0.2; head -1 ~/.codex/AGENTS.md;" + told, "mine\n", "/shells"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newShellRig(t, func(c *HostConfig) { c.ShellPoll = 20 * time.Millisecond })
+			g.access, g.pdw = c.access, c.pdw
+			if name == "approved" { // once the person has written their own instructions
+				g.pdw = "pending"
+				mine := filepath.Join(g.state, "0123abcd0000", "work", "home", ".codex", "AGENTS.md")
+				go func() {
+					for t.Context().Err() == nil {
+						if b, _ := os.ReadFile(mine); string(b) == "mine\n" {
+							g.decide(c.pdw)
+							return
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			}
+			code, out, errb, err := g.shell(t.Context(), c.script, "")
+			if err != nil || code != 0 {
+				t.Fatalf("shell = %d %v: %s", code, err, errb)
+			}
+			files := strings.Count(out, ":1 ")
+			want := map[bool]int{true: 3}[name == "granted" || name == "approved"]
+			if files != want || !strings.Contains(out, c.want) || (c.want == none) != strings.HasSuffix(out, "url:\n") || !strings.Contains(errb, c.says) {
+				t.Errorf("told %d agents, want %d: %q; said %q", files, want, out, errb)
+			}
+			g.gone(t, ShellExit, 0.0)
+		})
+	}
+}
+
+// The owner decides in the middle of a shell; the question is asked again while the server is away.
+func TestShellPDWApprovedMeanwhile(t *testing.T) {
+	t.Parallel()
+	g := newShellRig(t, func(c *HostConfig) { c.ShellPoll = 20 * time.Millisecond })
+	g.access, g.pdw = []ShellAccess{{Name: "pdw", PDW: true, Status: shellWaits}}, "pending"
+	g.set("/api/sql", http.StatusBadGateway)
+	g.eng.inside = func(string) {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			g.decide("approved")
+			g.set("/api/sql", 0)
+		}()
+	}
+	code, out, errb, err := g.shell(t.Context(), `test ! -e ~/.claude/CLAUDE.md && echo none
+for i in $(seq 100); do test -s ~/.gemini/GEMINI.md && break; sleep 0.1; done; head -1 ~/.claude/CLAUDE.md`, "")
+	if err != nil || code != 0 || !strings.HasPrefix(out, "none\n# Startup") {
+		t.Errorf("shell = %d %v: %q %s", code, err, out, errb)
+	}
+}
+
+func TestShellAsksForItsSecrets(t *testing.T) {
+	t.Parallel()
+	g := newShellRig(t)
+	g.access = []ShellAccess{{Name: "pdw", PDW: true, Status: "granted"}, {Name: "acme/A", Status: shellWaits}, {Name: "acme/B", Status: shellWaits}, {Name: "acme/C", Status: "unknown"}, {Name: "acme/D", Status: "per_use"}}
+	_, _, errb, err := g.shell(t.Context(), "true", "", "acme/A", "acme/B", "acme/C", "acme/D")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(g.asked) != "[acme/A acme/B acme/C acme/D]" {
+		t.Errorf("asked for %v", g.asked)
+	}
+	for _, want := range []string{"for shell 0123abcd alone: acme/A, acme/B\n  Approve or deny at http://127.0.0.1", "acme/C: not in the account's secret catalog\n", "acme/D: each use waits"} {
+		if !strings.Contains(errb, want) {
+			t.Errorf("said %q, want %q", errb, want)
+		}
+	}
+	s := ShellSession{Access: g.access, ApproveAt: "https://intelligence.example.com/shells"}
+	if got := strings.Join(s.accessLines("http://inside:8080/"), "\n"); !strings.Contains(got, "at https://intelligence.example.com/shells") || strings.Contains(got, "inside") {
+		t.Errorf("lines %q", got)
+	}
 }
 
 func TestShellStartsInItsRepository(t *testing.T) {

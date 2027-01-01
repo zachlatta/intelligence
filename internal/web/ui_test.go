@@ -53,6 +53,7 @@ func TestEveryPageSharesTheStylesheetAndTopBar(t *testing.T) {
 		{"/settings", `href="/settings" aria-current="page"`},
 		{"/queue", `href="/queue" aria-current="page"`},
 		{"/settings/pdw", `href="/settings" aria-current="page"`},
+		{"/shells", `href="/settings" aria-current="page"`},
 		{"/workflow-proposals", `href="/workflow-proposals" id="proposals-nav" aria-current="page"`},
 		{"/whats-new", `href="/whats-new" id="nav-whats-new" aria-current="page"`},
 		{newAgentPath, `href="/hosts" aria-current="page"`},

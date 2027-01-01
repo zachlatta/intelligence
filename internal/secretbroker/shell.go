@@ -8,8 +8,8 @@ import (
 )
 
 // A shell session's reach (docs/runtime-and-security.md, Shell sessions): reads of its own GitHub
-// repository, and what is granted to its account or repository with no approval, asked for by using it.
-// No approval is ever asked for a shell, no value enters it, and PDW is read-only.
+// repository, and PDW and proxy secrets that are granted to its account or repository, or that the owner
+// approves for the session. No value enters it, and PDW is read-only.
 
 // errShellRoot refuses a shell's run credential wherever a value or a session would enter its container.
 var errShellRoot = &DeniedError{Reason: "a shell session reaches secrets only through the gateway"}
@@ -28,8 +28,8 @@ func (b *Broker) shellPrincipals(ctx context.Context, q querier, account int64, 
 	return p, err
 }
 
-// shellGrant is the catalog entry name as it is granted to rt's shell, refused when its grant waits on
-// an approval.
+// shellGrant is the GitHub repository name in the catalog as it is granted to rt's shell, refused when its
+// grant waits on an approval: the owner opens a shell in the repository it is for.
 func (b *Broker) shellGrant(ctx context.Context, q querier, rt root, name string) (resolved, error) {
 	p, err := b.shellPrincipals(ctx, q, rt.AccountID, rt.Owner.ShellID)
 	if err != nil {
@@ -64,32 +64,120 @@ func (b *Broker) shellGitHub(ctx context.Context, q querier, rt root, repo strin
 	return err
 }
 
-// shellSecret is policy for a shell: a static secret, to the gateway alone.
-func (b *Broker) shellSecret(ctx context.Context, q querier, rt root, name string, gateway bool) (resolved, error) {
-	if !gateway {
-		return resolved{}, errShellRoot
+// shellAsk is the catalog entry name as rt's shell may have it: as it is granted to its repository or
+// account, or else as its owner may approve it for this session alone. The owner's yes to one session is
+// the whole of that grant, so it is never less than an approval, whatever the catalog asks.
+func (b *Broker) shellAsk(ctx context.Context, q querier, account int64, o Owner, name string) (resolved, error) {
+	p, err := b.shellPrincipals(ctx, q, account, o.ShellID)
+	if err != nil {
+		return resolved{}, err
 	}
-	r, err := b.shellGrant(ctx, q, rt, name)
+	r, err := b.resolve(ctx, q, account, p, Requested{Name: name, Source: "run"})
+	var denied *DeniedError
+	if errors.As(err, &denied) && r.ID != "" {
+		ask := "per_run"
+		r.delivery, r.approval, err = r.DeliveryDefault, effectiveApproval(r.Approval, r.Sensitivity, &ask), nil
+	}
 	switch {
 	case err != nil:
-		return resolved{}, err
-	case r.Engine != "static":
-		return resolved{}, &DeniedError{Reason: name + " is not a proxy secret"}
+		return r, err
+	case r.Engine != "static" && r.Engine != "pdw":
+		err = &DeniedError{Reason: name + " is not a proxy secret or PDW"}
 	case r.delivery != "proxy":
-		return resolved{}, &DeniedError{Reason: name + " is granted as " + r.delivery + ", not to the gateway"}
+		err = &DeniedError{Reason: name + " is delivered as " + r.delivery + ", which a shell never gets: only the gateway's proxy"}
+	case r.Engine == "pdw" && r.approval == "per_use":
+		err = &DeniedError{Reason: name + " is granted per_use, but one PDW token serves many requests: grant it none or per_run"}
 	}
-	return r, nil
+	return r, err
+}
+
+// shellApproved is nil once the owner approved catalog entry r for o's session, which it asks for.
+func (b *Broker) shellApproved(ctx context.Context, q querier, account int64, o Owner, r resolved) error {
+	id, status, err := b.runApproval(ctx, q, account, o, r.ID, "", "")
+	switch {
+	case err != nil:
+		return err
+	case status == "pending":
+		return &PendingError{ApprovalID: id, Scope: "per_run"}
+	case status == "denied":
+		return &DeniedError{Reason: r.Name + " was denied for this shell"}
+	}
+	return nil
+}
+
+// shellSecret is policy for a shell: a static secret, to the gateway alone.
+func (b *Broker) shellSecret(ctx context.Context, q querier, rt root, name string, gateway bool, approvalID string) (resolved, string, error) {
+	if !gateway {
+		return resolved{}, "", errShellRoot
+	}
+	r, err := b.shellAsk(ctx, q, rt.AccountID, rt.Owner, name)
+	if err == nil && r.Engine != "static" {
+		err = &DeniedError{Reason: name + " is not a proxy secret"}
+	}
+	useID := ""
+	if err == nil && r.approval == "per_run" {
+		err = b.shellApproved(ctx, q, rt.AccountID, rt.Owner, r)
+	} else if err == nil && r.approval == "per_use" {
+		useID, err = b.useApproval(ctx, q, rt, r.ID, approvalID, name, "", "")
+	}
+	if err != nil {
+		return resolved{}, "", err
+	}
+	return r, useID, nil
 }
 
 // shellPDWPolicy is a shell's PDW reach: read, whatever the grant allows.
 func (b *Broker) shellPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwPolicy, error) {
-	r, err := b.shellGrant(ctx, b.DB, rt, pol.name)
+	r, err := b.shellAsk(ctx, b.DB, rt.AccountID, rt.Owner, pol.name)
+	if err == nil && r.approval != "none" {
+		err = b.shellApproved(ctx, b.DB, rt.AccountID, rt.Owner, r)
+	}
 	if err != nil {
 		return pol, err
 	}
-	if r.delivery != "proxy" {
-		return pol, &DeniedError{Reason: pol.name + " is granted as " + r.delivery + ": PDW goes only through the gateway's /pdw/ route"}
-	}
 	pol.access = "read"
 	return pol, nil
+}
+
+// evaluateShell is Evaluate for a shell that opens: what each secret it names comes to, asking the owner
+// for those that wait. A request needs no record of its own: the session asks by using it too.
+func (b *Broker) evaluateShell(ctx context.Context, account int64, o Owner, reqs []Requested) ([]Decision, error) {
+	if !isUUID(o.ShellID) || o.RunID != "" || len(reqs) > maxRequests {
+		return nil, ErrBadRequest
+	}
+	out := make([]Decision, 0, len(reqs))
+	for _, req := range reqs {
+		if !validName(req.Name) {
+			return nil, ErrBadRequest
+		}
+		d := Decision{Name: req.Name, Status: "granted"}
+		r, err := b.shellAsk(ctx, b.DB, account, o, req.Name)
+		if err == nil {
+			d.Delivery, d.Approval = r.delivery, r.approval
+			if r.Engine == "pdw" {
+				d.Access = "read"
+			}
+			switch r.approval {
+			case "per_run":
+				err = b.shellApproved(ctx, b.DB, account, o, r)
+			case "per_use":
+				d.Status = "per_use"
+			}
+		}
+		var denied *DeniedError
+		var pending *PendingError
+		switch {
+		case errors.As(err, &pending):
+			d.Status, d.ApprovalID = "awaiting_approval", pending.ApprovalID
+		case errors.As(err, &denied):
+			d.Status = "denied"
+			if r.ID == "" {
+				d.Status = "unknown"
+			}
+		case err != nil:
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
 }

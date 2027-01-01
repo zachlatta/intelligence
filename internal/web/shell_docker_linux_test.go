@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,12 +53,19 @@ func TestShellOnDocker(t *testing.T) {
 	t.Parallel()
 	image, fence := requireGateDocker(t)
 	bin, nft := botDockerTools(t, fence)
+	var asked atomic.Bool // a shell has called PDW
 	g, ch := newPDWRigWith(t, func(c *runner.HostConfig) {
 		to, err := url.Parse(c.GatewayURL)
 		if err != nil {
 			t.Fatal(err)
 		}
-		at, _ := publishGateway(t, image, http.HandlerFunc(httputil.NewSingleHostReverseProxy(to).ServeHTTP))
+		proxy := httputil.NewSingleHostReverseProxy(to)
+		at, _ := publishGateway(t, image, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxy.ServeHTTP(w, r)
+			if strings.HasPrefix(r.URL.Path, "/pdw/") {
+				asked.Store(true)
+			}
+		}))
 		c.GatewayURL = "http://" + at.String()
 		c.Policy = netfw.Policy{Gateway: []netfw.Endpoint{{Prefix: netip.PrefixFrom(at.Addr(), at.Addr().BitLen()), Ports: []uint16{at.Port()}}}}
 		c.Engine, c.Network, c.Binary = runner.Docker{}, fence, bin
@@ -75,12 +83,19 @@ func TestShellOnDocker(t *testing.T) {
 	if err := ch.broker.PutRoot(t.Context(), acct, secretbroker.PDWRootName, []byte("example-issuer")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ch.admin.CreateCatalog(t.Context(), acct, "owner", secretbroker.CatalogEntry{Name: "pdw", Engine: "pdw", Sensitivity: "low"}); err != nil {
+	if _, err := ch.admin.CreateCatalog(t.Context(), acct, "owner", secretbroker.CatalogEntry{Name: "pdw", Engine: "pdw"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ch.admin.Grant(t.Context(), acct, "owner", secretbroker.GrantSpec{Catalog: "pdw", PrincipalKind: "account_default"}); err != nil {
-		t.Fatal(err)
-	}
+	go func() { // the owner, who says yes to PDW in the first shell once it has been refused there
+		for t.Context().Err() == nil {
+			var id string
+			if asked.Load() && g.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM shell_approval_status WHERE actionable`).Scan(&id) == nil {
+				_ = ch.admin.DecideApproval(t.Context(), acct, "owner", id, true)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
 	gone := func(t *testing.T, wantReason string, wantCode int) {
 		t.Helper()
 		var id, reason string
@@ -114,13 +129,18 @@ func TestShellOnDocker(t *testing.T) {
 	code, err := g.m.Shell(t.Context(), runner.ShellSpec{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader(`pwd
 for c in claude codex agy paseo git gh; do command -v $c >/dev/null || echo "no $c"; done
 echo "base $ANTHROPIC_BASE_URL"; grep -c intelligence ~/.codex/config.toml
-curl -sf -H "Authorization: Bearer $PDW_CLIENT_NAME:$PDW_SECRET_TOKEN" -H 'Content-Type: application/json' -d '{"name":"start-here","format":"markdown"}' "$PDW_API_URL/api/tools/skills__skill_read"; echo
+test -e ~/.claude/CLAUDE.md && echo "told too early"
+pdw() { curl -s "$@" -H "Authorization: Bearer $PDW_CLIENT_NAME:$PDW_SECRET_TOKEN" -H 'Content-Type: application/json' -d '{"name":"start-here","format":"markdown"}' "$PDW_API_URL/api/tools/skills__skill_read"; }
+pdw | grep -o "waits for approval\|Shells page (/shells)"
+for i in $(seq 100); do pdw -f -o /dev/null && break; sleep 0.2; done; pdw; echo
+for i in $(seq 100); do test -s ~/.gemini/GEMINI.md && break; sleep 0.2; done; head -1 ~/.claude/CLAUDE.md
 curl -s -o /dev/null --max-time 5 --noproxy '*' http://192.0.2.1/ || echo "fenced"
 env | grep -E 'i[rg]t_' | grep -v igt_run-gateway-relay
 exit 7
 `)})
 	got := out.String()
-	if err != nil || code != 7 || !strings.HasPrefix(got, "/work/home\nbase http://127.0.0.1:") || !strings.Contains(got, "End of start-here.") || !strings.HasSuffix(got, "fenced\n") {
+	if err != nil || code != 7 || !strings.HasPrefix(got, "/work/home\nbase http://127.0.0.1:") || !strings.Contains(got, "3\nwaits for approval\nShells page (/shells)\n") || !strings.Contains(got, "End of start-here.") ||
+		!strings.Contains(got, "\n# Startup") || !strings.Contains(errb.String(), " alone: read-only PDW") || !strings.HasSuffix(got, "fenced\n") {
 		t.Errorf("as a script = %d %v\n%s\n%s", code, err, got, errb.String())
 	}
 	gone(t, runner.ShellExit, 7)

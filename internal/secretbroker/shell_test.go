@@ -80,50 +80,228 @@ func TestShellGitHub(t *testing.T) {
 	deniedFor(t, "a shell with no repository", ask("github.com/acme/app"), "not granted")
 }
 
-// Proxy secrets reach a shell only through the gateway, and only those granted to its account or
-// repository that need no approval: nobody is asked for a shell.
-func TestShellSecrets(t *testing.T) {
+// pendingOf is the approval that err waits on.
+func pendingOf(t *testing.T, what string, err error) string {
+	t.Helper()
+	var p *PendingError
+	if !errors.As(err, &p) || p.ApprovalID == "" {
+		t.Fatalf("%s: %v, want it to wait for an approval", what, err)
+	}
+	return p.ApprovalID
+}
+
+func (f fixture) endShell(t *testing.T, id string) {
+	t.Helper()
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE shell_sessions SET ended_at = now(), end_reason = 'exit' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f fixture) proxyFor(t *testing.T, gw, name, approval string) error {
+	t.Helper()
+	l, err := f.b.Proxy(ctx, ProxyRequest{GatewayToken: gw, Host: "host-a", Name: name, ApprovalID: approval})
+	if err == nil && (l.Value.Reveal() != "api-value-1" || len(l.ProxyRule) == 0) {
+		t.Errorf("%s: %+v", name, l)
+	}
+	return err
+}
+
+// A secret registered on the account page, granted to nobody, reaches the one shell that the owner says
+// yes to, through the gateway alone, until that shell ends.
+func TestShellAsksForARegisteredProxySecret(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	spec := proxySpec()
+	f.vault.item(spec.VaultItemID, "api-value-1", nil)
+	if _, err := f.admin.RegisterProxySecret(ctx, 1, "owner", spec); err != nil {
+		t.Fatal(err)
+	}
+	a, tokA, gwA := f.shell(t, "github.com/acme/app")
+	_, _, gwB := f.shell(t, "github.com/acme/app")
+	ask := pendingOf(t, "before the yes", f.proxyFor(t, gwA, spec.Name, ""))
+	if again := pendingOf(t, "asked again", f.proxyFor(t, gwA, spec.Name, "")); again != ask {
+		t.Errorf("asked twice: %s and %s", ask, again)
+	}
+	if err := f.admin.DecideApproval(ctx, 2, "another", ask, true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another account's yes: %v", err)
+	}
+	if err := f.admin.DecideApproval(ctx, 1, "owner", ask, true); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := f.proxyFor(t, gwA, spec.Name, ""); err != nil {
+			t.Fatalf("after the yes: %v", err)
+		}
+	}
+	if _, err := f.b.Fetch(ctx, FetchRequest{RunToken: tokA, Host: "host-a", ContainerID: "ir-s-g0", Name: spec.Name}); !errors.Is(err, errShellRoot) {
+		t.Errorf("its value into the container: %v", err)
+	}
+
+	// The other shell, in the same repository, has its own question, and the first one's yes is none for it.
+	other := pendingOf(t, "another shell", f.proxyFor(t, gwB, spec.Name, ""))
+	if other == ask {
+		t.Fatal("two shells share an approval")
+	}
+	pendingOf(t, "another shell with the first one's approval", f.proxyFor(t, gwB, spec.Name, ask))
+	if err := f.admin.DecideApproval(ctx, 1, "owner", other, false); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // a no stands: it is not asked again
+		deniedFor(t, "after the no", f.proxyFor(t, gwB, spec.Name, ""), "denied for this shell")
+	}
+	if err := f.admin.DecideApproval(ctx, 1, "owner", other, true); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a yes after the no: %v", err)
+	}
+	if err := f.proxyFor(t, gwA, spec.Name, ""); err != nil {
+		t.Errorf("the first shell after the other's no: %v", err)
+	}
+
+	// Its host slept until the credential ended: a new one is the same shell's, and the yes still holds.
+	f.clk.add(runcreds.DefaultIdleTimeout + time.Minute)
+	if err := f.proxyFor(t, gwA, spec.Name, ""); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("with the credential ended: %v", err)
+	}
+	b := runcreds.Binding{Host: "host-a", ContainerID: "ir-s-g0"}
+	root, _, err := f.creds.Mint(ctx, runcreds.MintRequest{AccountID: 1, Host: b.Host, Owner: runcreds.Owner{ShellID: a}, ContainerID: b.ContainerID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, _, err := f.creds.MintGateway(ctx, root.Reveal(), b, runcreds.GatewaySpec{Routes: []string{"secrets"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwA = again.Reveal()
+	if err := f.proxyFor(t, gwA, spec.Name, ""); err != nil {
+		t.Errorf("after the sleep: %v", err)
+	}
+
+	f.endShell(t, a)
+	if err := f.proxyFor(t, gwA, spec.Name, ""); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("after its shell ended: %v", err)
+	}
+	if _, _, err := f.creds.Mint(ctx, runcreds.MintRequest{AccountID: 1, Host: "host-a", Owner: runcreds.Owner{ShellID: a}, ContainerID: "ir-s-g0"}); !errors.Is(err, runcreds.ErrEnded) {
+		t.Errorf("a new credential for the ended shell: %v", err)
+	}
+}
+
+// What a shell still waits for as it ends is no decision any more, and a yes that races the end opens nothing.
+func TestShellApprovalEndsWithItsShell(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.catalog(t, 1, CatalogEntry{Name: "acme/KEY", VaultItemID: "item-api", ProxyRule: json.RawMessage(`{"host":"api.example.com","header":"X-Key: {{value}}"}`)})
+	id, _, gw := f.shell(t, "")
+	ask := pendingOf(t, "asked", f.proxyFor(t, gw, "acme/KEY", ""))
+	status := func() (s string, actionable bool) {
+		t.Helper()
+		if err := f.d.Owner.QueryRow(ctx, `SELECT effective_status, actionable FROM shell_approval_status WHERE id = $1`, ask).Scan(&s, &actionable); err != nil {
+			t.Fatal(err)
+		}
+		return s, actionable
+	}
+	if s, open := status(); s != "pending" || !open {
+		t.Errorf("open: %s %v", s, open)
+	}
+	f.endShell(t, id)
+	for _, yes := range []bool{true, false} {
+		if err := f.admin.DecideApproval(ctx, 1, "owner", ask, yes); !errors.Is(err, ErrShellEnded) {
+			t.Errorf("decided %v after the end: %v", yes, err)
+		}
+	}
+	if s, open := status(); s != "session_ended" || open {
+		t.Errorf("ended: %s %v", s, open)
+	}
+
+	// At the same moment: whichever is first, the ended shell gets nothing.
+	for range 10 {
+		id, _, gw := f.shell(t, "")
+		ask := pendingOf(t, "asked", f.proxyFor(t, gw, "acme/KEY", ""))
+		decided := make(chan error, 1)
+		go func() { decided <- f.admin.DecideApproval(ctx, 1, "owner", ask, true) }()
+		f.endShell(t, id)
+		if err := <-decided; err != nil && !errors.Is(err, ErrShellEnded) {
+			t.Fatal(err)
+		}
+		if err := f.proxyFor(t, gw, "acme/KEY", ""); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("an ended shell: %v", err)
+		}
+	}
+}
+
+// Two commands that ask at once make one question.
+func TestShellAsksOnceForTwoCommands(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.catalog(t, 1, CatalogEntry{Name: "acme/KEY", VaultItemID: "item-api", ProxyRule: json.RawMessage(`{"host":"api.example.com","header":"X-Key: {{value}}"}`)})
+	_, _, gw := f.shell(t, "")
+	errs := make(chan error, 8)
+	for range cap(errs) {
+		go func() { errs <- f.proxyFor(t, gw, "acme/KEY", "") }()
+	}
+	seen := map[string]bool{}
+	for range cap(errs) {
+		seen[pendingOf(t, "asked at once", <-errs)] = true
+	}
+	if len(seen) != 1 {
+		t.Errorf("%d approvals", len(seen))
+	}
+}
+
+// Grants still count: one with no approval needs no question, a stricter one keeps its own, and one that
+// delivers into a container, an unknown name or a repository is refused without asking.
+func TestShellSecretsFollowTheirGrants(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	rule := json.RawMessage(`{"host":"api.example.com","methods":["GET"],"header":"Authorization: Bearer {{value}}"}`)
-	for _, n := range []string{"acme/OPEN", "acme/ASKS", "acme/UNGRANTED", "acme/INSIDE"} {
+	for _, n := range []string{"acme/OPEN", "acme/SPEND", "acme/INSIDE", "acme/LOW"} {
 		f.catalog(t, 1, CatalogEntry{Name: n, VaultItemID: "item-api", ProxyRule: rule, Sensitivity: "low"})
 	}
+	f.catalog(t, 1, CatalogEntry{Name: "github.com/acme/lib", Engine: "github_app", Approval: "none"})
 	f.grant(t, 1, GrantSpec{Catalog: "acme/OPEN", PrincipalKind: "repo", Principal: "github.com/acme/app"})
-	f.grant(t, 1, GrantSpec{Catalog: "acme/ASKS", PrincipalKind: "account_default", Approval: "per_run"})
+	f.grant(t, 1, GrantSpec{Catalog: "acme/SPEND", PrincipalKind: "account_default", Approval: "per_use"})
 	f.grant(t, 1, GrantSpec{Catalog: "acme/INSIDE", PrincipalKind: "account_default", Delivery: "exec_env"})
-	_, tok, gw := f.shell(t, "github.com/acme/app")
-	proxy := func(gw, name string) error {
-		l, err := f.b.Proxy(ctx, ProxyRequest{GatewayToken: gw, Host: "host-a", Name: name})
-		if err == nil && (l.Value.Reveal() != "api-value-1" || len(l.ProxyRule) == 0) {
-			t.Errorf("%s: %+v", name, l)
-		}
-		return err
-	}
-	if err := proxy(gw, "acme/OPEN"); err != nil {
+	id, _, gw := f.shell(t, "github.com/acme/app")
+	if err := f.proxyFor(t, gw, "acme/OPEN", ""); err != nil {
 		t.Fatal(err)
 	}
-	deniedFor(t, "one that needs an approval", proxy(gw, "acme/ASKS"), "approval")
-	deniedFor(t, "one not granted", proxy(gw, "acme/UNGRANTED"), "not granted")
-	deniedFor(t, "one delivered into the container", proxy(gw, "acme/INSIDE"), "not to the gateway")
+	deniedFor(t, "one delivered into the container", f.proxyFor(t, gw, "acme/INSIDE", ""), "exec_env")
+	deniedFor(t, "an unknown one", f.proxyFor(t, gw, "acme/NONE", ""), "not in the secret catalog")
+	deniedFor(t, "a repository", f.proxyFor(t, gw, "github.com/acme/lib", ""), "not a proxy secret")
+	pendingOf(t, "a low one that nobody granted", f.proxyFor(t, gw, "acme/LOW", ""))
 	_, _, elsewhere := f.shell(t, "github.com/acme/other")
-	deniedFor(t, "another repository's", proxy(elsewhere, "acme/OPEN"), "not granted")
-	for _, n := range []string{"acme/OPEN", "acme/INSIDE"} {
-		if _, err := f.b.Fetch(ctx, FetchRequest{RunToken: tok, Host: "host-a", ContainerID: "ir-s-g0", Name: n}); !errors.Is(err, errShellRoot) {
-			t.Errorf("the value of %s: %v", n, err)
-		}
+	pendingOf(t, "another repository's", f.proxyFor(t, elsewhere, "acme/OPEN", ""))
+
+	use := pendingOf(t, "one use", f.proxyFor(t, gw, "acme/SPEND", ""))
+	if err := f.admin.DecideApproval(ctx, 1, "owner", use, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.proxyFor(t, gw, "acme/SPEND", use); err != nil {
+		t.Fatalf("the approved use: %v", err)
+	}
+	if next := pendingOf(t, "the next use", f.proxyFor(t, gw, "acme/SPEND", "")); next == use {
+		t.Error("one yes for two uses")
 	}
 	if _, err := f.b.SSHSession(ctx, SSHRequest{GatewayToken: gw, Host: "host-a"}); err == nil {
 		t.Error("an SSH session")
 	}
-	var asked int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_approvals`).Scan(&asked); err != nil || asked != 0 {
-		t.Errorf("asked for %d approvals (%v)", asked, err)
+
+	got, err := f.b.Evaluate(ctx, 1, Owner{ShellID: id}, []Requested{{Name: "acme/OPEN"}, {Name: "acme/LOW"}, {Name: "acme/SPEND"}, {Name: "acme/INSIDE"}, {Name: "acme/NONE"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statuses []string
+	for _, d := range got {
+		statuses = append(statuses, d.Status)
+	}
+	if want := "granted awaiting_approval per_use denied unknown"; strings.Join(statuses, " ") != want {
+		t.Errorf("as it opens: %v, want %s", statuses, want)
+	}
+	if _, err := f.b.Evaluate(ctx, 2, Owner{ShellID: id}, []Requested{{Name: "acme/OPEN"}}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("for another account: %v", err)
 	}
 }
 
-// A shell reads PDW when a grant of its account or repository covers it, never on standing PDW, which the
-// owner gave to V2 workflows alone, and never writes to it.
+// A shell reads PDW once its owner says yes to it, or when a grant of its account or repository covers it.
+// Standing PDW, which the owner gave to V2 workflows, is no yes to a shell. It never writes.
 func TestShellPDW(t *testing.T) {
 	t.Parallel()
 	f := setupPDW(t, "")
@@ -132,16 +310,38 @@ func TestShellPDW(t *testing.T) {
 	}
 	f.clk.add(time.Second)
 	id, _, gw := f.shell(t, "github.com/acme/app")
-	_, err := f.b.PDWToken(ctx, toolCall(gw, "sql"))
-	deniedFor(t, "on standing read alone", err, "not granted")
-	f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "github.com/acme/app", Access: "write"})
+	_, _, other := f.shell(t, "github.com/acme/app")
+	ds, err := f.b.Evaluate(ctx, 1, Owner{ShellID: id}, []Requested{{Name: "pdw"}})
+	if err != nil || len(ds) != 1 || ds[0].Status != "awaiting_approval" || ds[0].Access != "read" {
+		t.Fatalf("as it opens: %+v %v", ds, err)
+	}
+	_, err = f.b.PDWToken(ctx, toolCall(gw, "sql"))
+	if ask := pendingOf(t, "on standing read alone", err); ask != ds[0].ApprovalID {
+		t.Errorf("asked twice: %s and %s", ask, ds[0].ApprovalID)
+	}
+	if err := f.admin.DecideApproval(ctx, 1, "owner", ds[0].ApprovalID, true); err != nil {
+		t.Fatal(err)
+	}
 	tok, err := f.b.PDWToken(ctx, toolCall(gw, "sql"))
 	if err != nil || tok.Access != "read" || tok.ClientName != PDWChildPrefix+"shell-"+id {
-		t.Fatalf("with a grant of its repository: %+v %v", tok, err)
+		t.Fatalf("after the yes: %+v %v", tok, err)
 	}
 	_, err = f.b.PDWToken(ctx, toolCall(gw, "propose_mutation"))
 	deniedFor(t, "a write", err, "read")
-	_, _, elsewhere := f.shell(t, "")
-	_, err = f.b.PDWToken(ctx, toolCall(elsewhere, "sql"))
-	deniedFor(t, "a shell in no repository", err, "not granted")
+	_, err = f.b.PDWToken(ctx, toolCall(other, "sql"))
+	if err := f.admin.DecideApproval(ctx, 1, "owner", pendingOf(t, "another shell", err), false); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.b.PDWToken(ctx, toolCall(other, "sql"))
+	deniedFor(t, "another shell after the no", err, "denied for this shell")
+	f.endShell(t, id)
+	if _, err := f.b.PDWToken(ctx, toolCall(gw, "sql")); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("after its shell ended: %v", err)
+	}
+
+	f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "github.com/acme/lib", Access: "write"})
+	_, _, granted := f.shell(t, "github.com/acme/lib")
+	if tok, err := f.b.PDWToken(ctx, toolCall(granted, "sql")); err != nil || tok.Access != "read" {
+		t.Errorf("with a grant of its repository: %+v %v", tok, err)
+	}
 }

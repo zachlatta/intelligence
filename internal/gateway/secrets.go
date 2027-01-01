@@ -453,6 +453,8 @@ func secretError(w http.ResponseWriter, kind string, status int, typ, msg string
 const (
 	errApprovalPending = "intelligence_approval_pending"
 	errNotConfigured   = "intelligence_not_configured"
+
+	shellApproval = ". The owner decides on the Shells page (/shells) in Intelligence"
 )
 
 func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -573,6 +575,9 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sec, err := s.secret(ctx, grant.CredentialID, req)
 		if err != nil {
 			status, typ, msg := s.brokerRefusal(rt, err)
+			if typ == errApprovalPending && grant.RunID == "" {
+				msg += shellApproval // only a run and a shell session wait for one
+			}
 			refuse(status, typ, msg)
 			return
 		}

@@ -97,6 +97,7 @@ func SeedSitePages(t *testing.T, h http.Handler) SitePages {
 		"/queue/releases":              "/queue/releases",
 		"/settings/pdw":                "/settings/pdw",
 		"/proxy-secrets":               "/proxy-secrets",
+		"/shells":                      "/shells",
 		"/whats-new":                   "/whats-new",
 		"/audit":                       "/audit",
 		"/account":                     "/account",

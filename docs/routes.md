@@ -542,6 +542,8 @@ origin (another site's request is refused with 403), and those with a body must 
   /api/workflows/{id}/pdw-access`: grant a V2 workflow read-only PDW until `expires_at` (setting PDW
   up first when `set_up`), renew it, or revoke it; each answers its `workflow_pdw_access` row
   (Secret broker (V2), Read-only PDW for a workflow). Requires a same-origin browser session.
+- `GET /shells`: the Shells page, with its script `GET /shells.js`: what open shells ask the owner for (Shell sessions
+  (V2) in `docs/runtime-and-security.md`). It decides with `POST /api/secret-approvals/{id}/approve|deny`.
 - `GET /proxy-secrets` (the page), `POST /api/proxy-secrets`, `POST /api/proxy-secrets/{id}/grants`
   with `{"workflow_id", "expires_at", "approval", "review_digest"}` and `DELETE
   /api/proxy-secrets/{id}/grants/{grant}`: register a static Vaultwarden proxy secret by item id
@@ -720,8 +722,10 @@ origin (another site's request is refused with 403), and those with a body must 
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
 - `intelligence shell`'s routes (Shell sessions (V2) in `docs/runtime-and-security.md`), each with the host key:
-  - `POST /api/v2/shells` `{"repo"}` (empty for none): opens a session on the calling host. 201 `{"id", "image",
-    "repo", "providers"}`, with `repo` the URL to clone; 400 for a name that is no GitHub repository or could
+  - `POST /api/v2/shells` `{"repo", "secrets"}` (empty for none): opens a session on the calling host, and asks the
+    owner for read-only PDW and each proxy secret that waits for them. 201 `{"id", "image", "repo", "providers",
+    "access", "approve_at"}`, with `repo` the URL to clone, `access` each one's `{"name", "pdw", "status"}` (`granted`,
+    `awaiting_approval`, `per_use`, `denied`, `unknown` or `unavailable`) and `approve_at` the Shells page; 400 for a name that is no GitHub repository or could
     be several, 403 for a burst devbox, 409 when the GitHub App does not reach it (with why and where to
     change that) or no runtime image is published, 502 when GitHub did not answer.
   - `POST /api/v2/shells/{id}/credentials`, as `POST /api/v2/runs/{id}/credentials` for the session's container:

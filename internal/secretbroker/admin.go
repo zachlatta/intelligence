@@ -46,6 +46,9 @@ var ErrConflict = errors.New("already exists")
 // decision to make. The approval stays as it was asked, as a record.
 var ErrRunEnded = errors.New("this run has ended: its request is no longer open, and nothing was approved or denied")
 
+// ErrShellEnded is ErrRunEnded for a request of a shell session.
+var ErrShellEnded = errors.New("this shell has ended: its request is no longer open, and nothing was approved or denied")
+
 // CatalogEntry is a catalog row as a browser writes it: metadata, never a value.
 type CatalogEntry struct {
 	Name            string          `json:"name"`
@@ -482,7 +485,8 @@ func (a *Admin) RevokeGrant(ctx context.Context, account int64, by, id string) e
 // ended. An approval of a run that has ended (succeeded, failed or canceled) is no longer a
 // decision: it is refused with ErrRunEnded and left exactly as it was asked (secret_approval_status
 // reads it as run_ended). The run's row is locked for share while deciding, so a run ending at the
-// same moment either ends first (and the decision is refused) or waits for the decision.
+// same moment either ends first (and the decision is refused) or waits for the decision. A shell
+// session's approval is decided the same way, while the session is open (ErrShellEnded).
 func (a *Admin) DecideApproval(ctx context.Context, account int64, by, id string, approve bool) error {
 	return a.DecideShownApproval(ctx, account, by, id, approve, "")
 }
@@ -500,6 +504,13 @@ func (a *Admin) DecideShownApproval(ctx context.Context, account int64, by, id s
 		err := tx.QueryRow(ctx, `SELECT sa.status, r.status FROM secret_approvals sa JOIN workflow_runs r ON r.id = sa.run_id
 			WHERE sa.id = $1::uuid AND sa.account_id = $2
 			FOR NO KEY UPDATE OF sa FOR UPDATE OF r`, id, account).Scan(&current, &run)
+		shell, ended := false, false
+		if errors.Is(err, pgx.ErrNoRows) && version == "" { // no review card shows a shell's
+			shell = true
+			err = tx.QueryRow(ctx, `SELECT sa.status, s.ended_at IS NOT NULL FROM secret_approvals sa JOIN shell_sessions s ON s.id = sa.shell_id
+				WHERE sa.id = $1::uuid AND sa.account_id = $2
+				FOR NO KEY UPDATE OF sa FOR UPDATE OF s`, id, account).Scan(&current, &ended)
+		}
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return ErrNotFound
@@ -507,6 +518,8 @@ func (a *Admin) DecideShownApproval(ctx context.Context, account int64, by, id s
 			return err
 		case current != "pending":
 			return ErrNotFound
+		case shell && ended:
+			return ErrShellEnded
 		case runEnded(run):
 			return ErrRunEnded
 		}
@@ -526,7 +539,7 @@ func (a *Admin) DecideShownApproval(ctx context.Context, account int64, by, id s
 			Action:     "secret_approval." + status,
 			ObjectType: "secret_approval",
 			ObjectID:   id,
-			Summary:    map[string]any{"status": status},
+			Summary:    map[string]any{"status": status, "shell": shell},
 		})
 	})
 }

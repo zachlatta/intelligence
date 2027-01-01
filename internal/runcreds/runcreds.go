@@ -28,6 +28,7 @@ import (
 const (
 	DefaultIdleTimeout = 30 * time.Minute
 	MaxHardTTL         = 24 * time.Hour
+	ShellLostAfter     = 24 * time.Hour            // a shell session ends this long after its host's last word
 	MaxGateTTL         = 2 * time.Minute           // a routine gate's root: its command has 30 seconds
 	DefaultHostTTL     = 24 * time.Hour            // a host-scoped igt_ from a host key
 	DefaultClientTTL   = 365 * 24 * time.Hour      // a client gateway token, unless asked
@@ -594,12 +595,44 @@ func (s *Store) Sweep(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	n := tag.RowsAffected()
+	// A shell whose host has said nothing for a day is over, and what the owner approved for it with it.
+	if err := s.endLostShells(ctx, now); err != nil {
+		return n, err
+	}
 	// Host-scoped gateway tokens have no root to cascade from: they end at their own expiry.
 	if _, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $1, revoke_result = 'already_expired'
 		WHERE run_credential_id IS NULL AND kind = 'gateway' AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
 		return n, err
 	}
 	return n, nil
+}
+
+func (s *Store) endLostShells(ctx context.Context, now time.Time) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `UPDATE shell_sessions s SET ended_at = $1, end_reason = 'lost'
+			WHERE ended_at IS NULL AND created_at <= $2
+			  AND NOT EXISTS (SELECT 1 FROM run_credentials c WHERE c.shell_id = s.id AND coalesce(c.last_used_at, c.created_at) > $2)
+			RETURNING id::text, account_id, host`, now, now.Add(-ShellLostAfter))
+		if err != nil {
+			return err
+		}
+		type lost struct {
+			ID      string
+			Account int64
+			Host    string
+		}
+		all, err := pgx.CollectRows(rows, pgx.RowToStructByPos[lost])
+		if err != nil {
+			return err
+		}
+		for _, l := range all {
+			if err := auditlog.RecordTx(ctx, tx, auditlog.Entry{CreatedAt: now, AccountID: auditlog.AccountID(l.Account), Action: "shell.end",
+				ObjectType: "shell", ObjectID: l.ID, Summary: map[string]any{"host": l.Host, "reason": "lost"}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Run sweeps every interval (default a minute) until ctx ends, so an idle or hard-expired root is

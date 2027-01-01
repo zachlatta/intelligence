@@ -101,6 +101,14 @@ type Owner struct {
 
 func (o Owner) ok() bool { return isUUID(o.RunID) }
 
+// approvals is the secret_approvals column o's approvals are found by, and its id.
+func (o Owner) approvals() (string, any) {
+	if o.ShellID != "" {
+		return "shell_id", o.ShellID
+	}
+	return "run_id", o.args()
+}
+
 // args is the owner as the run_id column takes it: NULL for a bot turn or merge train, which
 // matches no run's row.
 func (o Owner) args() any {
@@ -340,6 +348,9 @@ const maxRequests = 64
 // granted, and what each granted one waits on. A per_run grant asks for its approval here, once,
 // so it can be shown with the run's own approval. The caller is the server, at admission.
 func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Requested) ([]Decision, error) {
+	if o.ShellID != "" {
+		return b.evaluateShell(ctx, account, o, reqs)
+	}
 	if !o.ok() || len(reqs) > maxRequests {
 		return nil, ErrBadRequest
 	}
@@ -441,17 +452,17 @@ func (b *Broker) inCatalog(ctx context.Context, q querier, account int64, name s
 	return n > 0
 }
 
-// runApproval is the run's per_run approval of catalog entry id: asked (pending) when there is
+// runApproval is the run's (or shell session's) per_run approval of catalog entry id: asked (pending) when there is
 // none yet. It returns its id and status.
 func (b *Broker) runApproval(ctx context.Context, q querier, account int64, o Owner, catalogID, why, cost string) (string, string, error) {
-	run := o.args()
-	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why, cost_estimate)
-		VALUES ($1, $2, $3, 'per_run', $4, $5) ON CONFLICT DO NOTHING`, account, catalogID, run, why, cost); err != nil {
+	col, owner := o.approvals()
+	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, `+col+`, scope, why, cost_estimate)
+		VALUES ($1, $2, $3, 'per_run', $4, $5) ON CONFLICT DO NOTHING`, account, catalogID, owner, why, cost); err != nil {
 		return "", "", err
 	}
 	var id, status string
 	err := q.QueryRow(ctx, `SELECT id::text, status FROM secret_approvals
-		WHERE catalog_id = $1 AND run_id = $2::uuid AND scope = 'per_run'`, catalogID, run).Scan(&id, &status)
+		WHERE catalog_id = $1 AND `+col+` = $2::uuid AND scope = 'per_run'`, catalogID, owner).Scan(&id, &status)
 	return id, status, err
 }
 
@@ -766,8 +777,7 @@ func (b *Broker) deliver(ctx context.Context, rt root, check recheck, name, want
 // approval it uses).
 func (b *Broker) policy(ctx context.Context, q querier, rt root, name, want string, gateway bool, approvalID, why, cost string) (resolved, string, error) {
 	if rt.Owner.ShellID != "" {
-		r, err := b.shellSecret(ctx, q, rt, name, gateway)
-		return r, "", err
+		return b.shellSecret(ctx, q, rt, name, gateway, approvalID)
 	}
 	p, err := b.principals(ctx, q, rt.AccountID, rt.Owner)
 	if err != nil {
@@ -953,8 +963,8 @@ func (b *Broker) authorize(ctx context.Context, rt root, check recheck, name, wa
 // useApproval finds the per_use approval a delivery of catalog entry id uses: the one named, or
 // any approved and unused; else it asks for one (pending). It returns the approved approval's id.
 func (b *Broker) useApproval(ctx context.Context, q querier, rt root, catalogID, approvalID, name, why, cost string) (string, error) {
-	run := rt.Owner.args()
-	owner := `catalog_id = $1 AND run_id = $2::uuid AND scope = 'per_use'`
+	col, run := rt.Owner.approvals()
+	owner := `catalog_id = $1 AND ` + col + ` = $2::uuid AND scope = 'per_use'`
 	if approvalID != "" {
 		var status string
 		var used bool
@@ -962,7 +972,7 @@ func (b *Broker) useApproval(ctx context.Context, q querier, rt root, catalogID,
 			catalogID, run, approvalID).Scan(&status, &used)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
-			return "", &DeniedError{Reason: "no such approval of " + name + " for this run"}
+			return "", &DeniedError{Reason: "no such approval of " + name + " for this run or shell"}
 		case err != nil:
 			return "", err
 		case status == "pending":
@@ -986,7 +996,7 @@ func (b *Broker) useApproval(ctx context.Context, q querier, rt root, catalogID,
 	case !errors.Is(err, pgx.ErrNoRows):
 		return "", err
 	}
-	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why, cost_estimate)
+	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, `+col+`, scope, why, cost_estimate)
 		VALUES ($1, $2, $3, 'per_use', $4, $5) ON CONFLICT DO NOTHING`, rt.AccountID, catalogID, run, why, cost); err != nil {
 		return "", err
 	}

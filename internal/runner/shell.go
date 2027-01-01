@@ -48,16 +48,38 @@ type ShellSession struct {
 	Image     string   `json:"image"` // image@sha256:<digest>
 	Repo      string   `json:"repo"`  // the clone URL; "" for none
 	Providers []string `json:"providers"`
+	// Access is what read-only PDW (when the account has it) and each secret asked for come to, and
+	// ApproveAt the page where the owner decides on those that wait ("": the server's own address).
+	Access    []ShellAccess `json:"access"`
+	ApproveAt string        `json:"approve_at"`
 }
+
+// ShellAccess is what one secret, or PDW, comes to for a session: the secret broker's word (granted,
+// awaiting_approval, per_use, denied or unknown), or ShellUnavailable when it gave none.
+type ShellAccess struct {
+	Name   string `json:"name"`
+	PDW    bool   `json:"pdw,omitempty"`
+	Status string `json:"status"`
+}
+
+const (
+	ShellUnavailable = "unavailable"
+	shellWaits       = "awaiting_approval"
+	shellGranted     = "granted"
+)
+
+// shellPDWName is in a session's IODir once its PDW works: the runner then tells the agents to use it.
+const shellPDWName = "pdw-ready"
 
 // ShellSpec is whose streams a shell gets, and where it starts.
 type ShellSpec struct {
-	Repo   string // as the person named it; "" for none
-	TTY    bool   // Stdin and Stdout are a terminal
-	Env    []string
-	Stdin  io.Reader
-	Stdout io.Writer
-	Stderr io.Writer
+	Repo    string   // as the person named it; "" for none
+	Secrets []string // proxy secrets to ask for, by their catalog names
+	TTY     bool     // Stdin and Stdout are a terminal
+	Env     []string
+	Stdin   io.Reader
+	Stdout  io.Writer
+	Stderr  io.Writer
 }
 
 // ShellEngine is an Engine that can hand a command in a container to a person.
@@ -171,7 +193,11 @@ func (m *Manager) Shell(ctx context.Context, spec ShellSpec) (code int, err erro
 	}
 	m.sweepShells(ctx)
 	var s ShellSession
-	if err := m.api.post(ctx, "/api/v2/shells", "", map[string]string{"repo": spec.Repo}, &s); err != nil {
+	in := map[string]any{"repo": spec.Repo}
+	if len(spec.Secrets) > 0 {
+		in["secrets"] = spec.Secrets
+	}
+	if err := m.api.post(ctx, "/api/v2/shells", "", in, &s); err != nil {
 		var ae *APIError
 		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
 			return -1, errors.New("the Intelligence server is too old to open shells")
@@ -210,10 +236,22 @@ func (m *Manager) Shell(ctx context.Context, spec ShellSpec) (code int, err erro
 	if err := eng.EnsureImage(ctx, s.Image); err != nil {
 		return -1, fmt.Errorf("the runtime image: %w", err)
 	}
-	if err := m.startShell(ctx, r); err != nil {
+	pdw := s.pdw()
+	if err := m.startShell(ctx, r, pdw == shellGranted || pdw == shellWaits); err != nil {
 		return -1, err
 	}
+	if pdw == shellGranted {
+		if err := m.readyShellPDW(r); err != nil {
+			return -1, err
+		}
+	}
+	for _, l := range s.accessLines(m.cfg.Server) {
+		say("%s", l)
+	}
 	stop := m.keepShell(r)
+	if pdw == shellWaits {
+		defer m.awaitShellPDW(r)()
+	}
 	code, err = eng.Attach(ctx, name, m.cfg.User, WorkDir, []string{RunnerBinary, "runner", "shell", "run"}, spec)
 	if kerr := stop(); kerr != nil {
 		say("The shell's access could not be renewed: %v", kerr)
@@ -227,8 +265,88 @@ func (m *Manager) Shell(ctx context.Context, spec ShellSpec) (code int, err erro
 	return code, err
 }
 
-// startShell gives r its network, credential, gateway token and agent socket, and starts its container.
-func (m *Manager) startShell(ctx context.Context, r *run) error {
+// pdw is the status of the session's PDW, "" for an account with none.
+func (s ShellSession) pdw() string {
+	for _, a := range s.Access {
+		if a.PDW {
+			return a.Status
+		}
+	}
+	return ""
+}
+
+// accessLines are what the person is told of the session's access as it opens: what waits for the owner
+// and where they decide, and what there is none of.
+func (s ShellSession) accessLines(server string) []string {
+	at := s.ApproveAt
+	if at == "" {
+		at = strings.TrimRight(server, "/") + "/shells"
+	}
+	var waits, lines []string
+	for _, a := range s.Access {
+		name := a.Name
+		if a.PDW {
+			name = "read-only PDW"
+		}
+		switch a.Status {
+		case shellGranted:
+		case shellWaits:
+			waits = append(waits, name)
+		case "per_use":
+			lines = append(lines, name+": each use waits for the owner's approval at "+at)
+		case "denied":
+			lines = append(lines, name+": not for a shell")
+		case "unknown":
+			lines = append(lines, name+": not in the account's secret catalog")
+		default:
+			lines = append(lines, name+": not available, the server's secret broker gave no answer")
+		}
+	}
+	if len(waits) > 0 {
+		lines = slices.Insert(lines, 0, "Waiting for approval, for shell "+s.ID[:min(8, len(s.ID))]+" alone: "+strings.Join(waits, ", "), "  Approve or deny at "+at)
+	}
+	return lines
+}
+
+// readyShellPDW tells r's runner that its PDW works.
+func (m *Manager) readyShellPDW(r *run) error {
+	return writeFileAtomic(filepath.Join(r.dir, "io", shellPDWName), nil, 0o600)
+}
+
+// awaitShellPDW looks for the owner's decision on r's PDW until the function it returns is called, and
+// tells r's runner when it is a yes.
+func (m *Manager) awaitShellPDW(r *run) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(m.cfg.ShellPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			var out struct {
+				Rows [][]any `json:"rows"`
+			}
+			if m.api.post(ctx, "/api/sql", "", map[string]string{"query": "SELECT effective_status FROM shell_approval_status WHERE catalog_engine = 'pdw' AND shell_id = '" +
+				r.st.RunID + "'"}, &out) != nil || len(out.Rows) == 0 || len(out.Rows[0]) == 0 || out.Rows[0][0] == "pending" {
+				continue // asked again: the server may only be restarting
+			}
+			if out.Rows[0][0] == "approved" && m.readyShellPDW(r) != nil {
+				continue
+			}
+			return
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// startShell gives r its network, credential, gateway token and agent socket, and starts its container,
+// whose pdw CLI is set up with pdw.
+func (m *Manager) startShell(ctx context.Context, r *run, pdw bool) error {
 	for _, d := range []string{"io", "work", filepath.Join("work", "home")} {
 		if err := os.Mkdir(filepath.Join(r.dir, d), 0o700); err != nil {
 			return err
@@ -246,7 +364,10 @@ func (m *Manager) startShell(ctx context.Context, r *run) error {
 	env := m.runnerEnv(r.st)
 	delete(env, EnvRunID) // it is no run, and has no branch of its own
 	delete(env, EnvBranch)
-	env[EnvShellID], env[EnvAgentSock], env[EnvPDW] = r.st.RunID, filepath.Join(IODir, AgentSockName), "on"
+	env[EnvShellID], env[EnvAgentSock] = r.st.RunID, filepath.Join(IODir, AgentSockName)
+	if pdw {
+		env[EnvPDW] = "on"
+	}
 	cs, err := m.containerSpec(r, env, shellTTL, 0, shellMemoryMB, 0)
 	if err != nil {
 		return err
@@ -495,8 +616,10 @@ func (c *Config) runShell(ctx context.Context, getenv func(string) string, stdin
 			return 1, err
 		}
 	}
-	if err := c.writeStartup(); err != nil {
+	if stop, err := c.startupOncePDWWorks(); err != nil {
 		return 1, err
+	} else {
+		defer stop()
 	}
 	if err := skipOnboarding(c.home()); err != nil {
 		return 1, err
@@ -531,6 +654,56 @@ func (c *Config) runShell(ctx context.Context, getenv func(string) string, stdin
 		return 1, err
 	}
 	return 0, nil
+}
+
+// startupOncePDWWorks tells the agents to use PDW (PDWStartup) when the host says that it works: now, or
+// once the owner approves it. Until then they would only be refused. stop ends the wait.
+func (c *Config) startupOncePDWWorks() (stop func(), err error) {
+	if !c.PDW {
+		return func() {}, nil
+	}
+	ready := func() bool { _, err := os.Lstat(filepath.Join(c.IO, shellPDWName)); return err == nil }
+	if ready() {
+		return func() {}, addStartup(c.home())
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		for !ready() {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+			}
+		}
+		_ = addStartup(c.home()) // the shell goes on without: its pdw works all the same
+	}()
+	return func() { close(quit); <-done }, nil
+}
+
+// addStartup adds PDWStartup to each of StartupFiles, after what the person has written there.
+func addStartup(home string) error {
+	for _, f := range StartupFiles {
+		name := filepath.Join(home, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+			return err
+		}
+		text := PDWStartup
+		if st, err := os.Stat(name); err == nil && st.Size() > 0 {
+			text = "\n\n" + text
+		}
+		file, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteString(text)
+		if err = errors.Join(err, file.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // knownTerm is term when one of the terminfo directories describes it, else one that every terminal a

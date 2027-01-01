@@ -1,10 +1,12 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,17 +29,32 @@ func (a *app) shellRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/shells/{id}/end", a.hostWrite(a.endShell))
 }
 
-// openShell is POST /api/v2/shells {"repo"} (empty for none) → 201 with the session, the image its
-// container runs and the providers its gateway token may call. The repository is settled and GitHub
+// maxShellSecrets is the most secrets a shell names as it opens, as a workflow's.
+const maxShellSecrets = 20
+
+// openShell is POST /api/v2/shells {"repo", "secrets"} (empty for none) → 201 with the session, the image
+// its container runs, the providers its gateway token may call, and what PDW and each secret come to
+// (shellAccess). The repository is settled and GitHub
 // asked for it here, before the host makes anything. A burst devbox opens none: its key must not reach
 // more than the work placed on it.
 func (a *app) openShell(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Repo string `json:"repo"`
+			Repo    string   `json:"repo"`
+			Secrets []string `json:"secrets"`
 		}
 		if !decodeJSON(w, r, &in) {
 			return
+		}
+		if len(in.Secrets) > maxShellSecrets {
+			workflowMessage(w, http.StatusBadRequest, "secrets: at most 20")
+			return
+		}
+		for _, n := range in.Secrets {
+			if !secretbroker.ValidName(n) {
+				workflowMessage(w, http.StatusBadRequest, "secrets: each the name of a proxy secret, such as acme/API_KEY")
+				return
+			}
 		}
 		ctx := r.Context()
 		fail := func(err error) {
@@ -110,8 +127,49 @@ func (a *app) openShell(acct accounts.Account, host string) http.HandlerFunc {
 			fail(err)
 			return
 		}
+		out.Access = a.shellAccess(ctx, acct.ID, out.ID, in.Secrets)
+		if a.cfg.PublicURL != "" {
+			out.ApproveAt = strings.TrimSuffix(a.cfg.PublicURL, "/") + "/shells"
+		}
 		writeJSONStatus(w, http.StatusCreated, out)
 	}
+}
+
+// shellAccess asks the secret broker for read-only PDW and each of secrets for the session, which asks the
+// owner for what waits on them, and says what each comes to. A shell opens whatever comes of it: with a
+// broker that is unset, down or too old it has none of them, and each says unavailable.
+func (a *app) shellAccess(ctx context.Context, account int64, shell string, secrets []string) []runner.ShellAccess {
+	var out []runner.ShellAccess
+	var reqs []secretbroker.Requested
+	var pdw string
+	if err := a.cfg.DB.QueryRow(ctx, `SELECT name FROM secret_catalog WHERE account_id = $1 AND engine = 'pdw'`, account).Scan(&pdw); err == nil {
+		out = append(out, runner.ShellAccess{Name: pdw, PDW: true})
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		log.Printf("shell %s: reading the account's PDW entry: %v (it has no PDW)", shell, err)
+	}
+	for _, n := range secrets {
+		if !slices.ContainsFunc(out, func(x runner.ShellAccess) bool { return x.Name == n }) {
+			out = append(out, runner.ShellAccess{Name: n})
+		}
+	}
+	for i := range out {
+		out[i].Status = runner.ShellUnavailable
+		reqs = append(reqs, secretbroker.Requested{Name: out[i].Name, Source: "run"})
+	}
+	if len(reqs) == 0 || a.cfg.SecretRequests == nil {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ds, err := a.cfg.SecretRequests.Evaluate(ctx, account, secretbroker.Owner{ShellID: shell}, reqs)
+	if err != nil || len(ds) != len(out) {
+		log.Printf("shell %s: requesting %d secret(s) from the secret broker: %v (it has none of them)", shell, len(reqs), err)
+		return out
+	}
+	for i, d := range ds {
+		out[i].Status = d.Status
+	}
+	return out
 }
 
 // mintShellCredential is POST /api/v2/shells/{id}/credentials {"container_id", "generation",

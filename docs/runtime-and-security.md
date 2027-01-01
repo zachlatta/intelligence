@@ -268,7 +268,8 @@ Policy is `requested ∩ granted`:
   An approval asks about a run that is going: once its run has ended (succeeded, failed or
   canceled) one still pending is no longer a decision. Its row stays exactly as asked, as the
   record (nothing is approved, denied or granted, and no one is recorded as deciding), and
-  deciding it answers 409. The view `secret_approval_status` reads each approval with its run:
+  deciding it answers 409. An approval of a shell session (Shell sessions, below) is the same for the session, and
+  `shell_approval_status` reads those. The view `secret_approval_status` reads each approval with its run:
   `effective_status` (`pending`, `approved`, `denied`, or `run_ended` for one left pending) and
   `actionable` (pending on a run that has not ended, queued, waiting or parked for sign-off
   included); the PDW panel and `pending_approvals` count only actionable ones. It also reads
@@ -2004,7 +2005,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
 
 ### Shell sessions (V2)
 
-`intelligence shell [--repo <owner>/<repo>]`, on a host with `HOST_RUNNER=on`, opens a person's shell
+`intelligence shell [--repo <owner>/<repo>] [--secret <name>]...`, on a host with `HOST_RUNNER=on`, opens a person's shell
 in a V2 container of its own and removes the container when the shell ends. The container is a run's
 (Run containers (V2), above: the newest published runtime image, the fenced network, the hardening, the
 host's binary and tools), but no run, agent or Paseo daemon is in it: idle, it takes about 55 MB of
@@ -2013,8 +2014,8 @@ directory and credential. The code is `internal/runner/shell.go`.
 
 - **What is in it.** Claude Code, Codex and Antigravity work through the gateway, as a run's agents do:
   the runner serves the gateway relay on the container's loopback and the shell holds only its placeholder
-  (Credentials, above). `git` reads the repository, `pdw` reads PDW, and proxy secrets are at
-  `$INTELLIGENCE_SECRETS_URL/<name>/<path>`. The shell starts in the checkout, on the default branch, or
+  (Credentials, above). `git` reads the repository. Once they are approved (below), `pdw` reads PDW and proxy
+  secrets are at `$INTELLIGENCE_SECRETS_URL/<name, with / as %2F>/<path>`. The shell starts in the checkout, on the default branch, or
   in the empty `/work/home` with no `--repo`. The repository's environment
   (`.intelligence/environment.yaml`) is not set up: its services and setup are a run's.
 - **`--repo`** takes `<owner>/<repo>`, a GitHub URL or ssh remote, a directory that a host of the account
@@ -2028,12 +2029,30 @@ directory and credential. The code is `internal/runner/shell.go`.
   (`internal/secretbroker/shell.go`) gives it, and nothing else:
   - read tokens for its own repository, and for a `github_app` entry granted to the account or repository.
     It never pushes: `git push` is refused, and landing is a run's;
-  - PDW, read-only whatever the grant allows, when a grant of the account or the repository covers it.
-    Standing PDW does not: the owner gave that to V2 workflows, and a shell is none;
-  - static proxy secrets granted to the account or the repository. No value enters the container, and there is no SSH.
+  - PDW, read-only whatever a grant allows;
+  - static proxy secrets, one registered on `/proxy-secrets` and granted to nobody included. Only the gateway gets the
+    value, and there is no SSH.
 
-  Nothing asks the owner for a shell, so whatever needs an approval (`per_run`, `per_use`) is refused, and
-  the refusal says so. A secret broker from before shells refuses them all three; the agents work all the same.
+  PDW or a secret that is granted to the account or the repository with no approval works at once. Every
+  other one waits for the owner.
+- **The owner's yes.** A session asks with an ordinary `secret_approvals` row that has its `shell_id` in
+  place of a run: for PDW as it opens, when the account has PDW, for each `--secret`, and for any other proxy secret as
+  something in the shell first uses it. The shell opens at once. The terminal says what waits, the shell's short id and the page,
+  and a call that is refused meanwhile names the page too. The owner decides on **Settings → Shells** (`/shells`),
+  which shows each request with its shell and what it opens, through
+  `POST /api/secret-approvals/{id}/approve|deny`: a signed-in browser session only, never a host key.
+  - A yes is for that session alone. Another shell, in the same repository too, asks for itself. An entry
+    whose approval is `per_use` asks for each use.
+  - A no stands for the session. A new shell may ask again.
+  - It ends with the session. One still waiting then cannot be decided (409), and one that was approved opens
+    nothing: the session's credential is gone and it gets no other. A session whose host has said nothing for a day is
+    ended by the server (`lost`), so no yes is left behind for it.
+  - Standing PDW is no yes to a shell: the owner gave that to V2 workflows.
+  - An entry that is delivered into a container (`exec_env`, `tmpfs_file`) is refused without asking.
+
+  The agents' startup instructions say to use PDW (Tools and PDW, above) only once it works: from the start
+  when it is granted, or within seconds of the yes, after whatever the person has written there. An agent that was open already
+  reads them when it next starts. A secret broker from before shells refuses all three; the agents work all the same.
 - **The terminal.** `docker exec` puts the terminal in raw mode, follows its size and passes the shell's exit
   status on. `TERM` and `COLORTERM` go in; a `TERM` that the image does not know becomes
   `xterm-256color`. Input or output that is not a terminal gets no terminal inside:
@@ -2049,7 +2068,9 @@ directory and credential. The code is `internal/runner/shell.go`.
   or told to the server is left with its record and tried again the same way.
 - **State.** `shell_sessions`: each session's host, repository, image, when it opened and ended, why
   (`exit`, `failed`: it never opened, `lost`) and the shell's exit code. Opening and ending are in the
-  audit log. Its gateway requests are `gateway_requests` whose credential derives from its own:
+  audit log. `shell_approval_status`: what each session asked for, what it opens (a secret's host, path and methods,
+  never its item or value), and how it stands (`effective_status` is `session_ended` for one left waiting;
+  `actionable`: it can be decided). Its gateway requests are `gateway_requests` whose credential derives from its own:
 
   ```sql
   SELECT s.id, s.host, s.repo_url, s.created_at, count(g.*) AS requests

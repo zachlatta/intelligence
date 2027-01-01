@@ -43,10 +43,10 @@ func TestShellCommand(t *testing.T) {
 		return func(_ context.Context, s runner.ShellSpec) (int, error) { got = s; return code, err }
 	}
 	env := map[string]string{"TERM": "xterm", "COLORTERM": "truecolor"}
-	if code, out, errs := shellCommand(t, env, open(3, nil), "--repo", "acme/app"); code != 3 || out != "" || errs != "" {
+	if code, out, errs := shellCommand(t, env, open(3, nil), "--repo", "acme/app", "--secret", "acme/KEY", "--secret=acme/OTHER"); code != 3 || out != "" || errs != "" {
 		t.Errorf("shell = %d %q %q", code, out, errs)
 	}
-	if got.Repo != "acme/app" || got.TTY || len(got.Env) != 0 || got.Stdin == nil {
+	if !slices.Equal(got.Secrets, []string{"acme/KEY", "acme/OTHER"}) || got.Repo != "acme/app" || got.TTY || len(got.Env) != 0 || got.Stdin == nil {
 		t.Errorf("spec %+v", got) // files are no terminal
 	}
 	if code, _, _ := shellCommand(t, env, open(0, nil)); code != 0 || got.Repo != "" {
@@ -61,7 +61,7 @@ func TestShellCommand(t *testing.T) {
 	if code, out, _ := shellCommand(t, env, nil, "-h"); code != 0 || !strings.HasPrefix(out, "usage: intelligence shell") {
 		t.Errorf("-h = %d %q", code, out)
 	}
-	for _, args := range [][]string{{"acme/app"}, {"--repo"}, {"--repo="}, {"--branch", "x"}} {
+	for _, args := range [][]string{{"acme/app"}, {"--repo"}, {"--repo="}, {"--secret"}, {"--secret="}, {"--branch", "x"}} {
 		if code, _, errs := shellCommand(t, env, open(0, nil), args...); code != 2 || !strings.Contains(errs, "usage:") {
 			t.Errorf("%q = %d %q", args, code, errs)
 		}

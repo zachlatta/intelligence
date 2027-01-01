@@ -1,0 +1,29 @@
+{{define "shells"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shells · Intelligence</title>
+{{template "css"}}
+<script src="/shells.js" defer></script>
+<style>
+  .shell-list { list-style: none; margin: 0 0 1rem; padding: 0 1rem; }
+  .shell-list li { padding: .8rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .shell-list li:first-child { border-top: 0; }
+  .shell-list p { margin: .25rem 0; }
+  #shells-note { min-height: 1.2rem; }
+</style>
+</head>
+<body>
+{{template "top" "/settings"}}
+<main class="container page mid" data-page="shells">
+<div class="page-head">
+  <div><h1>Shells</h1><p class="sub">Shells opened with <code>intelligence shell</code> on your computers, and the access they ask you for.</p></div>
+  <a class="btn sm" href="/settings">Settings</a>
+</div>
+<p id="shells-note" class="progress meta" role="status"></p>
+<div id="shells-body"><p class="meta">Loading…</p></div>
+</main>
+</body>
+</html>
+{{end}}
