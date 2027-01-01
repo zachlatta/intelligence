@@ -67,7 +67,7 @@ func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned, pr
 
 func newestImage(ctx context.Context, tx pgx.Tx) (string, error) {
 	var image string
-	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
+	err := tx.QueryRow(ctx, `SELECT ref FROM images WHERE kind = 'runtime' ORDER BY published_at DESC, id LIMIT 1`).Scan(&image)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", &Error{Status: 409, Msg: "no runtime image is published yet (intelligence runtime-image publish)"}
 	}

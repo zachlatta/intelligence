@@ -26,7 +26,7 @@ import (
 //   - Placement (advanceContainerTrain, wired into ReconcileLand): coalesces ready handovers,
 //     selects 1..runner.DefaultMaxBatch items (respecting priority and solo), picks ANY online
 //     available V2 container host (permanent or ephemeral burst devbox, preferring most free
-//     RAM/CPU in host_capacity), reads the newest published runtime_images.image_ref, inserts
+//     RAM/CPU in host_capacity), takes the newest published runtime image, inserts
 //     repo_merge_trains(runtime='container', state='releasing', release_phase='checking'), and
 //     enqueues hostclient.RunContainerTrainKind with sealed runner.ReleaseRules.
 //   - Host routes (MintTrainCredentials, AuthorizeTrainBundle, AcquireTrainLease,
@@ -108,7 +108,7 @@ func (e *Engine) hasEligibleContainerTrainHost(ctx context.Context, q rowQuerier
 
 func (e *Engine) latestRuntimeImage(ctx context.Context, q rowQuerier) (string, error) {
 	var image string
-	err := q.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
+	err := q.QueryRow(ctx, `SELECT ref FROM images WHERE kind = 'runtime' ORDER BY published_at DESC, id LIMIT 1`).Scan(&image)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
@@ -530,7 +530,7 @@ func (e *Engine) MintTrainCredentials(ctx context.Context, accountID int64, host
 	var repo string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var published bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runtime_images WHERE digest = $1)`, digest).Scan(&published); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM images WHERE kind = 'runtime' AND id = $1)`, digest).Scan(&published); err != nil {
 			return err
 		}
 		if !published {

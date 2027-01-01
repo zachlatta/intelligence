@@ -87,9 +87,9 @@ func (s *Store) CreateWorkflowAPIKey(ctx context.Context, a Account, workflowID,
 		if !exists {
 			return ErrNoSuchWorkflow
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_api_keys (account_id, workflow_id, name, key_prefix, key_hash, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`,
-			a.ID, workflowID, clean, prefix, sha(raw), now).Scan(&out.ID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO credentials (kind, account_id, owner_kind, owner_id, name, prefix, token_hash, created_at)
+			VALUES ('workflow', $1, 'workflow', $2, $3, $4, $5, $6) RETURNING id::text`,
+			a.ID, workflowID, clean, prefix, tokenHash(raw), now).Scan(&out.ID); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -117,8 +117,8 @@ func (s *Store) RevokeWorkflowAPIKey(ctx context.Context, a Account, workflowID,
 	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
 		now := s.Now()
 		var name string
-		err := tx.QueryRow(ctx, `UPDATE workflow_api_keys SET revoked_at = coalesce(revoked_at, $4)
-			WHERE account_id = $1 AND workflow_id = $2 AND id = $3 RETURNING name`, a.ID, workflowID, keyID, now).Scan(&name)
+		err := tx.QueryRow(ctx, `UPDATE credentials SET revoked_at = coalesce(revoked_at, $4)
+			WHERE account_id = $1 AND kind = 'workflow' AND owner_id = $2 AND id = $3 RETURNING name`, a.ID, workflowID, keyID, now).Scan(&name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -150,18 +150,18 @@ func (s *Store) AuthenticateWorkflowAPIKey(ctx context.Context, key string) (Wor
 	if key == "" || !strings.HasPrefix(key, "iwfk_") {
 		return WorkflowAPIKeyAuth{}, ErrNoSession
 	}
-	wantHash := sha(key)
+	wantHash := tokenHash(key)
 	var auth WorkflowAPIKeyAuth
-	var storedHash string
+	var storedHash []byte
 	var revoked, deleted bool
-	err := s.p.QueryRow(ctx, `SELECT a.id, a.username, a.role_name, k.id::text, k.name, k.key_hash,
+	err := s.p.QueryRow(ctx, `SELECT a.id, a.username, a.role_name, k.id::text, k.name, k.token_hash,
 		k.revoked_at IS NOT NULL, w.id::text, w.name, w.deleted_at IS NOT NULL,
 		coalesce((v.definition->>'apiTrigger')::boolean, false)
-		FROM workflow_api_keys k
+		FROM credentials k
 		JOIN accounts a ON a.id = k.account_id
-		JOIN workflows w ON w.id = k.workflow_id
+		JOIN workflows w ON w.id = k.owner_id
 		JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-		WHERE k.key_hash = $1`, wantHash).
+		WHERE k.token_hash = $1 AND k.kind = 'workflow'`, wantHash).
 		Scan(&auth.Account.ID, &auth.Account.Username, &auth.Account.Role, &auth.KeyID, &auth.KeyName, &storedHash,
 			&revoked, &auth.WorkflowID, &auth.WorkflowName, &deleted, &auth.APITriggerEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -170,7 +170,7 @@ func (s *Store) AuthenticateWorkflowAPIKey(ctx context.Context, key string) (Wor
 	if err != nil {
 		return WorkflowAPIKeyAuth{}, err
 	}
-	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(wantHash)) != 1 {
+	if subtle.ConstantTimeCompare(storedHash, wantHash) != 1 {
 		return WorkflowAPIKeyAuth{}, ErrNoSession
 	}
 	if revoked {
@@ -180,7 +180,7 @@ func (s *Store) AuthenticateWorkflowAPIKey(ctx context.Context, key string) (Wor
 		return WorkflowAPIKeyAuth{}, ErrWorkflowDeleted
 	}
 	// A client polling a run authenticates many times a minute: record its use at most once a minute.
-	if _, err := s.p.Exec(ctx, `UPDATE workflow_api_keys SET last_used_at = $2 WHERE id = $1
+	if _, err := s.p.Exec(ctx, `UPDATE credentials SET last_used_at = $2 WHERE id = $1
 		AND (last_used_at IS NULL OR last_used_at <= $2::timestamptz - interval '1 minute')`, auth.KeyID, s.Now()); err != nil {
 		return WorkflowAPIKeyAuth{}, err
 	}
@@ -196,9 +196,9 @@ func (s *Store) CheckWorkflowAPIKeyActive(ctx context.Context, keyID string) err
 	}
 	var revoked, deleted bool
 	err := s.p.QueryRow(ctx, `SELECT k.revoked_at IS NOT NULL, w.deleted_at IS NOT NULL
-		FROM workflow_api_keys k
-		JOIN workflows w ON w.id = k.workflow_id
-		WHERE k.id = $1`, keyID).Scan(&revoked, &deleted)
+		FROM credentials k
+		JOIN workflows w ON w.id = k.owner_id
+		WHERE k.id = $1 AND k.kind = 'workflow'`, keyID).Scan(&revoked, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNoSession
 	}

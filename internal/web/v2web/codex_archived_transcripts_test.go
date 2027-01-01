@@ -142,7 +142,7 @@ func TestV2ArchivedCodexRolloutsAreCopied(t *testing.T) {
 		t.Fatalf("the run's directory is still there: %v", err)
 	}
 	var phase string
-	if err := g.d.Owner.QueryRow(ctx, `SELECT phase FROM run_containers WHERE run_id = $1`, run).Scan(&phase); err != nil || phase != "removed" {
-		t.Fatalf("run_containers phase %q (%v)", phase, err)
+	if err := g.d.Owner.QueryRow(ctx, `SELECT status FROM containers WHERE run_id = $1 AND current`, run).Scan(&phase); err != nil || phase != "removed" {
+		t.Fatalf("its container is %q (%v)", phase, err)
 	}
 }

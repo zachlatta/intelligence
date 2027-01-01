@@ -59,7 +59,7 @@ func (g *secretSignoff) ask(t *testing.T) {
 func (g *secretSignoff) secret(t *testing.T, id, column string) string {
 	t.Helper()
 	var s string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT coalesce(to_jsonb(s)->>$2, '') FROM workflow_run_secrets s WHERE id = $1`, id, column).Scan(&s); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT coalesce(to_jsonb(s)->>$2, '') FROM run_secrets s WHERE id = $1`, id, column).Scan(&s); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -114,7 +114,7 @@ func (g *secretSignoff) refused(t *testing.T, name, action string, f url.Values,
 func (g *secretSignoff) stored(t *testing.T) {
 	t.Helper()
 	for i, want := range []string{slotToken, slotPEM} {
-		if st, by := g.secret(t, g.ids[i], "status"), g.secret(t, g.ids[i], "stored_by"); st != "stored" || by == "" {
+		if st, by := g.secret(t, g.ids[i], "status"), g.secret(t, g.ids[i], "created_by"); st != "stored" || by == "" {
 			t.Errorf("slot %d is %s, stored by %q", i, st, by)
 		}
 		if _, got, msg := fetchSecretAs(t, g.h, g.key, g.run, g.ids[i]); got != want {
@@ -184,7 +184,7 @@ func TestMCPSignoffWithSecretsInline(t *testing.T) {
 	assertNoLeak(t, g.d, g.run, map[string]string{
 		"orchestrator message": cmd, "attempts": attempts, "redirect": q.Encode(), "panel": after, "logs": logs(),
 		"show_signoff": mcpRaw(t, g.h, g.token, "tools/call", map[string]any{"name": "show_signoff", "arguments": map[string]any{"id": g.run}}),
-		"query":        mcpOK(t, g.h, g.token, "query", map[string]any{"query": "SELECT * FROM workflow_run_secrets"}),
+		"query":        mcpOK(t, g.h, g.token, "query", map[string]any{"query": "SELECT * FROM run_secrets"}),
 	}, slotToken, "NEVER_LEAK_PEM", testPassword)
 }
 
@@ -270,7 +270,7 @@ func TestMCPSignoffWithoutSecrets(t *testing.T) {
 func TestMCPSignoffSecretsOfAnotherAsk(t *testing.T) {
 	t.Parallel()
 	g := askWithSecrets(t, false)
-	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_run_secrets SET ask_event_id = (SELECT min(id) FROM workflow_run_events WHERE run_id = $2 AND kind <> 'ask') WHERE id = $1`, g.ids[0], g.run); err != nil {
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_secrets SET ask_event_id = (SELECT min(id) FROM workflow_run_events WHERE run_id = $2 AND kind <> 'ask') WHERE id = $1`, g.ids[0], g.run); err != nil {
 		t.Fatal(err)
 	}
 	if s := showSignoff(t, g.h, g.token, g.run); s.EmbedURL != "" || len(s.SecretsPending) != 2 {

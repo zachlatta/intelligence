@@ -2,11 +2,15 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
@@ -167,9 +171,9 @@ func TestRunContainerRoutes(t *testing.T) {
 
 	var phase, restoredCol string
 	var gen int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT phase, generation, restored FROM run_containers WHERE run_id = $1`, run).Scan(&phase, &gen, &restoredCol); err != nil ||
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status, generation, restored FROM containers WHERE run_id = $1 AND current`, run).Scan(&phase, &gen, &restoredCol); err != nil ||
 		phase != "creating" || gen != 1 {
-		t.Fatalf("run_containers: %s %d (%v)", phase, gen, err)
+		t.Fatalf("its container: %s %d (%v)", phase, gen, err)
 	}
 	var events int
 	_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_container_events WHERE run_id = $1`, run).Scan(&events)
@@ -210,40 +214,43 @@ func TestRunContainerRoutesUnconfigured(t *testing.T) {
 	}
 }
 
+// reportingRun is a V2 run on host-a, and how host-a reports its container of a generation in a phase. more is added to
+// the report.
+func reportingRun(t *testing.T) (d dbtest.DB, run string, report func(gen int, phase, more string) int) {
+	t.Helper()
+	d = dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(*Config) {})
+	acct := h.fixture.acct
+	key := keyOf(t, h, "host-a")
+	if err := d.Owner.QueryRow(t.Context(), `WITH w AS (INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id),
+		v AS (INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) SELECT id, 1, $1, '{"steps":[]}', now() FROM w)
+		INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		SELECT $1, id, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container' FROM w RETURNING id::text`, acct.ID).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	return d, run, func(gen int, phase, more string) int {
+		return call(t, anon(h), http.MethodPost, "/api/v2/runs/"+run+"/container",
+			`{"container_id":"ir-`+run[:8]+run[9:13]+`-g`+itoa(gen)+`","generation":`+itoa(gen)+`,"phase":"`+phase+`"`+more+`}`, map[string]string{"Authorization": "Bearer " + key}).Code
+	}
+}
+
 // A removed container stays removed: a late report of its own generation (a start that ended after
 // its run's removal: failed, ready, cloning) is refused and changes nothing, while the removal
 // itself may be reported again, and a newer generation's reports go on as ever.
 func TestRunContainerRemovedStaysRemoved(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v", func(*Config) {})
-	acct := h.fixture.acct
-	key := keyOf(t, h, "host-a")
-	var wf, run string
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, acct.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
-		VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, acct.ID, wf).Scan(&run); err != nil {
-		t.Fatal(err)
-	}
+	d, run, said := reportingRun(t)
 	report := func(gen int, phase string, want int) {
 		t.Helper()
-		c := "ir-" + run[:8] + run[9:13] + "-g" + itoa(gen)
-		rec := call(t, anon(h), http.MethodPost, "/api/v2/runs/"+run+"/container",
-			`{"container_id":"`+c+`","generation":`+itoa(gen)+`,"phase":"`+phase+`","detail":"x"}`, map[string]string{"Authorization": "Bearer " + key})
-		if rec.Code != want {
-			t.Fatalf("%s at generation %d: %d %s, want %d", phase, gen, rec.Code, rec.Body, want)
+		if got := said(gen, phase, `,"detail":"x"`); got != want {
+			t.Fatalf("%s at generation %d: %d, want %d", phase, gen, got, want)
 		}
 	}
 	row := func() (int, string, bool) {
 		var gen int
 		var phase string
 		var removed bool
-		if err := d.Owner.QueryRow(t.Context(), `SELECT generation, phase, removed_at IS NOT NULL FROM run_containers WHERE run_id = $1`, run).Scan(&gen, &phase, &removed); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT generation, status, removed_at IS NOT NULL FROM containers WHERE run_id = $1 AND current`, run).Scan(&gen, &phase, &removed); err != nil {
 			t.Fatal(err)
 		}
 		return gen, phase, removed
@@ -269,4 +276,98 @@ func TestRunContainerRemovedStaysRemoved(t *testing.T) {
 		t.Fatalf("a newer generation: generation %d %s removed=%v", gen, phase, removed)
 	}
 	report(1, "ready", http.StatusOK)
+}
+
+// The next container of a run starts afresh, with what is the run's from the one before: its image and commit when the
+// report leaves them out, and when it was last at work. The one before stays, and its host's late word of it is refused.
+func TestARunKeepsTheContainersItHad(t *testing.T) {
+	t.Parallel()
+	d, run, report := reportingRun(t)
+	sha := strings.Repeat("a", 40)
+	// The scheduler knew of generation 1 by its credential alone, and armed its cleanup.
+	ownerExec(t, d, `INSERT INTO containers (kind, status, run_id, account_id, host, container_id, generation, cleanup_status, cleanup)
+		SELECT 'run', 'creating', id, account_id, host, 'ir-' || left(replace(id::text, '-', ''), 12) || '-g1', 1, 'superseded', '{"reason": "moved"}' FROM workflow_runs WHERE id = $1`, run)
+	for range 2 { // said twice, it is one
+		if code := report(0, "ready", `,"image":"img","head":"`+sha+`","restored":"`+sha+`"`); code != http.StatusOK {
+			t.Fatal(code)
+		}
+	}
+	if code := report(0, "stopped", ""); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	ownerExec(t, d, `UPDATE containers SET running = true, cpu_rate = 1, cpu_sampled_at = now(), cpu_busy_at = now(), gateway_open_at = now(), gateway_called_at = now(),
+		state = '{"cpu_usage_usec": 5}' WHERE current`)
+	all := func(want ...string) {
+		t.Helper()
+		rows, err := d.Owner.Query(t.Context(), `SELECT concat_ws(' ', generation, current, status, nullif(image, ''), nullif(left(commit_sha, 2), ''), nullif(left(restored, 2), ''), ready_at IS NOT NULL, running, cpu_rate, cpu_sampled_at IS NOT NULL, state,
+			CASE WHEN num_nulls(cpu_busy_at, gateway_open_at, gateway_called_at) = 0 THEN 'at work' END, cleanup_status) FROM containers ORDER BY generation`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("containers\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+	all(`0 t stopped img aa aa t t 1 t {"cpu_usage_usec": 5} at work `, `1 f creating f f {} superseded`)
+	if code := report(1, "cloning", ""); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	all(`0 f stopped img aa aa t t 1 t {"cpu_usage_usec": 5} at work `, `1 t cloning img aa f f {} at work superseded`)
+	if code := report(0, "failed", ""); code != http.StatusConflict {
+		t.Errorf("a late report of the one before: %d", code)
+	}
+}
+
+// Two reports of a run's containers at once, before it has any, both land.
+func TestTheFirstReportsOfARunsContainersMayMeet(t *testing.T) {
+	t.Parallel()
+	d, run, report := reportingRun(t)
+	codes := make(chan int, 8)
+	for range cap(codes) {
+		go func() { codes <- report(0, "creating", "") }()
+	}
+	for range cap(codes) {
+		if code := <-codes; code != http.StatusOK {
+			t.Errorf("a report met another: %d", code)
+		}
+	}
+	if n := countRows(t, d, `SELECT count(*) FROM containers WHERE run_id = $1`, run); n != 1 {
+		t.Errorf("%d containers", n)
+	}
+}
+
+// The next container of a run is reported while a move has the run and then arms the cleanup of the one before it: the
+// report waits for the run with no container taken, so they never wait for each other.
+func TestAContainersReportLocksTheRunFirst(t *testing.T) {
+	t.Parallel()
+	d, run, report := reportingRun(t)
+	if code := report(0, "ready", ""); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	tx, err := d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM workflow_runs WHERE id = $1 FOR UPDATE`, run); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() { done <- report(1, "creating", "") }()
+	eventually(t, "the report to wait for the run", func() bool {
+		return needsValue[bool](t, d, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`)
+	})
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM containers WHERE run_id = $1 FOR UPDATE NOWAIT`, run); err != nil {
+		t.Errorf("the report holds the container while it waits for the run: %v", err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-done; code != http.StatusOK {
+		t.Errorf("the report: %d", code)
+	}
 }

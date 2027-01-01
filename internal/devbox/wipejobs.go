@@ -342,7 +342,7 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 			if _, err := subbroker.RevokeHostTx(fctx, tx, o.hostName, "teardown", r.now()); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(fctx, `UPDATE hosts SET draining = true WHERE name = $1`, o.hostName); err != nil {
+			if err := drainHost(fctx, tx, o.hostName); err != nil {
 				return err
 			}
 			_, err := tx.Exec(fctx, `UPDATE devbox_instances

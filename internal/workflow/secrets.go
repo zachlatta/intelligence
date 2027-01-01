@@ -19,7 +19,7 @@ import (
 
 // Temporary secrets: Zach gives a waiting run a password or API key in a password field on its
 // ask; Intelligence keeps it only as AES-256-GCM ciphertext (INTELLIGENCE_SECRETS_KEY) in
-// workflow_run_secrets, bound to its row, and agents fetch it with the key of the run's host.
+// run_secrets, bound to its row, and agents fetch it with the key of the run's host.
 // The ciphertext is wiped SecretTTL after it was stored, when Zach deletes it, or when the run
 // ends (a trigger on workflow_runs), whichever comes first.
 
@@ -228,9 +228,9 @@ func (e *Engine) insertLaunchSecretsTx(ctx context.Context, tx pgx.Tx, r run, lc
 		if err != nil {
 			return errors.New("could not seal the secret")
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
-			(id, run_id, account_id, ask_event_id, source, position, name, purpose, username, multiline, status, ciphertext, stored_by, stored_at, expires_at, created_at)
-			VALUES ($1, $2, $3, NULL, 'launch', $4, $5, $6, $7, $8, 'stored', $9, $10, $11, $12, $11)`,
+		if _, err := tx.Exec(ctx, `INSERT INTO run_secrets
+			(id, run_id, account_id, position, name, note, username, multiline, status, sealed, created_by, stored_at, expires_at, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'stored', $9, $10, $11, $12, $11)`,
 			secID, r.ID, r.Account, pos, name, purpose, username, multiline, sealed, lc.Actor, now, expires); err != nil {
 			return err
 		}
@@ -246,9 +246,9 @@ func (e *Engine) insertLaunchSecretsTx(ctx context.Context, tx pgx.Tx, r run, lc
 				return err
 			}
 		} else {
-			if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
-				(run_id, account_id, ask_event_id, source, position, name, purpose, username, multiline, status, created_at)
-				VALUES ($1, $2, NULL, 'launch', $3, $4, $5, $6, $7, 'dismissed', $8)`,
+			if _, err := tx.Exec(ctx, `INSERT INTO run_secrets
+				(run_id, account_id, position, name, note, username, multiline, status, created_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, 'dismissed', $8)`,
 				r.ID, r.Account, pos, slot.Name, slot.Purpose, slot.Username, slot.Multiline, now); err != nil {
 				return err
 			}
@@ -279,8 +279,8 @@ type launchSecretRow struct {
 
 func (e *Engine) loadLaunchSecretsSection(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 	rows, err := tx.Query(ctx, `SELECT id::text, name, username, status, expires_at, purge_reason
-		FROM workflow_run_secrets
-		WHERE run_id = $1 AND source = 'launch' AND purpose <> $2
+		FROM run_secrets
+		WHERE run_id = $1 AND ask_event_id IS NULL AND note <> $2
 		ORDER BY position, id`, r.ID, InputCredentialSecretPurpose)
 	if err != nil {
 		return "", err
@@ -346,6 +346,7 @@ func hasDisallowedLineRune(s string) bool {
 }
 
 // secretAAD binds a ciphertext to its row: copied to another secret, run or account, it does not open.
+// Its first words are in every seal that was ever made, so they never change, whatever the table is called.
 func secretAAD(id, runID string, account int64) string {
 	return "intelligence/workflow_run_secrets/v1\x00" + id + "\x00" + runID + "\x00" + strconv.FormatInt(account, 10)
 }
@@ -353,8 +354,8 @@ func secretAAD(id, runID string, account int64) string {
 func (e *Engine) insertSecretRequests(ctx context.Context, tx pgx.Tx, r run, askEventID int64, reqs []SecretRequest) error {
 	now := e.Now()
 	for i, req := range reqs {
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
-			(run_id, account_id, ask_event_id, position, name, purpose, username, multiline, created_at)
+		if _, err := tx.Exec(ctx, `INSERT INTO run_secrets
+			(run_id, account_id, ask_event_id, position, name, note, username, multiline, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 			r.ID, r.Account, askEventID, i, req.Name, req.Purpose, req.Username, req.Multiline, now); err != nil {
 			return err
@@ -370,7 +371,7 @@ func (e *Engine) dismissPendingSecrets(ctx context.Context, tx pgx.Tx, r run) er
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'dismissed' WHERE run_id = $1 AND status = 'pending'`, r.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE run_secrets SET status = 'dismissed' WHERE run_id = $1 AND status = 'pending'`, r.ID); err != nil {
 		return err
 	}
 	if len(names) == 0 {
@@ -383,7 +384,7 @@ func (e *Engine) dismissPendingSecrets(ctx context.Context, tx pgx.Tx, r run) er
 // pendingSecretNames is the names of runID's explicit pending secret requests (excluding
 // heuristically inferred optional Credential slots), in the order they were asked, each once.
 func pendingSecretNames(ctx context.Context, tx pgx.Tx, runID string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT name FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' AND NOT inferred
+	rows, err := tx.Query(ctx, `SELECT name FROM run_secrets WHERE run_id = $1 AND status = 'pending' AND NOT inferred
 		ORDER BY ask_event_id NULLS FIRST, position, created_at`, runID)
 	if err != nil {
 		return nil, err
@@ -519,8 +520,8 @@ func (e *Engine) submitSecretsTx(ctx context.Context, tx pgx.Tx, account int64, 
 		if err != nil {
 			return errors.New("could not seal the secret")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets
-			SET status = 'stored', ciphertext = $2, stored_by = $3, stored_at = $4, expires_at = $5
+		if _, err := tx.Exec(ctx, `UPDATE run_secrets
+			SET status = 'stored', sealed = $2, created_by = $3, stored_at = $4, expires_at = $5
 			WHERE id = $1 AND run_id = $6 AND status = 'pending'`,
 			p.ID, sealed, actorUsername, now, expires, r.ID); err != nil {
 			return err
@@ -611,7 +612,7 @@ func shellWord(s string) string {
 
 func loadPendingSecrets(ctx context.Context, tx pgx.Tx, runID string) ([]pendingSecretRow, error) {
 	rows, err := tx.Query(ctx, `SELECT id::text, name, username
-		FROM workflow_run_secrets
+		FROM run_secrets
 		WHERE run_id = $1 AND status = 'pending'
 		  AND ask_event_id = (SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask')
 		ORDER BY position, id
@@ -670,14 +671,14 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 		var (
 			sealed  []byte
 			sStatus string
-			sSource string
+			launch  bool // given at launch, or meant to be
 			reason  string
 			expires *time.Time
 		)
-		err = tx.QueryRow(ctx, `SELECT id::text, name, status, source, ciphertext, expires_at, purge_reason FROM workflow_run_secrets
+		err = tx.QueryRow(ctx, `SELECT id::text, name, status, ask_event_id IS NULL, sealed, expires_at, purge_reason FROM run_secrets
 			WHERE run_id = $1 AND (id::text = $2 OR lower(name) = lower($2))
 			ORDER BY (status = 'stored') DESC, stored_at DESC NULLS LAST, created_at DESC LIMIT 1 FOR UPDATE`, runID, ref).
-			Scan(&out.ID, &out.Name, &sStatus, &sSource, &sealed, &expires, &reason)
+			Scan(&out.ID, &out.Name, &sStatus, &launch, &sealed, &expires, &reason)
 		if errors.Is(err, pgx.ErrNoRows) {
 			refusal = bad("this run has no secret %q: ask Zach for it with `intelligence workflow ask --secret`", ref)
 			return nil
@@ -690,7 +691,7 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 			refusal = conflict("Zach has not given %q yet", out.Name)
 			return nil
 		case "dismissed":
-			if sSource == "launch" {
+			if launch {
 				refusal = conflict("%q was not provided at launch; ask Zach with intelligence workflow ask --secret if it is still needed", out.Name)
 			} else {
 				refusal = conflict("Zach replied without giving %q; ask again if it is still needed", out.Name)
@@ -702,7 +703,7 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 		}
 		now := e.Now()
 		if expires == nil || !now.Before(*expires) {
-			if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'purged', ciphertext = NULL, purged_at = $2, purge_reason = 'expired' WHERE id = $1`, out.ID, now); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE run_secrets SET status = 'purged', sealed = NULL, purged_at = $2, purge_reason = 'expired' WHERE id = $1`, out.ID, now); err != nil {
 				return err
 			}
 			refusal = conflict("%q expired and was wiped; ask Zach again if it is still needed", out.Name)
@@ -739,7 +740,7 @@ func (e *Engine) DeleteSecret(ctx context.Context, account int64, actorUsername,
 			return err
 		}
 		var name, status string
-		if err := tx.QueryRow(ctx, `SELECT name, status FROM workflow_run_secrets WHERE id = $1 AND run_id = $2 FOR UPDATE`, secretID, r.ID).Scan(&name, &status); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT name, status FROM run_secrets WHERE id = $1 AND run_id = $2 FOR UPDATE`, secretID, r.ID).Scan(&name, &status); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -748,7 +749,7 @@ func (e *Engine) DeleteSecret(ctx context.Context, account int64, actorUsername,
 		if status != "stored" {
 			return conflict("%q holds no value to delete (%s)", name, status)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'purged', ciphertext = NULL, purged_at = $2, purge_reason = 'deleted' WHERE id = $1`, secretID, e.Now()); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE run_secrets SET status = 'purged', sealed = NULL, purged_at = $2, purge_reason = 'deleted' WHERE id = $1`, secretID, e.Now()); err != nil {
 			return err
 		}
 		return e.event(ctx, tx, r, "secret_deleted", nil, nil, fmt.Sprintf("%s deleted secret %q", actorUsername, name))
@@ -759,7 +760,7 @@ func (e *Engine) DeleteSecret(ctx context.Context, account int64, actorUsername,
 func (e *Engine) PurgeExpiredSecrets(ctx context.Context) (int, error) {
 	n := 0
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `UPDATE workflow_run_secrets SET status = 'purged', ciphertext = NULL, purged_at = $1, purge_reason = 'expired'
+		rows, err := tx.Query(ctx, `UPDATE run_secrets SET status = 'purged', sealed = NULL, purged_at = $1, purge_reason = 'expired'
 			WHERE status = 'stored' AND expires_at <= $1 RETURNING run_id::text, account_id, name`, e.Now())
 		if err != nil {
 			return err

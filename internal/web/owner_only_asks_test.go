@@ -266,7 +266,7 @@ func TestApprovalTextStoredAsASecretIsSaid(t *testing.T) {
 		if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'signoff_approved' AND text = $2`, g.run, words); n != 1 {
 			t.Error("the approval's words did not arrive as text")
 		}
-		if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'stored'`, g.run); n != 0 {
+		if n := countRows(t, g.d, `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'stored'`, g.run); n != 0 {
 			t.Errorf("%d secrets stored, want none", n)
 		}
 	})

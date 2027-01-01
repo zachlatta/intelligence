@@ -89,7 +89,7 @@ func TestRunContainerLifecycle(t *testing.T) {
 	phase := func() (string, int, string) {
 		var p, restored string
 		var g int
-		if err := d.Owner.QueryRow(ctx, `SELECT phase, generation, restored FROM run_containers WHERE run_id = $1`, runID).Scan(&p, &g, &restored); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT status, generation, restored FROM containers WHERE run_id = $1 AND current`, runID).Scan(&p, &g, &restored); err != nil {
 			t.Fatal(err)
 		}
 		return p, g, restored
@@ -102,7 +102,7 @@ func TestRunContainerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sampled, running bool
-	if err := d.Owner.QueryRow(ctx, `SELECT cpu_sampled_at IS NOT NULL, running FROM run_containers WHERE run_id = $1`, runID).Scan(&sampled, &running); err != nil || !sampled || !running {
+	if err := d.Owner.QueryRow(ctx, `SELECT cpu_sampled_at IS NOT NULL, running FROM containers WHERE run_id = $1 AND current`, runID).Scan(&sampled, &running); err != nil || !sampled || !running {
 		t.Fatalf("no CPU sample: %v %v %v", sampled, running, err)
 	}
 	// The host reports which session each agent of the run's daemon holds, archived agents
@@ -325,7 +325,7 @@ func TestRunContainerStartOutOfTimeIsRecordedFailedThenRemoved(t *testing.T) {
 	row := func() (string, string, bool) {
 		var phase, detail string
 		var removed bool
-		if err := d.Owner.QueryRow(t.Context(), `SELECT phase, detail, removed_at IS NOT NULL FROM run_containers WHERE run_id = $1`, runID).Scan(&phase, &detail, &removed); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT status, detail, removed_at IS NOT NULL FROM containers WHERE run_id = $1 AND current`, runID).Scan(&phase, &detail, &removed); err != nil {
 			t.Fatal(err)
 		}
 		return phase, detail, removed

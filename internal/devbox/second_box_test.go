@@ -26,10 +26,10 @@ func (f *loginsFixture) leftBox(saved bool) string {
 	if !saved {
 		f.exec(`UPDATE run_handovers SET head = '' WHERE run_id = $1`, run)
 	}
-	f.exec(`UPDATE hosts SET draining = true WHERE name = $1`, loginsBox)
+	f.exec(`UPDATE hosts SET lifecycle = 'draining' WHERE name = $1`, loginsBox)
 	f.exec(`UPDATE devbox_instances SET state = 'deleting' WHERE host_name = $1`, loginsBox)
-	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers, run_handovers)
-		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb, true)`, secondBox, f.now, loginsRepos, finderProviders)
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers, features)
+		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb, '{run_handovers}')`, secondBox, f.now, loginsRepos, finderProviders)
 	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'hash-l-2', $3)`, secondBox, f.accountID, f.now)
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
 		VALUES ($1, $2, 'hetzner_auction', 'ready', 0.18, $3, $3, $4)`, f.accountID, secondBox, f.now, f.now.Add(8*time.Hour))
@@ -79,7 +79,7 @@ func TestARunWithSavedWorkGoesToNoSecondBox(t *testing.T) {
 			return err
 		},
 		"a start retry, its home away": func(f *loginsFixture, run string) error {
-			f.exec(`UPDATE hosts SET start_retry_keys = true`)
+			f.exec(`UPDATE hosts SET features = array_append(features, 'start_retry_keys')`)
 			f.failStart(run, "seed-host", "workspace.create.request: paseo connection closed")
 			f.exec(`UPDATE hosts SET connected = false WHERE name = 'seed-host'`)
 			f.now = f.now.Add(workflow.StartReplaceGrace + 5*time.Minute)

@@ -685,7 +685,7 @@ func TestALandDoesNotWakeARunWaitingOnASecretOrAnAskAhead(t *testing.T) {
 			t.Errorf("run %s is %v after a sibling landed, want still waiting", run, s)
 		}
 		var pending int
-		_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, run).Scan(&pending)
+		_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending'`, run).Scan(&pending)
 		if pending != wantSecrets {
 			t.Errorf("run %s has %d pending secret requests, want %d", run, pending, wantSecrets)
 		}

@@ -150,7 +150,7 @@ func (e *Engine) readEnvironmentsAgain(ctx context.Context) error {
 			  AND r.status NOT IN ('succeeded', 'failed', 'canceled')
 			  AND s.id = (SELECT max(l.id) FROM signoff_reviews l WHERE l.run_id = r.id)
 			  AND s.created_at <= $2::timestamptz - interval '`+readAgainEvery+`'
-			  AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.kind = $1 AND c.args->>'runId' = r.id::text AND c.created_at > $2::timestamptz - interval '`+readAgainEvery+`')
+			  AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.kind = $1 AND c.run_id = r.id AND c.created_at > $2::timestamptz - interval '`+readAgainEvery+`')
 			ORDER BY s.id LIMIT 50 FOR UPDATE OF s SKIP LOCKED`, hostclient.RunContainerCheckpointKind, e.Now())
 		if err != nil {
 			return err

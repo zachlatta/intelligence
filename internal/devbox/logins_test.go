@@ -46,8 +46,8 @@ func newLogins(t *testing.T) *loginsFixture {
 	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1, projects = $2::jsonb, providers = $3::jsonb
 		WHERE name = 'seed-host'`, f.now, loginsRepos, finderProviders)
 	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow, fmt.Sprintf(loginsDef, "seed-host"))
-	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers, run_handovers)
-		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb, true)`, loginsBox, f.now, loginsRepos, finderProviders)
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers, features)
+		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb, '{run_handovers}')`, loginsBox, f.now, loginsRepos, finderProviders)
 	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'hash-l-1', $3)`, loginsBox, f.accountID, f.now)
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
 		VALUES ($1, $2, 'hetzner_auction', 'ready', 0.18, $3, $3, $4)`, f.accountID, loginsBox, f.now, f.now.Add(8*time.Hour))
@@ -387,7 +387,7 @@ func TestAnAwayRetryGoesToABoxOnlyWithAllowedWork(t *testing.T) {
 			if tc.name == "allowed" {
 				f.allow("example/app")
 			}
-			f.exec(`UPDATE hosts SET start_retry_keys = true`)
+			f.exec(`UPDATE hosts SET features = array_append(features, 'start_retry_keys')`)
 			run := f.queued("seed-host", tc.dir)
 			f.failStart(run, "seed-host", "workspace.create.request: paseo connection closed")
 			f.exec(`UPDATE hosts SET connected = false WHERE name = 'seed-host'`)
@@ -647,7 +647,7 @@ func TestARunMissingALoginOnABoxGoesHomeOnce(t *testing.T) {
 			if s := f.status(run); s == workflow.Waiting || s == workflow.Failed {
 				t.Fatalf("run is %s, want on its way home", s)
 			}
-			if n := f.text(`SELECT count(*)::text FROM workflow_run_secrets WHERE run_id = $1`, run); n != "0" {
+			if n := f.text(`SELECT count(*)::text FROM run_secrets WHERE run_id = $1`, run); n != "0" {
 				t.Error("a secret was asked for while the run was on the box")
 			}
 			if n := f.text(`SELECT count(*)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run); n != "0" {
@@ -907,7 +907,7 @@ func TestALandingAtHomeWaitsForItsAskAhead(t *testing.T) {
 			}
 			if secret {
 				// a box takes no ask for a secret, so this one is from before it got there
-				f.exec(`INSERT INTO workflow_run_secrets (run_id, account_id, ask_event_id, name, status, created_at)
+				f.exec(`INSERT INTO run_secrets (run_id, account_id, ask_event_id, name, status, created_at)
 					SELECT run_id, account_id, id, 'Registry key', 'pending', at FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run)
 			}
 			msg, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "next", Summary: "Sent."})
@@ -920,7 +920,7 @@ func TestALandingAtHomeWaitsForItsAskAhead(t *testing.T) {
 			reply := func() {
 				t.Helper()
 				if secret {
-					id := f.text(`SELECT id::text FROM workflow_run_secrets WHERE run_id = $1`, run)
+					id := f.text(`SELECT id::text FROM run_secrets WHERE run_id = $1`, run)
 					err = f.eng.SubmitSecretsFromBrowser(t.Context(), f.accountID, "owner", run, []workflow.SecretSubmission{{ID: id, Value: "made-up-registry-value"}}, answer, false)
 				} else {
 					err = f.eng.Reply(t.Context(), f.accountID, run, answer)
@@ -1144,7 +1144,7 @@ func TestOtherAsksAndFailuresOnABoxStayThere(t *testing.T) {
 			if got := f.text(`SELECT note FROM workflow_runs WHERE id = $1`, run); got != tc.note {
 				t.Errorf("the person reads %q, want %q", got, tc.note)
 			}
-			if n := f.text(`SELECT count(*)::text FROM workflow_run_secrets WHERE run_id = $1`, run); n != "0" {
+			if n := f.text(`SELECT count(*)::text FROM run_secrets WHERE run_id = $1`, run); n != "0" {
 				t.Error("the ask has a password field")
 			}
 		})
@@ -1199,8 +1199,8 @@ func TestAnAgentOnABoxWithPDWIsToldItMayRead(t *testing.T) {
 			f := newLogins(t)
 			f.allow("example/app")
 			if tc.ends != 0 {
-				f.exec(`INSERT INTO host_pdw_tokens (account_id, host, token_id, client_name, sealed, access_hash, issued_at, expires_at, idle_timeout_s, revoked_at, revoke_reason)
-					VALUES ($1, $2, 'tok1', $2, '\x00', '\x01', $3::timestamptz - interval '1 hour', $4, 3600, CASE WHEN $5 <> '' THEN $3::timestamptz END, $5)`,
+				f.exec(`INSERT INTO credentials (kind, account_id, host, name, sealed, token_hash, created_at, expires_at, idle_timeout, revoked_at, revoke_reason)
+					VALUES ('host_pdw', $1, $2, $2, '\x00', sha256('key'), $3::timestamptz - interval '1 hour', $4, interval '1 hour', CASE WHEN $5 <> '' THEN $3::timestamptz END, $5)`,
 					f.accountID, loginsBox, f.now, f.now.Add(tc.ends), tc.revoked)
 			}
 			run := f.queued(loginsBox, "/w/app")

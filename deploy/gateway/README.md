@@ -102,6 +102,11 @@ providers through this one resource. Until the release, the running gateway beha
   started from then on are told to push, and those under way land as before. To roll back, point the resource at the
   previous tag: new runs land as before, a run that was told to push and has not cannot, and branches already pushed
   are in the database and are merged without the gateway's new part.
+- **Runs' containers in one table.** The gateway writes a run's activity to `containers`, and a push finds the
+  run's checks by `commands.run_id`. Release it only once the server whose migration adds both is live: on a
+  database without them every push of a V2 run fails, and no run's activity is written. A gateway released
+  before this works with the newer server too: it writes `gateway_run_activity`, which the stall watchdog also
+  reads. So to roll back, point the resource at the previous tag.
 - **Bot turns on requests.** The gateway writes `bot_id`, `bot_turn_id` and `routine_id` on
   `gateway_requests` from the token it verified. One released before that leaves them empty, and the
   database fills them from the request's `credential_id` (trigger `gateway_requests_bot_turn`), so no

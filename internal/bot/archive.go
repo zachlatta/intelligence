@@ -101,8 +101,8 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 		return nil, err
 	}
 	// its device alert keys stay revoked when it comes back, as its agent tokens do
-	alertKeys, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET revoked_at = $3
-		WHERE account_id = $1 AND bot_id = $2 AND revoked_at IS NULL`, account, botID, now)
+	alertKeys, err := tx.Exec(ctx, `UPDATE credentials SET revoked_at = $3
+		WHERE account_id = $1 AND kind = 'bot_alert' AND owner_id = $2 AND revoked_at IS NULL`, account, botID, now)
 	if err != nil {
 		return nil, err
 	}

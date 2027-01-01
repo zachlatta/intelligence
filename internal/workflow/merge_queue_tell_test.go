@@ -140,8 +140,7 @@ func (g *releaseRig) hostReport(places int, busy string) {
 	g.exec(`INSERT INTO agents(host,id,workspace_id,status)
 		SELECT DISTINCT 'builder', orchestrator_id, 'w', CASE WHEN id::text=$1 THEN 'running' ELSE 'idle' END FROM workflow_runs
 		ON CONFLICT(host,id) DO UPDATE SET status=excluded.status`, busy)
-	g.exec(`INSERT INTO host_admission_overrides(host,max_concurrent_runs) VALUES('builder',$1)
-		ON CONFLICT(host) DO UPDATE SET max_concurrent_runs=excluded.max_concurrent_runs`, places)
+	g.exec(`UPDATE hosts SET limits = limits || jsonb_build_object('maxConcurrentRuns', $1::int) WHERE name = 'builder'`, places)
 }
 
 // own gives the run an orchestrator of its own.

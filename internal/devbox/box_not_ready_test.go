@@ -69,7 +69,7 @@ func TestNothingIsPlacedOnABoxBeforeItIsReady(t *testing.T) {
 			return id
 		}},
 		{"a start retry whose computer is away", "verifying", func(t *testing.T, f *loginsFixture) string {
-			f.exec(`UPDATE hosts SET start_retry_keys = true`)
+			f.exec(`UPDATE hosts SET features = array_append(features, 'start_retry_keys')`)
 			id := f.queued("seed-host", "/w/app")
 			f.failStart(id, "seed-host", "workspace.create.request: paseo connection closed")
 			f.exec(`UPDATE hosts SET connected = false WHERE name = 'seed-host'`)

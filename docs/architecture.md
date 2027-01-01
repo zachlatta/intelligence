@@ -156,12 +156,21 @@ largest tables is not, nor is anything the check cannot judge. Add a mark, on a 
   Everything pending then goes in as one transaction (`db.MigrateTogether`): when one migration fails, or a
   dump holds one up, none stays, and the old server goes on with its tables as they were. So several that each
   copy a table can be one release, and the next try copies what the old server wrote meanwhile.
+  The gateway and the secret broker go on beside it. So the first migration of a release takes every table that any of them
+  locks and those two programs use, all at once (`NOWAIT`) or none. Taken one by one, they let a statement of the gateway that
+  has one table and waits for another keep a later migration from its locks, for minutes.
 - `-- deploy: overlap (why)`: the check is wrong about this one, and the old server can live with it.
 
 `make preflight` refuses a new migration that breaks the rule and has no mark
 (`runner.OverlapProblems`, rules in `internal/runner/overlap.go`). It judges only the migrations a
 branch adds. The tables it takes for large are a list of seven in that file (`largeTables`): add one
 when another table grows to where work on every row takes seconds.
+
+A release that moves a table's rows to another leaves the old table for a release or more, frozen, to look back
+at. It renames it to `old_<name>` and says in a comment on it where the rows are. So a query by the old name fails,
+and `/api/sql` answers it with that comment as the hint. No hint names an `old_` table: its rows grow old. Nothing
+reads or writes one: `TestNothingUsesAFrozenTable` has the list. (The tables that settings, audit and notices
+replaced kept their names.)
 
 A migration that makes or drops a table, a view, a table's column, a function or a trigger also says by how
 much it changes the number of each, on a line of its own: `-- schema-growth: tables +1, columns +9, views -2
@@ -265,17 +274,19 @@ The hierarchy is hosts > workspaces > agents:
   which Postgres cannot store, become U+FFFD.
 - `workspace_diffs`: each git workspace's diff (below): its files, each with its hunks of lines, as
   `files` (a jsonb array), its totals, and why the daemon could not read it (`error`).
-- `commands`: what the server asked a host to do (below): its kind, args, status, result or error,
+- `commands`: what the server asked a host to do (below): its kind, args, the run they name (`run_id`), status, result or error,
   and when it was created, sent, started, finished and when it expires.
 - `hosts.engine_schedules`: the schedules each host's own Paseo daemon has
   ([Schedules on a host](workflows.md#schedules-on-a-host)). `hosts.schedules_at` and `schedules_error` say
   when the host last listed them, and why it could not.
-- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes`, `host_filesystems` and
-  `host_admission_overrides` (optional per-host workflow queue admission limits and reserved memory/CPU
-  floors, readable by the host's account via RLS): each host's resources over time, its filesystems
-  now (below), and any per-host admission overrides, with the views `host_current` and `host_days`.
-- `host_gpus` and the capacity columns of `hosts` (`runtime`, `lifecycle`, `pool`, `labels`, `arch`,
-  `cpus`, `mem_total`, `disk_*`, `docker_version`, `runtimes`, `gpu_error`, `run_slots`,
+- `host_minutes`, `agent_minutes` and `oom_kills`: each host's resources over time (below), with the
+  view `host_current`. `hosts.filesystems` is its filesystems now, and `probe` in `hosts.state` its eBPF
+  probe.
+- `hosts.limits`: optional per-host workflow queue admission limits and reserved memory/CPU floors, `{}`
+  for none (Per-host admission overrides, `docs/workflows.md`).
+- `hosts.features`: what the host's client can do, as it last reported, such as `bot_lanes`.
+- The capacity columns of `hosts` (`runtime`, `lifecycle`, `pool`, `labels`, `arch`,
+  `cpus`, `mem_total`, `disk_*`, `docker_version`, `runtimes`, `gpus`, `gpu_error`, `run_slots`,
   `system_reserved`, `capacity_at`): what each host has to give, from its `capacity` frame, with the
   view `host_capacity` (what of it is free now). Host capacity, below.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
@@ -283,16 +294,27 @@ The hierarchy is hosts > workspaces > agents:
 - `plan_fees` (what the owner says each subscription costs a month, its currency and renewal date),
   with the views `plan_subscriptions` (the logins the Plans summary counts) and `plan_hour_value`
   (each login's gateway use in the last full hour at API prices): Plans summary, below.
-- `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
-  of each cookie's token, plus non-secret `id` UUID and `client_ip` for audit trails and session
-  revocation via `DELETE /api/sessions/{id}`), `host_keys` (each host's account and a hash of its key),
-  `sql_read_tokens` (narrow read-only SQL tokens `isql_` accepted only on `/api/sql`, executing
-  through the account's own read-only Postgres role with RLS enforced and writes refused: name,
-  prefix, SHA-256 hash, creation, expiry, last-used and revocation times; the view
-  `sql_read_token_status` omits the hash and adds `active`; managed on **Account -> Read-only SQL
-  tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`, and all revoked by a
-  password change) and
-  `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
+- `accounts` (username, argon2id password hash, its role) and `host_keys` (each host's account and a hash of
+  its key). An account reads only its own.
+- `credentials`: what people, programs, bots and hosts sign in with, one row each. `kind` says which: every
+  check of a token names it, since the hash of any kind of token is in the same `token_hash`
+  (`TestEachKindOfTokenOpensOnlyItsOwnDoor`). `name`, `prefix` (the token's start), `created_at`, `expires_at`,
+  `last_used_at`, `revoked_at` and `revoke_reason` mean the same for all; `state` keeps what one kind alone has. A
+  trigger refuses to bring back one that ended, to move its end later and to give it to another account, owner
+  or host. An owner that is deleted ends its keys.
+  - `session`: a signed-in browser. `state` has its `user_agent`, `path` (where it signed in) and `ip`. Signing
+    out deletes it, `DELETE /api/sessions/{id}` another.
+  - `mcp`: an MCP token (MCP server, below).
+  - `sql`: a narrow read-only SQL token `isql_`, accepted only on `/api/sql`, which runs the query through the
+    account's own read-only role. Managed on **Account -> Read-only SQL tokens** via `POST /api/sql-tokens` and
+    `POST /api/sql-tokens/{id}/revoke`. A password change revokes them all.
+  - `workflow`: an API key `iwfk_` of the workflow `owner_id`. `bot_alert`: a device's alert key `ibak_` of the bot
+    `owner_id`, named after the device. Each alert accepted with one is a row of `notices` whose `dedupe_key` is
+    `device:<key id>:<the device's id>`, which makes a repeat safe and counts for the key's rate limit.
+  - `enrollment`: a host waiting for its code to be entered. It has no account until then.
+  - `host_pdw`: a PDW token minted for a host (Subscription broker, below). `token_hash` is of the key that the host
+    holds, `sealed` the token itself, as ciphertext under `INTELLIGENCE_SECRETS_KEY`. `state` has PDW's `token_id`,
+    `syncs`, `synced_at`, and when and why not it was revoked in PDW (`remote_revoked_at`, `remote_error`).
 - `sign_in_backoffs`: failed sign-ins per client address, per account and per address on one account
   (`failures`, `last_failed_at`), until when the next attempt is refused (`retry_at`), the turns of
   addresses waiting for an account (`turn_at`, `next_turn_at`) and when it last signed in from each
@@ -398,9 +420,7 @@ The hierarchy is hosts > workspaces > agents:
   refused. `workflow_schedule_periods` has each stretch a schedule spent paused, waiting for approval,
   active or ended, and the view `workflow_schedule_slots` every slot of the last 30 days with what
   came of it and why it did not run. Workflow schedules, below.
-- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below; `builtin`: `repository_setup` for the built-in Set up a repository workflow, else empty), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
-  for API-triggered workflows: name, prefix, SHA-256 hash, creation, last-used and revocation
-  times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
+- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below; `builtin`: `repository_setup` for the built-in Set up a repository workflow, else empty), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_runs` (including `api_key_id`, `idempotency_key` and
   `idempotency_hash` for API-triggered runs) and
   `workflow_run_events` (what happened in each run, in order, including `api_key_id` when an API key
   acted and `standing_input_id` when a standing input produced an `input` event), `workflow_standing_inputs`
@@ -409,12 +429,11 @@ The hierarchy is hosts > workspaces > agents:
   adding `workflow_name`, `effective_status` and `active`), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
   declarations on run proposals, never values; exposed by `workflow_proposal_status`), `workflow_run_reply_threads` (the email thread a run started from
   another run's proposal replies in), `run_handovers` and `run_handover_chunks` (the work of a run on its way off a burst devbox, as a
-  sealed git bundle), `workflow_run_secrets` (temporary secrets for a run, either requested
-  on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
-  `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
-  when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
-  with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing; each time an agent fetched
-  one is in `audit`, `run.secret_fetched`: which, from which host, when; Temporary secrets, below), with the view
+  sealed git bundle), `run_secrets` (temporary secrets for a run, either requested
+  on the ask `ask_event_id` or, with none, attached at launch or sent as more input: name, `note` (what it is for), username,
+  status, who stored each (`created_by`) and when, when it expires or was wiped and why, and its value only as AES-256-GCM
+  ciphertext (`sealed`) under `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing; each time an agent
+  fetched one is in `audit`, `run.secret_fetched`: which, from which host, when; Temporary secrets, below), with the view
   `workflow_run_step_visits` (each time a run was on a step, from its moves): Workflows, below.
 - `workflow_fixed_actions` (each CI retry that a bot had made by a run with no agent: the request, who
   asked and by what authority, its times, receipt and outcome): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
@@ -442,11 +461,7 @@ The hierarchy is hosts > workspaces > agents:
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer), `bot_owner_post_joins` (the bots that wait for the same answer) and `bot_run_outcomes` (the ended runs a bot was told of, that it started for something the owner asked): Bots, The main chat, below;
   `bot_run_wakes` (each ask, stall, used-up token cap and end that the runs a bot owns woke it for, once): Bots, Runs wake their bot, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
-  start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
-  keys bound to one bot and one named device, with expiry, SHA-256 hash only, `last_used_at` and
-  `revoked_at`, exposed without hashes by `bot_alert_key_status`; each alert accepted with one is a row of
-  `notices` whose `dedupe_key` is `device:<key id>:<the device's id>`, which makes a repeat safe and counts for the
-  key's rate limit), `bot_reads` (each bot's read cursor: the newest
+  start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies for the owner past that cursor — turns with an owner message, posted routine
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
@@ -576,11 +591,9 @@ The hierarchy is hosts > workspaces > agents:
   `NOTIFY broker_login_refreshed` with its id, so the gateway drops its cached access token) and
   `devbox_credential_leases` (each
   host's lease of a broker login: slot, the Claude and Codex login it starts on, end, syncs,
-  revocation),
+  revocation) and
   `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
-  read-only PDW access) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
-  its end and idle timeout, syncs, last use, why and when it was revoked here and in PDW, the token
-  only as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`, and the host's own key only as a hash): Subscription broker, below.
+  read-only PDW access, each with a `credentials` row of kind `host_pdw`): Subscription broker, below.
 - Run credentials and the agent API gateway (V2; only the run-credential routes below write
   them, and nothing in V1 calls those):
   `shell_sessions` (each `intelligence shell`: its host, repository, image, start and end; ending one
@@ -610,9 +623,8 @@ The hierarchy is hosts > workspaces > agents:
   ended), `gateway_heartbeats` (each gateway process's version, start and last beat, every 30
   seconds, the same for every account), `notices` of kind `gateway_down` (each time the newest heartbeat
   went stale while the account held live gateway tokens: the last beat and how many tokens in `data`, when the
-  server noticed and, in `cleared_at`, when the gateway beat again), `gateway_run_activity` (each gateway process's
-  requests in flight for each V2 run and when the run last started or finished one or moved tunnel
-  bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
+  server noticed and, in `cleared_at`, when the gateway beat again), `gateway_run_activity` (what a gateway from before
+  `containers.gateway_open_at` says of each V2 run's requests; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
   account; migrations fill it, and a new model or a changed price is a new row in a new migration,
   with its `effective_from` and the official pricing page as `source`). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
   (`requested`, `workflow_median` or `default`; empty with no cap) and `cap_exceeded_at`, and a
@@ -731,7 +743,7 @@ The hierarchy is hosts > workspaces > agents:
   Retries of that update and later resumes keep the original placement time, so they cannot
   clear a newer pause. For older orders without a placement time, only a box created after
   the refusal can clear it.
-- `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
+- `provider_refusals` in `hosts.state`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
   refusal stands (Host auto, below).
 - `schema_migrations`.
@@ -788,7 +800,7 @@ make the next ones wait (`internal/accounts/sign_in.go`, table `sign_in_backoffs
   (`tailscale serve`) sets to the caller's own; a second proxy between them would have to pass that
   on as the last entry, or all callers would count as one. A public IPv6 address counts as its /64.
 
-The `sessions` table exposes `user_agent` and `created_from_path` through read-only SQL. The path
+A session's `credentials` row exposes `state.user_agent` and `state.path` through read-only SQL. The path
 records the page the browser was trying to reach when it signed in or created an account. It keeps
 record UUIDs and replaces other route parameters with placeholders. Query strings and fragments
 are discarded. Direct sign-ins record `/login`, and password changes record `/account`. Both fields
@@ -842,7 +854,7 @@ read-only SQL role and makes changes by calling these JSON APIs from the browser
   tool for credentials. Changing the account password revokes all its MCP tokens too (and its read-only SQL tokens); signing out
   one browser leaves integrations running.
 - Read credential IDs, creation and expiry through SQL:
-  `SELECT id, created_at, expires_at FROM mcp_tokens ORDER BY created_at DESC`.
+  `SELECT id, created_at, expires_at FROM credentials WHERE kind = 'mcp' ORDER BY created_at DESC`.
 
 Read tools (annotated read-only):
 
@@ -952,7 +964,7 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   run's orchestrator (labels `intelligence.run` and `intelligence.role=orchestrator`) starts from
   origin's freshly fetched default branch; if that fetch fails, Paseo uses its usual base and the
   result says `worktreeBaseFallback: true`. With `handover` (`id`, `runId`, `branch`, `head`, `bytes`,
-  `sha256`; only the workflow engine sends it, to a host with `hosts.run_handovers`) in place of
+  `sha256`; only the workflow engine sends it, to a host with `run_handovers` in `hosts.features`) in place of
   `base`, the worktree starts from a run's work saved off a burst devbox: see
   [Moving a run off a burst devbox](#moving-a-run-off-a-burst-devbox). The result then confirms the commit the worktree has (`handoverHead`).
 - `create_agent`: `provider` (`claude`, `codex`, ...), `workspaceId` (it runs in that workspace's
@@ -1090,7 +1102,7 @@ half-done work would lose it, and the commit goes nowhere public. The agent that
 told to undo that commit (`git reset --soft`) and commit again through the hooks before it pushes
 anything. The checks of a landing (preflight, the gates, the hooks at home) are unchanged.
 
-A host whose client is older than this (`hosts.run_handovers` false) gets neither command. A run
+A host whose client is older than this (no `run_handovers` in `hosts.features`) gets neither command. A run
 that leaves such a devbox for a missing login or to land waits on it, running, until the client has
 updated, and then has its 10 minutes. Its work is only there meanwhile, so it never fails for the
 wait: the teardown at the devbox's lifetime or spend cap is the last limit, with the wipe budget as
@@ -1117,7 +1129,7 @@ FROM (SELECT
       AND r.burst_barred IN ('returned', 'landing', 'scheduled_landing')) AS leaving_runs,
   (SELECT count(*) FROM run_handovers WHERE collected_at IS NULL AND dropped_at IS NULL) AS open_handovers,
   (SELECT count(*) FROM devbox_instances d JOIN hosts h ON h.name = d.host_name
-    WHERE h.run_handovers AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
+    WHERE 'run_handovers' = ANY (h.features) AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
       AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.host = d.host_name AND r.runtime <> 'container'
         AND r.status NOT IN ('succeeded', 'failed', 'canceled'))
       AND (d.state = 'draining' OR h.draining
@@ -1131,7 +1143,7 @@ FROM (SELECT
 - `ending_devboxes`: devboxes with V1 runs that are draining, or whose teardown is at most an hour away:
   80 minutes before the hard end is that hour and the longest wipe budget, and the next hour's price
   reaches the spend cap. One stops counting once its client reports the older version again
-  (`hosts.run_handovers` false).
+  (no `run_handovers` in `hosts.features`).
 
 Run it as the database's owner (`/api/sql` answers for one account only), right before going back: the
 answer holds only for that moment. Until each devbox's client has followed the server back, a run that

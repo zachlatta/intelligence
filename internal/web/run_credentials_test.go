@@ -169,7 +169,7 @@ func TestThePushTokenRouteRefusesWhileMergingIsStopped(t *testing.T) {
 	exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ('00000000-0000-4000-8000-0000000000e1', 1, $1, '{"steps":[]}', now())`, acct.ID)
 	exec(`INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
 		VALUES ($2, $1, '00000000-0000-4000-8000-0000000000e1', 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container')`, acct.ID, run)
-	exec(`INSERT INTO run_containers (run_id, account_id, host, container_id, generation, phase) VALUES ($2, $1, 'host-a', 'c1', 0, 'ready')`, acct.ID, run)
+	exec(`INSERT INTO containers (kind, current, run_id, account_id, host, container_id, status) VALUES ('run', true, $2, $1, 'host-a', 'c1', 'ready')`, acct.ID, run)
 	exec(`INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, status) VALUES ($1, $2, 'github.com/acme/widgets', 0, repeat('a', 40), 'landing')`, acct.ID, run)
 
 	publishTestImage(t, d, testImageDigest)

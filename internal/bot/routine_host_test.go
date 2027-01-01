@@ -753,7 +753,7 @@ func TestWhichHostARoutineMayHave(t *testing.T) {
 	for _, h := range []string{"old-box", "burst-box", "lap-box", "plain-box"} {
 		f.host(f.ann, h)
 	}
-	f.exec(`UPDATE hosts SET bot_lanes = true WHERE name <> 'plain-box'`)
+	f.exec(`UPDATE hosts SET features = array_append(features, 'bot_lanes') WHERE name <> 'plain-box'`)
 	f.exec(`UPDATE hosts SET archived_at = now() WHERE name = 'old-box'`)
 	f.exec(`UPDATE hosts SET ephemeral = true WHERE name = 'burst-box'`)
 	f.exec(`UPDATE hosts SET intermittent = true WHERE name = 'lap-box'`)
@@ -1009,7 +1009,7 @@ func TestARunOnItsOwnHostIsToldWhere(t *testing.T) {
 func TestTheGateOfARoutineOnItsOwnHost(t *testing.T) {
 	t.Parallel()
 	f := watched(t, ways["one turn at a time"])
-	f.exec(`UPDATE hosts SET bot_keep_files = true`)
+	f.exec(`UPDATE hosts SET features = array_append(features, 'bot_keep_files')`)
 	path := hostclient.BotSkillsDir + "/boiler/check.sh"
 	if !hostclient.BotSkillCompanion(path) {
 		t.Fatalf("%s is no companion file", path)

@@ -227,7 +227,7 @@ func (f *Fixture) HostKey(t *testing.T, host string) string {
 
 // joinHostFast mirrors JoinHost (Enroll + Claim + Collect) in a single transaction, writing the
 // same host_keys row and host.claim + host_key.create/replace audit entries without creating and
-// immediately deleting a host_enrollments row across three transactions.
+// immediately deleting an enrollment across three transactions.
 func joinHostFast(t *testing.T, p *pgxpool.Pool, s *accounts.Store, a accounts.Account, host string) string {
 	t.Helper()
 	if !hostclient.ValidName(host) {

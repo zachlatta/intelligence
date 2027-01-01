@@ -179,7 +179,7 @@ func TestAnOwnersAnswerReachesAV2RunOnAFullHost(t *testing.T) {
 		t.Fatalf("ask: %d %s", code, msg)
 	}
 	s.land(s.runs[1]) // which runs on, and is all the host may run
-	if _, err := s.d.Owner.Exec(t.Context(), `INSERT INTO host_admission_overrides (host, max_concurrent_runs) VALUES ('host-a', 1)`); err != nil {
+	if _, err := s.d.Owner.Exec(t.Context(), `UPDATE hosts SET limits = '{"maxConcurrentRuns": 1}' WHERE name = 'host-a'`); err != nil {
 		t.Fatal(err)
 	}
 	if rec := call(t, s.h, http.MethodPost, "/api/workflow-runs/"+r.id+"/reply", `{"text":"Go on, carefully."}`, sameOriginFetch); rec.Code != http.StatusNoContent {

@@ -87,12 +87,12 @@ func TestRunContainerUsageRoute(t *testing.T) {
 	var rate float64
 	var busy, sampled time.Time
 	var running bool
-	if err := f.d.Owner.QueryRow(t.Context(), `SELECT cpu_rate, cpu_busy_at, cpu_sampled_at, running FROM run_containers WHERE run_id = $1`, l.id).
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT cpu_rate, cpu_busy_at, cpu_sampled_at, running FROM containers WHERE run_id = $1`, l.id).
 		Scan(&rate, &busy, &sampled, &running); err != nil {
 		t.Fatal(err)
 	}
 	if rate != 0.01 || !busy.Equal(busyAt) || !sampled.Equal(f.clock.Now()) || !running {
-		t.Fatalf("run_containers: rate %v busy %v sampled %v running %v", rate, busy, sampled, running)
+		t.Fatalf("its container: rate %v busy %v sampled %v running %v", rate, busy, sampled, running)
 	}
 	// A counter that went backwards (the container restarted) is a new baseline.
 	f.clock.Add(time.Minute)
@@ -117,7 +117,7 @@ func TestRunContainerUsageRoute(t *testing.T) {
 	// A new generation resets the samples; the old one's are refused.
 	l.gen, l.ctr = 1, "ir-"+l.id[:8]+"-g1"
 	l.phase(t, "ready", http.StatusOK)
-	if err := f.d.Owner.QueryRow(t.Context(), `SELECT cpu_sampled_at IS NULL AND cpu_rate IS NULL AND running IS NULL FROM run_containers WHERE run_id = $1`, l.id).Scan(&running); err != nil || !running {
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT cpu_sampled_at IS NULL AND cpu_rate IS NULL AND running IS NULL FROM containers WHERE run_id = $1 AND current`, l.id).Scan(&running); err != nil || !running {
 		t.Fatalf("new generation kept the old samples: %v", err)
 	}
 	l.post(t, "/api/v2/runs/"+l.id+"/container/usage", `{"container_id":"ir-`+l.id[:8]+`-g0","generation":0,"running":true,"cpu_usage_usec":1}`, http.StatusConflict)
@@ -158,6 +158,12 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 		}
 	}
 	stream := func(t *testing.T, l *livenessRun, i int) {
+		if _, err := f.d.Owner.Exec(t.Context(), `UPDATE containers SET gateway_open_at = $2, gateway_called_at = coalesce(gateway_called_at, $2::timestamptz - interval '1 hour') WHERE run_id = $1`, l.id, f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A gateway from before containers had the times writes a table of its own.
+	olderStream := func(t *testing.T, l *livenessRun, i int) {
 		if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO gateway_run_activity (instance, run_id, account_id, in_flight, last_request_at, updated_at)
 			SELECT 'gw-1', id, account_id, 1, $2::timestamptz - interval '1 hour', $2 FROM workflow_runs WHERE id = $1
 			ON CONFLICT (run_id, instance) DO UPDATE SET updated_at = EXCLUDED.updated_at`, l.id, f.clock.Now()); err != nil {
@@ -198,6 +204,7 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 		{"idle run", cpu(100_000), 13, "idle", "no gateway call", 2},
 		{"paused run", cpu(100_000), 0, "idle", "", 0},
 		{"long stream", both(cpu(1000), stream), 0, "streaming", "", 0},
+		{"long stream of an older gateway", both(cpu(1000), olderStream), 0, "streaming", "", 0},
 		{"gateway calls", both(cpu(1000), calls), 0, "calling", "", 1}, // its first call comes at minute 5: one nudge before it
 		{"only calls refused over the cap", both(cpu(1000), refusedCalls), 13, "idle", "no gateway call", 2},
 		{"calls beside refused ones", both(cpu(1000), calls, refusedCalls), 0, "calling", "", 1},
@@ -251,13 +258,17 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 	}
 }
 
-// A gateway stream whose gateway stopped writing (its row went stale) no longer holds the run.
+// A gateway stream whose gateway stopped writing no longer holds the run.
 func TestContainerWatchdogIgnoresAStaleStream(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
 	l := newLivenessRun(t, f)
 	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO gateway_run_activity (instance, run_id, account_id, in_flight, last_request_at, updated_at)
 		SELECT 'gw-1', id, account_id, 3, $2::timestamptz - interval '1 hour', $2::timestamptz - interval '5 minutes' FROM workflow_runs WHERE id = $1`, l.id, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(t.Context(), `UPDATE containers SET gateway_open_at = $2::timestamptz - interval '5 minutes', gateway_called_at = $2::timestamptz - interval '1 hour'
+		WHERE run_id = $1`, l.id, f.clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	l.sample(t, 1, true, http.StatusOK)

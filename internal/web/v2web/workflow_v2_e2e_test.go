@@ -215,7 +215,7 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 		t.Fatalf("after done host-a ran %v", kinds)
 	}
 	var phase string
-	if err := g.d.Owner.QueryRow(ctx, `SELECT phase FROM run_containers WHERE run_id = $1`, run).Scan(&phase); err != nil || phase != "removed" {
+	if err := g.d.Owner.QueryRow(ctx, `SELECT status FROM containers WHERE run_id = $1 AND current`, run).Scan(&phase); err != nil || phase != "removed" {
 		t.Fatalf("container phase %q (%v)", phase, err)
 	}
 	// The session as it was when the container went, out of the removed container.
@@ -278,7 +278,7 @@ func TestV2WorkflowFinderRunsInTheContainer(t *testing.T) {
 	}
 	var repo string
 	var gen int
-	if err := g.d.Owner.QueryRow(ctx, `SELECT r.repo, c.generation FROM workflow_runs r JOIN run_containers c ON c.run_id = r.id WHERE r.id = $1`, run).Scan(&repo, &gen); err != nil {
+	if err := g.d.Owner.QueryRow(ctx, `SELECT r.repo, c.generation FROM workflow_runs r JOIN containers c ON c.run_id = r.id AND c.current WHERE r.id = $1`, run).Scan(&repo, &gen); err != nil {
 		t.Fatal(err)
 	}
 	if status, _, _ := g.run(run); status != workflow.Running || repo != g.repo || gen != 1 {

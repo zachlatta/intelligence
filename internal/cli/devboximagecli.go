@@ -49,7 +49,7 @@ type devboxImageActivation struct {
 	Version string   `json:"version"`
 	SHA256  string   `json:"sha256"`
 	Retired string   `json:"retired"`
-	Pruning []string `json:"pruning"` // deleted after the answer: devbox_images says how it went
+	Pruning []string `json:"pruning"` // deleted after the answer: images says how it went
 }
 
 // DevboxImageCLI is `intelligence devbox-image`.
@@ -205,7 +205,7 @@ func (a imageAPI) activateAndReport(ctx context.Context, version string, w io.Wr
 			fmt.Fprintf(w, "%s is still being deleted\n", v)
 		}
 	}
-	fmt.Fprintln(w, `see how it went: intelligence sql "SELECT version, state, last_error FROM devbox_images"`)
+	fmt.Fprintln(w, `see how it went: intelligence sql "SELECT version, status, last_error FROM images WHERE kind = 'devbox'"`)
 	return nil
 }
 
@@ -220,7 +220,7 @@ func (a imageAPI) awaitPruned(ctx context.Context, versions []string) map[string
 	for i, v := range versions {
 		quoted[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'"
 	}
-	query, _ := json.Marshal(map[string]string{"query": "SELECT version, state, last_error FROM devbox_images WHERE version IN (" + strings.Join(quoted, ",") + ")"})
+	query, _ := json.Marshal(map[string]string{"query": "SELECT version, status, last_error FROM images WHERE kind = 'devbox' AND version IN (" + strings.Join(quoted, ",") + ")"})
 	images := map[string]prunedImage{}
 	for {
 		var res struct {

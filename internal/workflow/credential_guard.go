@@ -179,8 +179,8 @@ func defaultCredentialSlot() SecretRequest {
 // or blocking bot/agent approval.
 func (e *Engine) insertInferredCredentialSlot(ctx context.Context, tx pgx.Tx, r run, askEventID int64) error {
 	slot := defaultCredentialSlot()
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
-		(run_id, account_id, ask_event_id, position, name, purpose, username, multiline, inferred, created_at)
+	_, err := tx.Exec(ctx, `INSERT INTO run_secrets
+		(run_id, account_id, ask_event_id, position, name, note, username, multiline, inferred, created_at)
 		VALUES ($1, $2, $3, 0, $4, $5, $6, $7, true, $8)`,
 		r.ID, r.Account, askEventID, slot.Name, slot.Purpose, slot.Username, slot.Multiline, e.Now())
 	return err
@@ -405,8 +405,8 @@ func (e *Engine) storePlainReplyAsSecret(ctx context.Context, tx pgx.Tx, r run, 
 		if err != nil {
 			return "", errors.New("could not seal the secret")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets
-			SET status = 'stored', ciphertext = $2, stored_by = $3, stored_at = $4, expires_at = $5
+		if _, err := tx.Exec(ctx, `UPDATE run_secrets
+			SET status = 'stored', sealed = $2, created_by = $3, stored_at = $4, expires_at = $5
 			WHERE id = $1 AND run_id = $6 AND status = 'pending'`,
 			target.ID, sealed, storedBy, now, expires, r.ID); err != nil {
 			return "", err
@@ -436,15 +436,10 @@ func (e *Engine) insertStoredSecret(ctx context.Context, tx pgx.Tx, r run, askEv
 	if err != nil {
 		return row, errors.New("could not seal the secret")
 	}
-	var ask any
-	source := "launch"
-	if askEventID > 0 {
-		ask, source = askEventID, "ask"
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO workflow_run_secrets
-		(id, run_id, account_id, ask_event_id, source, position, name, purpose, status, ciphertext, stored_by, stored_at, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, 0, $6, $7, 'stored', $8, $9, $10, $11, $10)`,
-		row.ID, r.ID, r.Account, ask, source, name, purpose, sealed, storedBy, now, expires)
+	_, err = tx.Exec(ctx, `INSERT INTO run_secrets
+		(id, run_id, account_id, ask_event_id, name, note, status, sealed, created_by, stored_at, expires_at, created_at)
+		VALUES ($1, $2, $3, nullif($4::bigint, 0), $5, $6, 'stored', $7, $8, $9, $10, $9)`,
+		row.ID, r.ID, r.Account, askEventID, name, purpose, sealed, storedBy, now, expires)
 	return row, err
 }
 
@@ -489,7 +484,7 @@ func (e *Engine) sealInput(ctx context.Context, tx pgx.Tx, r run, text string) (
 	if len(text) > maxSecretValue {
 		return "", false, bad(hint, fmt.Sprintf("a secret can be at most %d KiB", maxSecretValue>>10))
 	}
-	names, err := tx.Query(ctx, `SELECT lower(name) FROM workflow_run_secrets WHERE run_id = $1`, r.ID)
+	names, err := tx.Query(ctx, `SELECT lower(name) FROM run_secrets WHERE run_id = $1`, r.ID)
 	if err != nil {
 		return "", false, err
 	}

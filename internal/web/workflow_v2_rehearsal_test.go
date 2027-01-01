@@ -977,7 +977,7 @@ func (r *rehearsal) endAndCollect(run, end string, logf func(string, ...any)) {
 	kinds := r.deliver()
 	got, files := r.collected(run)
 	var phase string
-	_ = r.d.Owner.QueryRow(r.t.Context(), `SELECT phase FROM run_containers WHERE run_id = $1`, run).Scan(&phase)
+	_ = r.d.Owner.QueryRow(r.t.Context(), `SELECT status FROM containers WHERE run_id = $1 AND current`, run).Scan(&phase)
 	// After a land, HEAD is on origin's main already: its checkpoint needs no bundle.
 	want := "bundle,diff"
 	if end == "done" {

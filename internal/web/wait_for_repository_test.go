@@ -76,7 +76,7 @@ func TestARunWaitsOnItsOwnMachineThatHasItsRepository(t *testing.T) {
 	for name, set := range map[string]string{
 		"full":                         ``,
 		"disconnected":                 `UPDATE hosts SET stream_id = NULL, connected = false WHERE name = 'host-b'`,
-		"draining":                     `UPDATE hosts SET draining = true WHERE name = 'host-b'`,
+		"draining":                     `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-b'`,
 		"without the model's provider": `UPDATE hosts SET providers = '[{"name":"claude","available":true,"models":[{"id":"example"}]}]' WHERE name = 'host-b'`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -136,7 +136,7 @@ func TestABurstDevboxsRunWaitsOnAMachineWithItsRepository(t *testing.T) {
 				allowOnBoxes(t, f.d, wf, "host-a", "/w/other")
 				allowOnBoxes(t, f.d, wf, "host-b", "/w/other")
 			}
-			ownerExec(t, f.d, `UPDATE hosts SET ephemeral = name = 'host-c', draining = name = 'host-a'`)
+			ownerExec(t, f.d, `UPDATE hosts SET ephemeral = name = 'host-c', lifecycle = CASE name WHEN 'host-a' THEN 'draining' ELSE 'ready' END`)
 			f.waitsIn(t, wf, "/w/other", tc.want)
 		})
 	}

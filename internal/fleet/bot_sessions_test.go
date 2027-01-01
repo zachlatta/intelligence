@@ -22,7 +22,7 @@ func TestAHostSaysWhetherItKeepsBotSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 		var got bool
-		if err := d.Owner.QueryRow(ctx, `SELECT bot_sessions FROM hosts WHERE name = 'host-1'`).Scan(&got); err != nil || got != keeps {
+		if err := d.Owner.QueryRow(ctx, `SELECT 'bot_sessions' = ANY (features) FROM hosts WHERE name = 'host-1'`).Scan(&got); err != nil || got != keeps {
 			t.Fatalf("bot_sessions = %v, %v; want %v", got, err, keeps)
 		}
 	}

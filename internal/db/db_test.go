@@ -194,6 +194,7 @@ func twoAccounts(t *testing.T, d dbtest.DB) (roles *db.AccountRoles, ann, bob *p
 			`INSERT INTO workspaces (host, id, name, kind, status, directory) SELECT $1, 'w', 'W', 'directory', 'done', '/w' WHERE $2::bigint > 0`,
 			`INSERT INTO usage_accounts (provider, account, first_seen, last_seen) SELECT 'claude', $1 || '@example.com', now(), now() WHERE $2::bigint > 0`,
 			`INSERT INTO usage_sources (host, provider, account, ok, observed_at, received_at) SELECT $1, 'claude', $1 || '@example.com', true, now(), now() WHERE $2::bigint > 0`,
+			`INSERT INTO credentials (kind, name, account_id, token_hash, expires_at) VALUES ('sql', $1, $2, sha256(convert_to($1, 'UTF8')), now() + interval '1 day')`,
 		} {
 			if _, err := d.Owner.Exec(ctx, q, host, id); err != nil {
 				t.Fatalf("%s: %v", q, err)
@@ -226,16 +227,16 @@ func TestAnAccountReadsOnlyItsOwnRows(t *testing.T) {
 	d := dbtest.New(t)
 	_, ann, bob := twoAccounts(t, d)
 	for q, want := range map[string]string{
-		"SELECT username FROM accounts":               "ann",
-		"SELECT host FROM host_keys":                  "ann-host",
-		"SELECT name FROM hosts":                      "ann-host",
-		"SELECT name FROM host_status":                "ann-host",
-		"SELECT host FROM workspaces":                 "ann-host",
-		"SELECT host FROM workspace_status":           "ann-host",
-		"SELECT account FROM usage_accounts":          "ann-host@example.com",
-		"SELECT host FROM usage_sources":              "ann-host",
-		"SELECT current_account_id()::text":           "1",
-		"SELECT count(*)::text FROM host_enrollments": "0",
+		"SELECT username FROM accounts":      "ann",
+		"SELECT host FROM host_keys":         "ann-host",
+		"SELECT name FROM hosts":             "ann-host",
+		"SELECT name FROM host_status":       "ann-host",
+		"SELECT host FROM workspaces":        "ann-host",
+		"SELECT host FROM workspace_status":  "ann-host",
+		"SELECT account FROM usage_accounts": "ann-host@example.com",
+		"SELECT host FROM usage_sources":     "ann-host",
+		"SELECT current_account_id()::text":  "1",
+		"SELECT name FROM credentials":       "ann-host",
 	} {
 		if got := strings1(t, ann, q); len(got) != 1 || got[0] != want {
 			t.Errorf("ann: %s = %v, want [%s]", q, got, want)
@@ -481,7 +482,7 @@ func TestAnAccountCannotChangeItsOwnRole(t *testing.T) {
 // shell epoch link) and the on-demand burst autoscaler tables (devbox_proposals, devbox_instances,
 // devbox_budget_alerts) introduced for ephemeral burst hosts, devbox_credential_leases (and its
 // constraints and indexes): an ephemeral burst host's lease of broker credentials, and
-// devbox_images: the root filesystem image those hosts install, devbox_allowed_work: the work
+// old_devbox_images: the root filesystem images those hosts install (now a kind in images), devbox_allowed_work: the work
 // known to run on them without the account's logins, and devbox_spend_limit*: what they may cost. In settings
 // it is the name of two scopes.
 func TestTheSchemaSaysHostNotBox(t *testing.T) {
@@ -494,12 +495,12 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
                 'box_history','box_host','box_epoch','box_live_epoch','box_terminal_generation','box_events_id_seq')
               AND NOT EXISTS (SELECT FROM pg_index i WHERE i.indexrelid=pg_class.oid AND i.indrelid IN
                 ('boxes'::regclass,'box_placements'::regclass,'box_containers'::regclass,'box_terminals'::regclass,'box_events'::regclass))
-			  AND relname !~ '^devbox_(proposals|proposal_status|instances|instance_events|status|budget_alerts|credential_leases|images|quote_defaults|allowed_work|spend_limit)'
+			  AND relname !~ '^(old_)?devbox_(proposals|proposal_status|instances|instance_events|status|budget_alerts|credential_leases|images|quote_defaults|allowed_work|spend_limit)'
 		UNION ALL SELECT 'column ' || c.relname || '.' || a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
 			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v') AND a.attnum > 0 AND a.attname ~ 'box'
               AND NOT (a.attname='box_id' AND c.relname IN ('shell_sessions','box_placements','box_containers','box_terminals','box_events'))
               AND NOT (c.relname='hosts' AND a.attname='box_ready_at')
-			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')
+			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'old_devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')
 		UNION ALL SELECT 'constraint ' || conname FROM pg_constraint
 			WHERE connamespace = 'public'::regnamespace AND conname ~ 'box'
               AND conrelid NOT IN ('boxes'::regclass,'box_placements'::regclass,'box_containers'::regclass,'box_terminals'::regclass,'box_events'::regclass)
@@ -509,7 +510,7 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
 			WHERE (polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box') AND polrelid <> 'settings'::regclass
 		UNION ALL SELECT 'comment ' || d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid
 			WHERE c.relnamespace = 'public'::regnamespace AND d.description ~ 'box'
-			  AND c.relname NOT IN ('settings', 'notices', 'ephemeral_host_device_ids', 'devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')`)
+			  AND c.relname NOT IN ('settings', 'notices', 'images', 'ephemeral_host_device_ids', 'devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'old_devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')`)
 	if err != nil {
 		t.Fatal(err)
 	}

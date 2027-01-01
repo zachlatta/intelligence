@@ -19,7 +19,7 @@ func (g *v2Rig) transcriptBot() {
 	t.Helper()
 	g.h.srv.botEngine.Settle = time.Millisecond
 	allowBotTurns(t, g.d, "host-a")
-	needsExec(t, g.d, "UPDATE hosts SET bot_sessions=true WHERE name='host-a'")
+	needsExec(t, g.d, "UPDATE hosts SET features = array_append(features, 'bot_sessions') WHERE name='host-a'")
 	if r := call(t, g.h, http.MethodPost, "/api/bots", `{"slug":"orchard","name":"Orchard","provider":"claude","model":"claude-opus-5-5","runtime":"container"}`, sameOriginFetch); r.Code != 201 {
 		t.Fatal(r.Body)
 	}

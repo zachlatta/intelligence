@@ -196,7 +196,7 @@ func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]p
 			WHERE id = $1 RETURNING final_upload_started_at`, id, b.reason, now).Scan(&b.startedAt); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+		if err := drainHost(ctx, tx, hostName); err != nil {
 			return err
 		}
 		return r.lastUploadTx(ctx, tx, pushes, b, now)

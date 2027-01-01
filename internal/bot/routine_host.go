@@ -41,7 +41,7 @@ func checkRoutineHost(ctx context.Context, tx pgx.Tx, b Bot, host string) error 
 		return err
 	}
 	var archived, ephemeral, intermittent, lanes, allowed bool
-	err := tx.QueryRow(ctx, `SELECT h.archived_at IS NOT NULL, h.ephemeral, h.intermittent, h.bot_lanes, h.bot_turns_allowed FROM hosts h JOIN host_keys k ON k.host = h.name
+	err := tx.QueryRow(ctx, `SELECT h.archived_at IS NOT NULL, h.ephemeral, h.intermittent, 'bot_lanes' = ANY (h.features), h.bot_turns_allowed FROM hosts h JOIN host_keys k ON k.host = h.name
 		WHERE h.name = $1 AND k.account_id = $2`, host, b.Account).Scan(&archived, &ephemeral, &intermittent, &lanes, &allowed)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

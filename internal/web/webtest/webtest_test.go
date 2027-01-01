@@ -71,7 +71,7 @@ func TestHTTPAndSQLHelpers(t *testing.T) {
 }
 
 // TestJoinHostFastMatchesEnrollment checks that Fixture.HostKey's single-transaction fast path
-// writes the same host_keys state, empty host_enrollments, and audit_log actions/summaries as
+// writes the same host_keys state, no enrollment left, and audit_log actions/summaries as
 // JoinHost's full Enroll + Claim + Collect flow.
 func TestJoinHostFastMatchesEnrollment(t *testing.T) {
 	t.Parallel()
@@ -94,7 +94,7 @@ func TestJoinHostFastMatchesEnrollment(t *testing.T) {
 	snapshot := func(d dbtest.DB) []string {
 		t.Helper()
 		rows, err := d.Owner.Query(ctx, `
-			SELECT 'enroll:' || count(*)::text FROM host_enrollments
+			SELECT 'enroll:' || count(*)::text FROM credentials WHERE kind = 'enrollment'
 			UNION ALL
 			SELECT 'key:' || host || ':' || account_id::text FROM host_keys ORDER BY 1`)
 		if err != nil {

@@ -295,7 +295,7 @@ func TestBotMCPResourceAndToolsCall(t *testing.T) {
 			}
 		}
 	}
-	for _, query := range []string{"", "SELECT 1 AS n", "SELECT id FROM sessions", "SELECT /* mcp-app:run */ body FROM bot_messages"} {
+	for _, query := range []string{"", "SELECT 1 AS n", "SELECT id FROM credentials", "SELECT /* mcp-app:run */ body FROM bot_messages"} {
 		if rec := read(query); rec.Code != http.StatusForbidden {
 			t.Errorf("%q = %d, want 403", query, rec.Code)
 		}

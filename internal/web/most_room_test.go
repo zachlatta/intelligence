@@ -331,7 +331,7 @@ func TestStartsAndQueuePassesDoNotDeadlock(t *testing.T) {
 	for range 6 {
 		f.on(t, startRun(t, f.h, wf, "Wait"), "host-a", true)
 	}
-	ownerExec(t, f.d, `UPDATE hosts SET draining = true WHERE name = 'host-a'`)
+	ownerExec(t, f.d, `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-a'`)
 	e := workflow.NewEngine(f.d.Owner, nil)
 	e.Now = f.clock.Now
 	stop := make(chan struct{})
@@ -430,7 +430,7 @@ func TestANewRunLocksQueuesInNameOrder(t *testing.T) {
 				allowOnBoxes(t, f.d, wf, "host-a", "/w/other")
 				allowOnBoxes(t, f.d, wf, "host-b", "/w/other")
 			}
-			ownerExec(t, f.d, `UPDATE hosts SET draining = true WHERE name = 'host-a'`)
+			ownerExec(t, f.d, `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-a'`)
 			if tc.own == "host-c" {
 				ownerExec(t, f.d, `UPDATE hosts SET ephemeral = true WHERE name = 'host-c'`)
 			}
@@ -452,7 +452,7 @@ func TestANewRunLocksQueuesInNameOrder(t *testing.T) {
 func TestARepositoryOnAMachineThatIsDownIsWaitedFor(t *testing.T) {
 	t.Parallel()
 	for name, down := range map[string]string{
-		"draining":     `UPDATE hosts SET draining = true WHERE name = 'host-c'`,
+		"draining":     `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-c'`,
 		"disconnected": `UPDATE hosts SET stream_id = NULL, connected = false WHERE name = 'host-c'`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -554,7 +554,7 @@ func TestImmediateWorkStaysOnItsOwnMachineWhileThatIsDisconnected(t *testing.T) 
 	t.Run("draining", func(t *testing.T) {
 		f, wf := fleet(t)
 		f.loads(t, busy{40, 0.2}, busy{5, 0.2}, busy{5, 0.2})
-		ownerExec(t, f.d, `UPDATE hosts SET draining = true WHERE name = 'host-b'`)
+		ownerExec(t, f.d, `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-b'`)
 		f.on(t, startRun(t, f.h, wf, "Answer it"), "host-c", false)
 	})
 }
@@ -609,7 +609,7 @@ func TestAFinderRunGoesOnlyWhereItsRepositoriesAre(t *testing.T) {
 			if got := oneRow(t, f.h, `SELECT count(*) FROM workflow_run_host_moves`)[0]; fmt.Sprint(got) != "0" {
 				t.Errorf("%v moves, want none", got)
 			}
-			ownerExec(t, f.d, `UPDATE hosts SET draining = true WHERE name = 'host-c'`)
+			ownerExec(t, f.d, `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-c'`)
 			for _, host := range []string{"", "auto"} {
 				f.on(t, f.startOn(t, wf, input, host), "host-c", true)
 			}
@@ -771,7 +771,7 @@ func TestAFinderRunSetToAutoLeavesAMachineWithoutItsRepositories(t *testing.T) {
 		f := newPlacementFleet(t)
 		wf := f.matched(t, "host-c")
 		run := startDependent(t, f.h, wf, "Then this", "host-a", "", waiting(t, f, wf, "host-b"))
-		ownerExec(t, f.d, `UPDATE hosts SET draining = true WHERE name = 'host-c'`)
+		ownerExec(t, f.d, `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-c'`)
 		toAuto(t, f, run)
 		if host, _ := runHost(t, f.h, run); host != "host-c" {
 			t.Errorf("it waits on %s, want host-c", host)
@@ -801,7 +801,7 @@ func TestAFinderRunSetToAutoLeavesAMachineWithoutItsRepositories(t *testing.T) {
 		f := newPlacementFleet(t)
 		f.roots["host-a"] = "/w/other"
 		run := waiting(t, f, f.matched(t, "host-a"), "host-b")
-		ownerExec(t, f.d, `UPDATE hosts SET draining = true WHERE name = 'host-a'`)
+		ownerExec(t, f.d, `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-a'`)
 		if s := f.locksInNameOrder(t, func() (int, string) { return moveHost(t, f.h, run, "auto") }, func() {}); !strings.HasPrefix(s, "200 ") {
 			t.Fatalf("move = %s", s)
 		}

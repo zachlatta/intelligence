@@ -357,7 +357,7 @@ func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient
 	}
 	rows, err = r.p.Query(ctx, `WITH me AS (SELECT account_id FROM host_keys WHERE host = $1)
 		SELECT DISTINCT name FROM (
-			SELECT s.name FROM workflow_run_secrets s, me WHERE s.account_id = me.account_id
+			SELECT s.name FROM run_secrets s, me WHERE s.account_id = me.account_id
 			UNION ALL
 			SELECT slot ->> 'name' FROM workflow_proposals p, me,
 				jsonb_array_elements(CASE jsonb_typeof(p.secret_slots) WHEN 'array' THEN p.secret_slots ELSE '[]' END) slot

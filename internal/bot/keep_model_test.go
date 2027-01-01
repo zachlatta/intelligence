@@ -490,7 +490,7 @@ func TestAChatThatMovesHostKeepsItsModel(t *testing.T) {
 	f.create(Spec{Slug: "chief", Name: "Chief", ModelGroup: f.group})
 	f.want("first turn", f.chat("chief", ""), began{route: opus, host: "always-on-b"})
 	f.ended()
-	f.exec(`UPDATE hosts SET draining = true WHERE name = 'always-on-b'`)
+	f.exec(`UPDATE hosts SET lifecycle = 'draining' WHERE name = 'always-on-b'`)
 	f.want("its host is draining", f.chat("chief", ""), began{route: opus, host: "always-on-c"})
 }
 

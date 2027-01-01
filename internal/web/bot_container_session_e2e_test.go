@@ -24,7 +24,7 @@ func TestV2BotContainerTurnsShareASession(t *testing.T) {
 	g.w.BotContainerPoll = 20 * time.Millisecond
 	g.h.srv.botEngine.Settle = time.Millisecond
 	allowBotTurns(t, g.d, "host-a")
-	needsExec(t, g.d, `UPDATE hosts SET bot_sessions = true WHERE name = 'host-a'`)
+	needsExec(t, g.d, `UPDATE hosts SET features = array_append(features, 'bot_sessions') WHERE name = 'host-a'`)
 	for _, slug := range []string{"alpha", "beta"} {
 		body := `{"slug":"` + slug + `","name":"` + slug + `","provider":"claude","model":"claude-opus-5-5","runtime":"container"}`
 		if rec := call(t, g.h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {

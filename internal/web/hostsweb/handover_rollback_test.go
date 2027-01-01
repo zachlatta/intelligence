@@ -41,7 +41,7 @@ func TestGoingBackWaitsForWorkOnItsWayHome(t *testing.T) {
 			SELECT account_id, id, host, branch, repeat('1', 40), now(), ` + stored + `, ` + collected + `, ` + dropped + ` FROM workflow_runs`
 	}
 	const draining = `UPDATE devbox_instances SET state = 'draining'`
-	const older = `; UPDATE hosts SET run_handovers = false WHERE ephemeral`
+	const older = `; UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE ephemeral`
 	for name, c := range map[string]struct {
 		state                        string
 		leaving, handovers, devboxes float64 // what the query counts; all 0 says yes
@@ -62,7 +62,7 @@ func TestGoingBackWaitsForWorkOnItsWayHome(t *testing.T) {
 		"expired work":   {state: handover("now()", "NULL", "now()")},
 
 		"a draining box":                    {state: draining, devboxes: 1},
-		"a host marked draining":            {state: `UPDATE hosts SET draining = true WHERE ephemeral`, devboxes: 1},
+		"a host marked draining":            {state: `UPDATE hosts SET lifecycle = 'draining' WHERE ephemeral`, devboxes: 1},
 		"a box near its hard end":           {state: `UPDATE devbox_instances SET hard_expires_at = now() + interval '75 minutes'`, devboxes: 1},
 		"a box near its last upload":        {state: `UPDATE devbox_instances SET hard_expires_at = now() + interval '90 minutes', final_upload_lead_min = 15`, devboxes: 1},
 		"a box hours from its hard end":     {state: `UPDATE devbox_instances SET hard_expires_at = now() + interval '90 minutes'`},

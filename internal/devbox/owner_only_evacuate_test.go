@@ -39,7 +39,7 @@ func TestARunLeavingABoxKeepsAnOwnerOnlyAsk(t *testing.T) {
 			}
 			if by == "secret" {
 				// a box takes no ask for a secret, so this one is from before it got there
-				f.exec(`INSERT INTO workflow_run_secrets (run_id, account_id, ask_event_id, name, status, created_at)
+				f.exec(`INSERT INTO run_secrets (run_id, account_id, ask_event_id, name, status, created_at)
 					SELECT run_id, account_id, id, 'Registry key', 'pending', at FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run)
 			}
 			if err := pgx.BeginFunc(t.Context(), f.d.Owner, func(tx pgx.Tx) error {
@@ -50,7 +50,7 @@ func TestARunLeavingABoxKeepsAnOwnerOnlyAsk(t *testing.T) {
 			shown := func() string {
 				t.Helper()
 				return f.text(`SELECT status || ' ' || ask_blocked_by || ' ' || (SELECT count(*) FROM needs_you n WHERE n.id::text = r.id::text) || ' '
-					|| (SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.status = 'pending') || ' ' || note FROM workflow_runs r WHERE id = $1`, run)
+					|| (SELECT count(*) FROM run_secrets s WHERE s.run_id = r.id AND s.status = 'pending') || ' ' || note FROM workflow_runs r WHERE id = $1`, run)
 			}
 			before := shown()
 			if !strings.HasPrefix(before, "waiting "+ask.BlockedBy+" 1 ") || !strings.HasSuffix(before, question) {
@@ -74,7 +74,7 @@ func TestARunLeavingABoxKeepsAnOwnerOnlyAsk(t *testing.T) {
 				t.Fatalf("leaving the box changed the owner's ask:\n got %q\nwant %q", after, before)
 			}
 			if by == "secret" {
-				id := f.text(`SELECT id::text FROM workflow_run_secrets WHERE run_id = $1`, run)
+				id := f.text(`SELECT id::text FROM run_secrets WHERE run_id = $1`, run)
 				err = f.eng.SubmitSecretsFromBrowser(t.Context(), f.accountID, "owner", run, []workflow.SecretSubmission{{ID: id, Value: "made-up-registry-value"}}, answer, false)
 			} else {
 				err = f.eng.ReplyFromBrowser(t.Context(), f.accountID, run, answer, false)

@@ -68,10 +68,12 @@ func (r *Registry) StoreRunTranscript(ctx context.Context, account int64, host, 
 			return err
 		}
 		changed := false
-		if err := tx.QueryRow(ctx, `UPDATE run_containers n SET transcripts_unread_since = CASE WHEN $2 THEN coalesce(n.transcripts_unread_since, $3) END,
-				transcripts_omitted = CASE WHEN $2 THEN n.transcripts_omitted ELSE $4 END
-			FROM run_containers o WHERE n.run_id = $1 AND o.run_id = n.run_id
-			RETURNING (o.transcripts_unread_since IS NULL) = $2 OR o.transcripts_omitted <> n.transcripts_omitted`,
+		if err := tx.QueryRow(ctx, `UPDATE containers n SET state = CASE
+					WHEN $2 THEN jsonb_build_object('transcripts_unread_since', $3::timestamptz) || o.state
+					ELSE jsonb_strip_nulls(o.state || jsonb_build_object('transcripts_unread_since', NULL, 'transcripts_omitted', nullif($4::int, 0))) END
+			FROM containers o WHERE n.run_id = $1 AND n.current AND o.id = n.id
+			RETURNING (o.state ? 'transcripts_unread_since') <> $2
+				OR coalesce((o.state ->> 'transcripts_omitted')::int, 0) <> coalesce((n.state ->> 'transcripts_omitted')::int, 0)`,
 			run, in.Unreadable, at, max(in.Omitted, 0)).Scan(&changed); err != nil {
 			return err
 		}
@@ -95,12 +97,12 @@ func (r *Registry) StoreRunTranscript(ctx context.Context, account int64, host, 
 // until tx is over. An ended run's is taken only for the command that removes it, while its host runs it.
 func (c *containerRun) bind(ctx context.Context, tx pgx.Tx, host string, at time.Time) error {
 	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM run_containers rc JOIN workflow_runs r ON r.id = rc.run_id
+	err := tx.QueryRow(ctx, `SELECT 1 FROM containers rc JOIN workflow_runs r ON r.id = rc.run_id AND rc.current
 		WHERE r.id = $1 AND r.account_id = $2 AND r.runtime = 'container' AND r.host = $3
-		  AND rc.host = $3 AND rc.container_id = $4 AND rc.generation = $5 AND rc.phase <> 'removed'
+		  AND rc.host = $3 AND rc.container_id = $4 AND rc.generation = $5 AND rc.status <> 'removed'
 		  AND ($6::text = '' AND r.finished_at IS NULL OR $6 <> '' AND r.status IN ('succeeded', 'failed', 'canceled') AND EXISTS (
 				SELECT FROM commands k WHERE k.id = r.archive_command AND k.id::text = $6 AND k.host = $3
-				  AND k.kind = 'run_container_remove' AND k.args->>'runId' = r.id::text
+				  AND k.kind = 'run_container_remove' AND k.run_id = r.id
 				  AND k.status IN ('sent', 'running') AND k.expires_at > $7))
 		FOR NO KEY UPDATE OF rc`, c.id, c.account, host, c.container, c.generation, c.collect, at).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -319,6 +321,6 @@ func (r *Registry) RunContainerAgent(ctx context.Context, host, agentID string) 
 
 // ContainerAgentStatus is the status of agent h (workflow_run_agents) of run r's container: as its host last
 // read it, and closed once the run has ended or has another container.
-const ContainerAgentStatus = `CASE WHEN r.finished_at IS NULL AND EXISTS (SELECT 1 FROM run_containers rc
-	WHERE rc.run_id = h.run_id AND rc.host = h.host AND rc.container_id = h.container_id AND rc.removed_at IS NULL)
+const ContainerAgentStatus = `CASE WHEN r.finished_at IS NULL AND EXISTS (SELECT 1 FROM containers rc
+	WHERE rc.run_id = h.run_id AND rc.current AND rc.host = h.host AND rc.container_id = h.container_id AND rc.removed_at IS NULL)
 	THEN h.agent ->> 'status' ELSE 'closed' END`

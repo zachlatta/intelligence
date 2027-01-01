@@ -74,7 +74,7 @@ func FetchSecretAs(t *testing.T, h http.Handler, key, run, name string) (int, st
 
 func SecretIDs(t *testing.T, d dbtest.DB, runID string) []string {
 	t.Helper()
-	rows, err := d.Owner.Query(context.Background(), `SELECT id::text FROM workflow_run_secrets WHERE run_id = $1 ORDER BY ask_event_id, position`, runID)
+	rows, err := d.Owner.Query(context.Background(), `SELECT id::text FROM run_secrets WHERE run_id = $1 ORDER BY ask_event_id, position`, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,11 +96,11 @@ func AssertNoLeak(t *testing.T, d dbtest.DB, runID string, extra map[string]stri
 	t.Helper()
 	ctx := context.Background()
 	checks := map[string]string{
-		"workflow_run_events":  `SELECT count(*) FROM workflow_run_events e WHERE e::text LIKE '%' || $1 || '%'`,
-		"commands":             `SELECT count(*) FROM commands c WHERE c::text LIKE '%' || $1 || '%'`,
-		"workflow_runs":        `SELECT count(*) FROM workflow_runs r WHERE r::text LIKE '%' || $1 || '%'`,
-		"workflow_run_secrets": `SELECT count(*) FROM workflow_run_secrets s WHERE (s.id, s.name, s.purpose, s.username, s.status, s.stored_by, s.purge_reason)::text LIKE '%' || $1 || '%' OR position(convert_to($1, 'UTF8') IN coalesce(s.ciphertext, '')) > 0`,
-		"audit":                `SELECT count(*) FROM audit a WHERE a::text LIKE '%' || $1 || '%'`,
+		"workflow_run_events": `SELECT count(*) FROM workflow_run_events e WHERE e::text LIKE '%' || $1 || '%'`,
+		"commands":            `SELECT count(*) FROM commands c WHERE c::text LIKE '%' || $1 || '%'`,
+		"workflow_runs":       `SELECT count(*) FROM workflow_runs r WHERE r::text LIKE '%' || $1 || '%'`,
+		"run_secrets":         `SELECT count(*) FROM run_secrets s WHERE (s.id, s.name, s.note, s.username, s.status, s.created_by, s.purge_reason)::text LIKE '%' || $1 || '%' OR position(convert_to($1, 'UTF8') IN coalesce(s.sealed, '')) > 0`,
+		"audit":               `SELECT count(*) FROM audit a WHERE a::text LIKE '%' || $1 || '%'`,
 	}
 	for _, needle := range needles { // never printed: a failure's log is kept longer than the test
 		for table, q := range checks {

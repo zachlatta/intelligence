@@ -125,14 +125,14 @@ func TestABotStaysWithItsWarmAgentWhileItsHostCanRunIt(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			eachBot(t, func(t *testing.T, f *engineFixture, models *fakeModels, slug string) {
-				f.exec(`UPDATE hosts SET draining = true WHERE name = 'always-on-b'`)
+				f.exec(`UPDATE hosts SET lifecycle = 'draining' WHERE name = 'always-on-b'`)
 				m := f.post(slug, "Hi")
 				f.pass()
 				if host, _ := f.startedOn(m.TurnID); host != "always-on-c" {
 					t.Fatalf("first start on %s", host)
 				}
 				f.warm(m.TurnID)
-				f.exec(`UPDATE hosts SET draining = false`)
+				f.exec(`UPDATE hosts SET lifecycle = 'ready'`)
 				c.change(f, models)
 
 				m = f.post(slug, "Again")

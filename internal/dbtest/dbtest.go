@@ -1425,10 +1425,8 @@ func ContainerHost(ctx context.Context, d DB, account int64, name string) error 
 		{`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'key of ' || $1, now())`, []any{name, account}},
 		{`INSERT INTO hosts (name, last_seen, connected, stream_id, runtime, arch, cpus, mem_total, disk_of, disk_total, disk_free, docker_version, capacity_at)
 			VALUES ($1, now(), true, gen_random_uuid(), 'container', 'amd64', 8, 34359738368, 'docker', 1099511627776, 1099511627776, '27.3.1', now())`, []any{name}},
-		{`INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions,
-				gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
-			VALUES ('sha256:' || repeat('b', 64), 'ghcr.io/example/runtime', 'ghcr.io/example/runtime@sha256:' || repeat('b', 64), 'test', 'abc', 'linux/amd64',
-				'{}', repeat('a', 64), '[]', now(), '{}', 'builder', now())`, nil},
+		{`INSERT INTO images (id, kind, ref, version, sha256, manifest, status, published_by, published_at)
+			VALUES ('sha256:' || repeat('b', 64), 'runtime', 'ghcr.io/example/runtime@sha256:' || repeat('b', 64), 'test', repeat('b', 64), '{}', 'published', 'builder', now())`, nil},
 	} {
 		if _, err := d.Owner.Exec(ctx, q.sql, q.args...); err != nil {
 			return err

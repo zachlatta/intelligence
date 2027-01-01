@@ -123,18 +123,18 @@ func TestLaunchSecretsProposalFlowAndFallback(t *testing.T) {
 
 	// 8. Verify DB rows: 3 launch secrets, ask_event_id IS NULL, zero plaintext anywhere.
 	type secRow struct {
-		name, source, status string
-		askNil, ctNil        bool
+		name, status  string
+		askNil, ctNil bool
 	}
-	rows, err := d.Owner.Query(ctx, `SELECT name, source, status, ask_event_id IS NULL, ciphertext IS NULL
-		FROM workflow_run_secrets WHERE run_id = $1 ORDER BY position`, runID)
+	rows, err := d.Owner.Query(ctx, `SELECT name, status, ask_event_id IS NULL, sealed IS NULL
+		FROM run_secrets WHERE run_id = $1 ORDER BY position`, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var gotRows []secRow
 	for rows.Next() {
 		var r secRow
-		if err := rows.Scan(&r.name, &r.source, &r.status, &r.askNil, &r.ctNil); err != nil {
+		if err := rows.Scan(&r.name, &r.status, &r.askNil, &r.ctNil); err != nil {
 			t.Fatal(err)
 		}
 		gotRows = append(gotRows, r)
@@ -143,19 +143,19 @@ func TestLaunchSecretsProposalFlowAndFallback(t *testing.T) {
 	if len(gotRows) != 3 {
 		t.Fatalf("launch secret rows = %+v, want 3", gotRows)
 	}
-	if gotRows[0] != (secRow{"Stripe API key", "launch", "stored", true, false}) ||
-		gotRows[1] != (secRow{"Deploy key", "launch", "dismissed", true, true}) ||
-		gotRows[2] != (secRow{"Extra token", "launch", "stored", true, false}) {
+	if gotRows[0] != (secRow{"Stripe API key", "stored", true, false}) ||
+		gotRows[1] != (secRow{"Deploy key", "dismissed", true, true}) ||
+		gotRows[2] != (secRow{"Extra token", "stored", true, false}) {
 		t.Fatalf("unexpected launch secret rows: %+v", gotRows)
 	}
 
 	// Check zero plaintext in DB tables (events, commands, secrets, proposals).
 	for _, secretVal := range []string{stripeVal, extraVal} {
 		for tbl, q := range map[string]string{
-			"workflow_run_events":  `SELECT count(*) FROM workflow_run_events WHERE text LIKE '%' || $1 || '%'`,
-			"commands":             `SELECT count(*) FROM commands WHERE args::text LIKE '%' || $1 || '%'`,
-			"workflow_proposals":   `SELECT count(*) FROM workflow_proposals WHERE (summary, input, secret_slots)::text LIKE '%' || $1 || '%'`,
-			"workflow_run_secrets": `SELECT count(*) FROM workflow_run_secrets s WHERE (s.name, s.purpose, s.username, s.status, s.stored_by, s.purge_reason)::text LIKE '%' || $1 || '%' OR position(convert_to($1, 'UTF8') IN coalesce(s.ciphertext, '')) > 0`,
+			"workflow_run_events": `SELECT count(*) FROM workflow_run_events WHERE text LIKE '%' || $1 || '%'`,
+			"commands":            `SELECT count(*) FROM commands WHERE args::text LIKE '%' || $1 || '%'`,
+			"workflow_proposals":  `SELECT count(*) FROM workflow_proposals WHERE (summary, input, secret_slots)::text LIKE '%' || $1 || '%'`,
+			"run_secrets":         `SELECT count(*) FROM run_secrets s WHERE (s.name, s.note, s.username, s.status, s.created_by, s.purge_reason)::text LIKE '%' || $1 || '%' OR position(convert_to($1, 'UTF8') IN coalesce(s.sealed, '')) > 0`,
 		} {
 			var n int
 			if err := d.Owner.QueryRow(ctx, q, secretVal).Scan(&n); err != nil || n != 0 {
@@ -215,7 +215,7 @@ func TestLaunchSecretsProposalFlowAndFallback(t *testing.T) {
 		t.Fatalf("ask move for Deploy key = %d %s", code, msg)
 	}
 	var askSecretID string
-	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM workflow_run_secrets WHERE run_id = $1 AND source = 'ask' AND name = 'Deploy key'`, runID).Scan(&askSecretID); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM run_secrets WHERE run_id = $1 AND ask_event_id IS NOT NULL AND name = 'Deploy key'`, runID).Scan(&askSecretID); err != nil {
 		t.Fatal(err)
 	}
 	deployVal := "-----BEGIN DEMO KEY-----\nabc123\n-----END DEMO KEY-----"
@@ -242,7 +242,7 @@ func TestLaunchSecretsProposalFlowAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	var remaining int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND ciphertext IS NOT NULL`, runID).Scan(&remaining); err != nil || remaining != 0 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND sealed IS NOT NULL`, runID).Scan(&remaining); err != nil || remaining != 0 {
 		t.Fatalf("ciphertext remaining after run_ended = %d, err = %v", remaining, err)
 	}
 }
@@ -335,7 +335,7 @@ func TestLaunchSecretsDirectStartProjectFinderIsolationAndNonInheritance(t *test
 
 	// Dependent run B must have 0 secrets (never inherits from runA).
 	var depSecrets int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1`, runB).Scan(&depSecrets); err != nil || depSecrets != 0 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_secrets WHERE run_id = $1`, runB).Scan(&depSecrets); err != nil || depSecrets != 0 {
 		t.Fatalf("dependent runB secret count = %d, err = %v; want 0", depSecrets, err)
 	}
 
@@ -352,7 +352,7 @@ func TestLaunchSecretsDirectStartProjectFinderIsolationAndNonInheritance(t *test
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &retryRes)
 	var retrySecrets int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1`, retryRes.ID).Scan(&retrySecrets); err != nil || retrySecrets != 0 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_secrets WHERE run_id = $1`, retryRes.ID).Scan(&retrySecrets); err != nil || retrySecrets != 0 {
 		t.Fatalf("retried run secret count = %d, err = %v; want 0", retrySecrets, err)
 	}
 }

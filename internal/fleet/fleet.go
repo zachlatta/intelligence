@@ -76,6 +76,23 @@ func (r *Registry) RecordStream(ctx context.Context, rep hostclient.Report, at t
 	return r.record(ctx, rep, at, stream)
 }
 
+// clientFeatures are what the client that sent rep can do, as hosts.features names it.
+func clientFeatures(rep hostclient.Report) []string {
+	features := []string{}
+	for _, f := range []struct {
+		name string
+		has  bool
+	}{
+		{"start_retry_keys", rep.StartRetryKeys}, {"scoped_remove", rep.ScopedRemove}, {"bot_lanes", rep.BotLanes},
+		{"bot_keep_files", rep.BotKeepFiles}, {"run_handovers", rep.RunHandovers}, {"bot_sessions", rep.BotSessions},
+	} {
+		if f.has {
+			features = append(features, f.name)
+		}
+	}
+	return features
+}
+
 func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Time, stream string) error {
 	ps := rep.Paseo
 	providers, err := json.Marshal(nonNil(ps.Providers))
@@ -85,7 +102,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		if stream != "" {
 			var prevScopedRemove bool
-			err := tx.QueryRow(ctx, "SELECT scoped_remove FROM hosts WHERE name = $1 AND stream_id = $2 FOR NO KEY UPDATE",
+			err := tx.QueryRow(ctx, "SELECT 'scoped_remove' = ANY (features) FROM hosts WHERE name = $1 AND stream_id = $2 FOR NO KEY UPDATE",
 				rep.Name, stream).Scan(&prevScopedRemove)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errors.New("host stream was replaced")
@@ -93,23 +110,22 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, "UPDATE hosts SET start_retry_keys = $3, scoped_remove = $4, bot_lanes = $5, bot_keep_files = $6, run_handovers = $7, bot_sessions = $8, run_transcripts_since = CASE WHEN $9 THEN coalesce(run_transcripts_since, $10) END WHERE name = $1 AND stream_id = $2",
-				rep.Name, stream, rep.StartRetryKeys, rep.ScopedRemove, rep.BotLanes, rep.BotKeepFiles, rep.RunHandovers, rep.BotSessions, rep.RunTranscripts, at); err != nil {
+			if _, err := tx.Exec(ctx, "UPDATE hosts SET features = $3, run_transcripts_since = CASE WHEN $4 THEN coalesce(run_transcripts_since, $5) END WHERE name = $1 AND stream_id = $2",
+				rep.Name, stream, clientFeatures(rep), rep.RunTranscripts, at); err != nil {
 				return err
 			}
 			// Only wake legacy-refused cleanups when ScopedRemove transitions to true on this
 			// stream; periodic host reports must never cancel transient retry backoff.
 			if rep.ScopedRemove && !prevScopedRemove {
-				if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
-					SET status = 'pending',
-						command_id = NULL,
-						attempts = CASE WHEN status = 'failed' THEN 0 ELSE attempts END,
-						next_attempt_at = $2,
-						updated_at = $2,
-						completed_at = NULL
+				if _, err := tx.Exec(ctx, `UPDATE containers
+					SET cleanup_status = 'pending',
+						cleanup_command_id = NULL,
+						cleanup_at = $2,
+						cleanup = cleanup - 'completed_at' || jsonb_build_object('updated_at', $2::timestamptz)
+							|| CASE WHEN cleanup_status = 'failed' THEN '{"attempts": 0}'::jsonb ELSE '{}' END
 					WHERE host = $1
-					  AND last_error ILIKE '%unknown field%'
-					  AND ((status = 'pending' AND next_attempt_at > $2) OR status = 'failed')`,
+					  AND cleanup ->> 'error' ILIKE '%unknown field%'
+					  AND ((cleanup_status = 'pending' AND cleanup_at > $2) OR cleanup_status = 'failed')`,
 					rep.Name, at); err != nil {
 					return err
 				}
@@ -388,37 +404,28 @@ func (r *Registry) list(ctx context.Context, opts listOptions) ([]Host, error) {
 	hostWhere, hostArgs := scope.where("hs.name", "")
 	rows, err := r.p.Query(ctx, `SELECT hs.name, hs.client_version, hs.collected_at, hs.last_seen, hs.online, hs.connected, hs.paseo_error,
 		hs.status_error, hs.paseo_version, hs.hostname, hs.listen, hs.pid, hs.started_at, hs.providers, hs.providers_at,
-		h.projects, h.start_retry_keys,
+		h.projects, 'start_retry_keys' = ANY (h.features),
 		CASE WHEN coalesce(h.disk_total, 0) > 0 AND h.capacity_at IS NOT NULL THEN h.disk_free END,
 		CASE WHEN coalesce(h.disk_total, 0) > 0 THEN h.capacity_at END,
 		hs.intermittent, hs.availability, hs.ephemeral, hs.draining, hs.archived, hs.archived_at,
-		ao.host IS NOT NULL, ao.max_concurrent_runs, ao.cpu_pct, ao.mem_pct, ao.mem_peak_pct,
-		ao.load_per_cpu, ao.reserved_memory_bytes, ao.reserved_cpus, ao.min_disk_free_bytes, coalesce(ao.note, ''), ao.updated_at
+		nullif(h.limits, '{}')
 		FROM host_status hs
-		JOIN hosts h ON h.name = hs.name
-		LEFT JOIN host_admission_overrides ao ON ao.host = hs.name`+hostWhere+`
+		JOIN hosts h ON h.name = hs.name`+hostWhere+`
 		ORDER BY hs.name`, hostArgs...)
 	if err != nil {
 		return nil, err
 	}
 	hosts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Host, error) {
 		var b Host
-		var collected, started, providersAt, ovUpdated *time.Time
+		var collected, started, providersAt *time.Time
 		var providers, projects []byte
-		var hasOverride bool
-		var ov AdmissionOverride
 		p := &b.Report.Paseo
 		if err := row.Scan(&b.Report.Name, &b.Report.Version, &collected, &b.LastSeen, &b.Online, &p.Connected, &p.Error,
 			&p.StatusError, &p.Version, &p.Hostname, &p.Listen, &p.PID, &started, &providers, &providersAt, &projects, &b.Report.StartRetryKeys,
 			&b.CapacityDiskFree, &b.CapacityAt,
 			&b.Intermittent, &b.Availability, &b.Ephemeral, &b.Draining, &b.Archived, &b.ArchivedAt,
-			&hasOverride, &ov.MaxConcurrentRuns, &ov.CPUPct, &ov.MemPct, &ov.MemPeakPct,
-			&ov.LoadPerCPU, &ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.MinDiskFreeBytes, &ov.Note, &ovUpdated); err != nil {
+			&b.AdmissionOverride); err != nil {
 			return b, err
-		}
-		if hasOverride {
-			ov.UpdatedAt = deref(ovUpdated)
-			b.AdmissionOverride = &ov
 		}
 		b.Report.CollectedAt, p.StartedAt, p.ProvidersAt = deref(collected), deref(started), deref(providersAt)
 		b.LastSeen = b.LastSeen.UTC()

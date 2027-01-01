@@ -38,8 +38,8 @@ func SeedContainerRun(t *testing.T, d dbtest.DB, h http.Handler) *ContainerRunDe
 	demo.exec(`UPDATE workflow_runs SET runtime = 'container', workspace_id = '', orchestrator_id = $2 WHERE id = $1`, demo.Live, demo.Orchestrator)
 	demo.exec(`UPDATE workflow_runs SET runtime = 'container', workspace_id = '', orchestrator_id = 'gone-inside', status = 'succeeded', note = '',
 		created_at = now() - interval '2 days', updated_at = now() - interval '1 day', finished_at = now() - interval '1 day' WHERE id = $1`, demo.Before)
-	demo.exec(`INSERT INTO run_containers (run_id, account_id, host, container_id, generation, phase, ready_at, removed_at)
-		SELECT id, account_id, host, $1, 0, CASE WHEN finished_at IS NULL THEN 'ready' ELSE 'removed' END, created_at, finished_at FROM workflow_runs WHERE runtime = 'container'`,
+	demo.exec(`INSERT INTO containers (kind, current, run_id, account_id, host, container_id, status, ready_at, removed_at)
+		SELECT 'run', true, id, account_id, host, $1, CASE WHEN finished_at IS NULL THEN 'ready' ELSE 'removed' END, created_at, finished_at FROM workflow_runs WHERE runtime = 'container'`,
 		demoContainer)
 	demo.Agents("running", "running", "idle")
 	demo.Say(demo.Orchestrator, DemoText("user_message", "You are the orchestrator of this run."), DemoText("assistant_message", "The plan is written. A builder makes the change."),
@@ -98,7 +98,7 @@ func (c *ContainerRunDemo) Say(agent string, items ...string) {
 func (c *ContainerRunDemo) End() {
 	c.t.Helper()
 	c.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = now(), updated_at = now() WHERE id = $1`, c.Live)
-	c.exec(`UPDATE run_containers SET phase = 'removed', removed_at = now() WHERE run_id = $1`, c.Live)
+	c.exec(`UPDATE containers SET status = 'removed', removed_at = now() WHERE run_id = $1`, c.Live)
 	if _, err := c.d.Owner.Exec(c.t.Context(), fleet.NotifySQL, fleet.WorkflowRunTopic(c.Live)); err != nil {
 		c.t.Fatal(err)
 	}

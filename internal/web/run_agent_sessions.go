@@ -78,7 +78,7 @@ func (a *app) reportRunAgentSessions(acct accounts.Account, host string) http.Ha
 			}
 			var gen int
 			var container string
-			err := tx.QueryRow(r.Context(), `SELECT generation, container_id FROM run_containers WHERE run_id = $1`, runID).Scan(&gen, &container)
+			err := tx.QueryRow(r.Context(), `SELECT generation, container_id FROM containers WHERE run_id = $1 AND current`, runID).Scan(&gen, &container)
 			switch {
 			case errors.Is(err, pgx.ErrNoRows):
 				return errSessionsContainer

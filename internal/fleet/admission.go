@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,8 +13,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 )
 
-// AdmissionOverride holds optional per-host workflow queue admission overrides stored in
-// host_admission_overrides. Nil fields inherit the server's global default; explicit zero turns
+// AdmissionOverride holds optional per-host workflow queue admission overrides, as hosts.limits
+// keeps them ({}: none). Nil fields inherit the server's global default; explicit zero turns
 // that limit off for the host.
 type AdmissionOverride struct {
 	MaxConcurrentRuns   *int      `json:"maxConcurrentRuns,omitempty"`
@@ -128,7 +129,7 @@ func (o AdmissionOverride) LogSummary() string {
 	return strings.Join(parts, ",")
 }
 
-// SetAdmissionOverride upserts (or deletes when empty) host's admission override row.
+// SetAdmissionOverride sets host's admission override, or clears it when ov is empty. ErrUnknownHost: the host has never connected.
 func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov AdmissionOverride) error {
 	ov.Note = strings.TrimSpace(ov.Note)
 	if ov.IsEmpty() {
@@ -139,24 +140,16 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO host_admission_overrides (
-				host, max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
-				reserved_memory_bytes, reserved_cpus, min_disk_free_bytes, note, updated_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
-			ON CONFLICT (host) DO UPDATE SET
-				max_concurrent_runs = EXCLUDED.max_concurrent_runs,
-				cpu_pct = EXCLUDED.cpu_pct,
-				mem_pct = EXCLUDED.mem_pct,
-				mem_peak_pct = EXCLUDED.mem_peak_pct,
-				load_per_cpu = EXCLUDED.load_per_cpu,
-				reserved_memory_bytes = EXCLUDED.reserved_memory_bytes,
-				reserved_cpus = EXCLUDED.reserved_cpus,
-				min_disk_free_bytes = EXCLUDED.min_disk_free_bytes,
-				note = EXCLUDED.note,
-				updated_at = now()`,
-			host, ov.MaxConcurrentRuns, ov.CPUPct, ov.MemPct, ov.MemPeakPct, ov.LoadPerCPU,
-			ov.ReservedMemoryBytes, ov.ReservedCPUs, ov.MinDiskFreeBytes, ov.Note); err != nil {
+		limits, err := json.Marshal(ov)
+		if err != nil {
 			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE hosts SET limits = $2::jsonb || jsonb_build_object('updatedAt', now()) WHERE name = $1`, host, limits)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrUnknownHost
 		}
 		acctID, err := hostAccountIDTx(ctx, tx, host)
 		if err != nil {
@@ -172,14 +165,14 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 	})
 }
 
-// ClearAdmissionOverride removes any admission override row for host.
+// ClearAdmissionOverride clears host's admission override, if it has one.
 func (r *Registry) ClearAdmissionOverride(ctx context.Context, host string) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		before, err := lockAdmissionOverride(ctx, tx, host)
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, "DELETE FROM host_admission_overrides WHERE host = $1", host)
+		tag, err := tx.Exec(ctx, "UPDATE hosts SET limits = '{}' WHERE name = $1 AND limits <> '{}'", host)
 		if err != nil {
 			return err
 		}
@@ -196,17 +189,15 @@ func (r *Registry) ClearAdmissionOverride(ctx context.Context, host string) erro
 			ObjectType:    "host",
 			ObjectID:      host,
 			Summary:       admissionChange(host, before, AdmissionOverride{}),
-			DeletedCounts: map[string]int64{"host_admission_overrides": tag.RowsAffected()},
+			DeletedCounts: map[string]int64{"host_admission_overrides": tag.RowsAffected()}, // the name that every record of a clearing has
 		})
 	})
 }
 
-// lockAdmissionOverride is host's admission override row, locked, or an empty one with none.
+// lockAdmissionOverride is host's admission override, its row locked, or an empty one with none.
 func lockAdmissionOverride(ctx context.Context, tx pgx.Tx, host string) (AdmissionOverride, error) {
 	var o AdmissionOverride
-	err := tx.QueryRow(ctx, `SELECT max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu, reserved_memory_bytes, reserved_cpus,
-			min_disk_free_bytes, note FROM host_admission_overrides WHERE host = $1 FOR UPDATE`, host).
-		Scan(&o.MaxConcurrentRuns, &o.CPUPct, &o.MemPct, &o.MemPeakPct, &o.LoadPerCPU, &o.ReservedMemoryBytes, &o.ReservedCPUs, &o.MinDiskFreeBytes, &o.Note)
+	err := tx.QueryRow(ctx, `SELECT limits FROM hosts WHERE name = $1 FOR NO KEY UPDATE`, host).Scan(&o)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AdmissionOverride{}, nil
 	}

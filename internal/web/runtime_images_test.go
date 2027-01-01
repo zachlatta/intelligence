@@ -87,7 +87,7 @@ func TestRuntimeImagePublish(t *testing.T) {
 		t.Errorf("no gateway CA: %d %s, want 400 naming it", rec.Code, rec.Body)
 	}
 	var n int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM runtime_images, jsonb_array_elements(catalog) p, jsonb_array_elements(p -> 'models') WHERE digest = $1`, res.Digest).Scan(&n); err != nil || n != 3 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM images, jsonb_array_elements(manifest -> 'catalog') p, jsonb_array_elements(p -> 'models') WHERE id = $1`, res.Digest).Scan(&n); err != nil || n != 3 {
 		t.Errorf("the catalog lists %d models (%v), want 3", n, err)
 	}
 }
@@ -141,7 +141,7 @@ func TestRuntimeImagePublishIsAudited(t *testing.T) {
 	next := m
 	next.Version, next.Digest = "20261204-ba9876543210", "sha256:"+strings.Repeat("2d", 32)
 	publish(next, http.StatusInternalServerError)
-	if n := countRows(t, d, `SELECT count(*) FROM runtime_images WHERE digest = $1`, next.Digest); n != 0 {
+	if n := countRows(t, d, `SELECT count(*) FROM images WHERE id = $1`, next.Digest); n != 0 {
 		t.Error("a runtime image was published with no record")
 	}
 }

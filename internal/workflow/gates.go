@@ -132,8 +132,8 @@ func (g *gateRun) passed() bool {
 func latestGateRun(ctx context.Context, tx pgx.Tx, runID, sha string) (*gateRun, error) {
 	g := &gateRun{}
 	err := tx.QueryRow(ctx, `SELECT id::text, status, created_at, error,
-		(SELECT count(*) FROM commands c2 WHERE c2.kind IN ($3, $4) AND c2.args->>'runId' = $1 AND c2.args->>'sha' = $2)::int
-		FROM commands WHERE kind IN ($3, $4) AND args->>'runId' = $1 AND args->>'sha' = $2
+		(SELECT count(*) FROM commands c2 WHERE c2.kind IN ($3, $4) AND c2.run_id = $1 AND c2.args->>'sha' = $2)::int
+		FROM commands WHERE kind IN ($3, $4) AND run_id = $1 AND args->>'sha' = $2
 		ORDER BY created_at DESC, id DESC LIMIT 1`, runID, sha, hostclient.RunContainerGateKind, hostclient.RunContainerDirectCheckKind).Scan(&g.commandID, &g.status, &g.created, &g.cmdErr, &g.attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -236,7 +236,7 @@ const waitForChecks = "Do not run this move again meanwhile, set a timer or poll
 	"end your turn: Intelligence sends you a message when they finish, or as soon as they failed."
 
 // checksRunning is true of a run r whose gate's checks are queued or run on its host: it waits for tellChecksDone.
-const checksRunning = `EXISTS (SELECT 1 FROM commands g WHERE g.kind='run_container_gate' AND g.args->>'runId'=r.id::text AND g.status IN ('queued','sent','running'))`
+const checksRunning = `EXISTS (SELECT 1 FROM commands g WHERE g.kind='run_container_gate' AND g.run_id=r.id AND g.status IN ('queued','sent','running'))`
 
 // tellChecksDone tells r's orchestrator that the checks of its gate step finished at sha, when that is what it waits
 // for: they failed, or the gate's review passed there. Otherwise the reviewer is still at work, whose verdict brings

@@ -491,7 +491,7 @@ func TestLineReleaseThatNeverStarts(t *testing.T) {
 	for _, why := range []string{"no image", "not ready"} {
 		g := newLineRig(t)
 		if why == "no image" {
-			g.exec("DELETE FROM runtime_images")
+			g.exec("DELETE FROM images")
 		}
 		run := g.queueChange()
 		if why == "not ready" { // as when a pass has not come round yet

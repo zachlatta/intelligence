@@ -1809,6 +1809,13 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	ctx, flushPushes := e.CollectPushes(ctx)
 	ctx, flushEnded := e.collectEndedRuns(ctx)
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		// A refused provider goes on the host's row (recordProviderRefusal). A report holds that row while it
+		// locks the host's open runs, so it comes before the run.
+		if c.Status != hostclient.CommandSucceeded && missingProvider(c.Error) != "" {
+			if _, err := tx.Exec(ctx, "SELECT 1 FROM hosts WHERE name = $1 FOR NO KEY UPDATE", c.Host); err != nil {
+				return err
+			}
+		}
 		// Queue admission and retry eligibility share this lock. Take it
 		// before the run row, in the same order as startNext.
 		if err := lockQueue(ctx, tx, c.Host); err != nil {
@@ -2367,7 +2374,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	case Canceled:
 		var cancelKey string
 		_ = tx.QueryRow(ctx, `SELECT coalesce(k.name, '') FROM workflow_run_events e
-			JOIN workflow_api_keys k ON k.id = e.api_key_id
+			JOIN credentials k ON k.id = e.api_key_id
 			WHERE e.run_id = $1 AND e.kind = 'cancel' ORDER BY e.id DESC LIMIT 1`, r.ID).Scan(&cancelKey)
 		if cancelKey != "" {
 			return "", conflict("API key %q canceled this run. Stop: do nothing more for it.", cancelKey)
@@ -2807,21 +2814,21 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		var carriedExplicit, carriedInferred int64
 		if ahead.Open {
 			if len(m.Secrets) > 0 {
-				if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'dismissed'
+				if _, err := tx.Exec(ctx, `UPDATE run_secrets SET status = 'dismissed'
 					WHERE run_id = $1 AND ask_event_id = $2 AND status = 'pending' AND inferred`,
 					r.ID, ahead.Event); err != nil {
 					return "", err
 				}
 			}
 			if askBlocked == "credential" {
-				if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET inferred = false
+				if _, err := tx.Exec(ctx, `UPDATE run_secrets SET inferred = false
 					WHERE run_id = $1 AND ask_event_id = $2 AND status = 'pending' AND inferred`,
 					r.ID, ahead.Event); err != nil {
 					return "", err
 				}
 			}
 			if err := tx.QueryRow(ctx, `WITH moved AS (
-					UPDATE workflow_run_secrets SET ask_event_id = $2
+					UPDATE run_secrets SET ask_event_id = $2
 					WHERE run_id = $1 AND ask_event_id = $3 AND status = 'pending'
 					RETURNING inferred
 				)

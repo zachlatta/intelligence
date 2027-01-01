@@ -416,7 +416,12 @@ func (a *app) setAdmissionOverride(account int64) http.HandlerFunc {
 			MinDiskFreeBytes:    req.MinDiskFreeBytes,
 			Note:                note,
 		}
-		if err := a.reg.SetAdmissionOverride(r.Context(), host, ov); err != nil {
+		err = a.reg.SetAdmissionOverride(r.Context(), host, ov)
+		if errors.Is(err, fleet.ErrUnknownHost) {
+			http.Error(w, host+" has not reported yet", http.StatusNotFound)
+			return
+		}
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

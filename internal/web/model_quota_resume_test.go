@@ -196,13 +196,13 @@ func TestV2ModelQuotaResumesParkedStalledAndRefusedRuns(t *testing.T) {
 				const sent = `SELECT count(*) FROM commands WHERE kind = 'send_message' AND args->>'text' LIKE '%--provider claude/claude-opus-5-5%'`
 				return g.count(sent+` AND args->>'runContainer' = $1`, run), g.count(sent)
 			}
-			if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_containers SET phase='stopped' WHERE run_id=$1`, run); err != nil {
+			if _, err := g.d.Owner.Exec(t.Context(), `UPDATE containers SET status='stopped' WHERE run_id=$1`, run); err != nil {
 				t.Fatal(err)
 			}
 			if _, n := reconcile(); n != 0 {
 				t.Fatalf("sent %d messages to a container that is not ready", n)
 			}
-			if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_containers SET phase='ready' WHERE run_id=$1`, run); err != nil {
+			if _, err := g.d.Owner.Exec(t.Context(), `UPDATE containers SET status='ready' WHERE run_id=$1`, run); err != nil {
 				t.Fatal(err)
 			}
 			reconcile()

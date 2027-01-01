@@ -87,7 +87,7 @@ func TestHostsGoneOnPurposeDoNotAlert(t *testing.T) {
 		"archived":     `archived_at = '2024-01-02T03:04:05Z'`,
 		"intermittent": `intermittent = true`,
 		"ephemeral":    `ephemeral = true`,
-		"draining":     `draining = true`,
+		"draining":     `lifecycle = 'draining'`,
 	} {
 		for _, kind := range []string{"silent", "daemon"} {
 			t.Run(name+" "+kind, func(t *testing.T) {
@@ -106,7 +106,7 @@ func TestHostsGoneOnPurposeDoNotAlert(t *testing.T) {
 					t.Fatalf("%d alerts, sent %+v, feed %+v", n, rec.notices(), f.feed())
 				}
 				// the same hosts alert once they are ordinary ones
-				f.exec(`UPDATE hosts SET archived_at = NULL, intermittent = false, ephemeral = false, draining = false`)
+				f.exec(`UPDATE hosts SET archived_at = NULL, intermittent = false, ephemeral = false, lifecycle = 'ready'`)
 				f.check(w)
 				if n := f.count(`SELECT count(*) FROM notices WHERE stream_id IS NULL`); n != 2 {
 					t.Fatalf("%d alerts for two ordinary hosts", n)

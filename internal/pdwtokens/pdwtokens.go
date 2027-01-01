@@ -14,7 +14,7 @@
 // (subbroker.RevokeHostTx) or it stops taking PDW access, the key opens nothing at once, and the
 // sweep revokes the token in PDW (DELETE /api/tokens/children/{id}).
 //
-// State is host_pdw_tokens: one row per minted token, its secret sealed with
+// State is credentials of kind host_pdw: one row per minted token, its secret sealed with
 // INTELLIGENCE_SECRETS_KEY and the host's key kept as a hash, so read-only SQL shows which host
 // holds which PDW token id until when, and never the token or the key.
 package pdwtokens
@@ -67,7 +67,7 @@ const (
 	maxChildName = 64
 )
 
-// Revoke reasons (host_pdw_tokens.revoke_reason).
+// Revoke reasons (credentials.revoke_reason).
 const (
 	ReasonTeardown = "teardown"
 	ReasonPolicy   = "policy"
@@ -400,8 +400,8 @@ func (i *Issuer) Deliver(ctx context.Context, account int64, host string) (*Deli
 			issued, expires time.Time
 			idleS           int
 		)
-		err := tx.QueryRow(ctx, `SELECT id::text, token_id, sealed, issued_at, expires_at, idle_timeout_s
-			FROM host_pdw_tokens WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host).
+		err := tx.QueryRow(ctx, `SELECT id::text, state->>'token_id', sealed, created_at, expires_at, coalesce(extract(epoch FROM idle_timeout), 0)::int
+			FROM credentials WHERE kind = 'host_pdw' AND account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host).
 			Scan(&id, &tokenID, &sealed, &issued, &expires, &idleS)
 		switch {
 		case err == nil:
@@ -411,7 +411,7 @@ func (i *Issuer) Deliver(ctx context.Context, account int64, host string) (*Deli
 				if err != nil {
 					return err
 				}
-				if _, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET last_synced_at = $2, syncs = syncs + 1 WHERE id = $1`, id, now); err != nil {
+				if _, err := tx.Exec(ctx, `UPDATE credentials SET state = state || jsonb_build_object('synced_at', $2::timestamptz, 'syncs', (state->>'syncs')::int + 1) WHERE id = $1`, id, now); err != nil {
 					return err
 				}
 				d = delivery(id, host, string(secret), tokenID, expires)
@@ -422,7 +422,7 @@ func (i *Issuer) Deliver(ctx context.Context, account int64, host string) (*Deli
 					held = delivery(id, host, string(secret), tokenID, expires)
 				}
 			}
-			if _, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $2, revoke_reason = $3 WHERE id = $1`, id, now, ReasonRotated); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE credentials SET revoked_at = $2, revoke_reason = $3 WHERE id = $1`, id, now, ReasonRotated); err != nil {
 				return err
 			}
 		case !errors.Is(err, pgx.ErrNoRows):
@@ -442,9 +442,9 @@ func (i *Issuer) Deliver(ctx context.Context, account int64, host string) (*Deli
 		if sealed, err = i.Box.Seal([]byte(m.Secret), aad(id, account, host)); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO host_pdw_tokens (id, account_id, host, token_id, client_name, sealed, issued_at, expires_at,
-				idle_timeout_s, last_synced_at, syncs, access_hash)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $7, 1, $10)`,
+		if _, err := tx.Exec(ctx, `INSERT INTO credentials (kind, id, account_id, host, name, sealed, created_at, expires_at, idle_timeout, token_hash, state)
+			VALUES ('host_pdw', $1, $2, $3, $5, $6, $7, $8, nullif(make_interval(secs => $9), '0'), $10,
+				jsonb_build_object('token_id', $4::text, 'synced_at', $7::timestamptz, 'syncs', 1, 'remote_error', ''))`,
 			id, account, host, m.ID, m.ClientName, sealed, now, m.ExpiresAt, int(i.idle()/time.Second), keyHash(hostKey(id, m.Secret))); err != nil {
 			return err
 		}
@@ -491,8 +491,8 @@ func (i *Issuer) Access(ctx context.Context, key string) (Access, error) {
 	now := i.now()
 	var a Access
 	var sealed []byte
-	err := i.DB.QueryRow(ctx, `SELECT t.id::text, t.account_id, t.host, t.token_id, t.client_name, t.sealed FROM host_pdw_tokens t
-		WHERE t.access_hash = $1 AND t.expires_at > $2
+	err := i.DB.QueryRow(ctx, `SELECT t.id::text, t.account_id, t.host, t.state->>'token_id', t.name, t.sealed FROM credentials t
+		WHERE t.token_hash = $1 AND t.kind = 'host_pdw' AND t.expires_at > $2
 		  AND (t.revoked_at IS NULL OR t.revoke_reason = 'rotated' AND t.revoked_at > $3)
 		  AND `+eligible("t.account_id", "t.host"), keyHash(key), now, now.Add(-RotateGrace)).
 		Scan(&a.id, &a.Account, &a.Host, &a.TokenID, &a.client, &sealed)
@@ -507,7 +507,7 @@ func (i *Issuer) Access(ctx context.Context, key string) (Access, error) {
 		return Access{}, err
 	}
 	a.secret = string(secret)
-	_, err = i.DB.Exec(ctx, `UPDATE host_pdw_tokens SET last_used_at = $2
+	_, err = i.DB.Exec(ctx, `UPDATE credentials SET last_used_at = $2
 		WHERE id = $1 AND (last_used_at IS NULL OR last_used_at <= $2::timestamptz - interval '1 minute')`, a.id, now)
 	return a, err
 }
@@ -515,7 +515,7 @@ func (i *Issuer) Access(ctx context.Context, key string) (Access, error) {
 // Refused records that PDW no longer takes a's token (it idled out, or its issuer is gone), so the
 // host's next sync mints another.
 func (i *Issuer) Refused(ctx context.Context, a Access) error {
-	_, err := i.DB.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $2, revoke_reason = $3
+	_, err := i.DB.Exec(ctx, `UPDATE credentials SET revoked_at = $2, revoke_reason = $3
 		WHERE id = $1 AND revoked_at IS NULL`, a.id, i.now(), ReasonRotated)
 	return err
 }
@@ -523,38 +523,38 @@ func (i *Issuer) Refused(ctx context.Context, a Access) error {
 // RevokeHostTx ends host's live PDW token here, and one just replaced that still had its grace, in
 // the caller's transaction (a devbox's teardown, with its leases); the sweep revokes them in PDW.
 func RevokeHostTx(ctx context.Context, tx pgx.Tx, host, reason string, now time.Time) (int, error) {
-	if _, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoke_reason = $2
-		WHERE host = $1 AND revoke_reason = 'rotated' AND remote_revoked_at IS NULL`, host, reason); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE credentials SET revoke_reason = $2
+		WHERE kind = 'host_pdw' AND host = $1 AND revoke_reason = 'rotated' AND NOT state ? 'remote_revoked_at'`, host, reason); err != nil {
 		return 0, err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $2, revoke_reason = $3
-		WHERE host = $1 AND revoked_at IS NULL`, host, now, reason)
+	tag, err := tx.Exec(ctx, `UPDATE credentials SET revoked_at = $2, revoke_reason = $3
+		WHERE kind = 'host_pdw' AND host = $1 AND revoked_at IS NULL`, host, now, reason)
 	return int(tag.RowsAffected()), err
 }
 
 // Sweep marks live tokens past their end expired, revokes those of hosts that no longer take PDW
 // access, and revokes in PDW each token revoked here (a rotated one after RotateGrace). It
-// returns how many it revoked in PDW; a failed revoke is kept in remote_error and retried.
+// returns how many it revoked in PDW; a failed revoke is kept in state.remote_error and retried.
 func (i *Issuer) Sweep(ctx context.Context) (int, error) {
 	if i == nil {
 		return 0, nil
 	}
 	now := i.now()
-	if _, err := i.DB.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = expires_at, revoke_reason = 'expired', remote_revoked_at = expires_at
-		WHERE revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
+	if _, err := i.DB.Exec(ctx, `UPDATE credentials SET revoked_at = expires_at, revoke_reason = 'expired', state = state || jsonb_build_object('remote_revoked_at', expires_at)
+		WHERE kind = 'host_pdw' AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
 		return 0, err
 	}
-	if _, err := i.DB.Exec(ctx, `UPDATE host_pdw_tokens t SET revoked_at = $1, revoke_reason = 'policy'
-		WHERE t.revoked_at IS NULL AND NOT `+eligible("t.account_id", "t.host"), now); err != nil {
+	if _, err := i.DB.Exec(ctx, `UPDATE credentials t SET revoked_at = $1, revoke_reason = 'policy'
+		WHERE t.kind = 'host_pdw' AND t.revoked_at IS NULL AND NOT `+eligible("t.account_id", "t.host"), now); err != nil {
 		return 0, err
 	}
 	// one already past its end needs no call
-	if _, err := i.DB.Exec(ctx, `UPDATE host_pdw_tokens SET remote_revoked_at = expires_at
-		WHERE revoked_at IS NOT NULL AND remote_revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
+	if _, err := i.DB.Exec(ctx, `UPDATE credentials SET state = state || jsonb_build_object('remote_revoked_at', expires_at)
+		WHERE kind = 'host_pdw' AND revoked_at IS NOT NULL AND NOT state ? 'remote_revoked_at' AND expires_at <= $1`, now); err != nil {
 		return 0, err
 	}
-	rows, err := i.DB.Query(ctx, `SELECT id::text, token_id, host FROM host_pdw_tokens
-		WHERE revoked_at IS NOT NULL AND remote_revoked_at IS NULL
+	rows, err := i.DB.Query(ctx, `SELECT id::text, state->>'token_id', host FROM credentials
+		WHERE kind = 'host_pdw' AND revoked_at IS NOT NULL AND NOT state ? 'remote_revoked_at'
 		  AND (revoke_reason <> 'rotated' OR revoked_at <= $1)
 		ORDER BY revoked_at`, now.Add(-RotateGrace))
 	if err != nil {
@@ -573,12 +573,12 @@ func (i *Issuer) Sweep(ctx context.Context) (int, error) {
 	for _, x := range ds {
 		if rerr := i.Client.Revoke(ctx, x.tokenID); rerr != nil {
 			errs = append(errs, fmt.Errorf("%s token %s: %w", x.host, x.tokenID, rerr))
-			if _, err := i.DB.Exec(ctx, `UPDATE host_pdw_tokens SET remote_error = $2 WHERE id = $1`, x.id, rerr.Error()); err != nil {
+			if _, err := i.DB.Exec(ctx, `UPDATE credentials SET state = state || jsonb_build_object('remote_error', $2::text) WHERE id = $1`, x.id, rerr.Error()); err != nil {
 				errs = append(errs, err)
 			}
 			continue
 		}
-		if _, err := i.DB.Exec(ctx, `UPDATE host_pdw_tokens SET remote_revoked_at = $2, remote_error = '' WHERE id = $1`, x.id, i.now()); err != nil {
+		if _, err := i.DB.Exec(ctx, `UPDATE credentials SET state = state || jsonb_build_object('remote_revoked_at', $2::timestamptz, 'remote_error', '') WHERE id = $1`, x.id, i.now()); err != nil {
 			errs = append(errs, err)
 			continue
 		}

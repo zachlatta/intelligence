@@ -11,6 +11,9 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 )
 
+// lastingFeatures is hosts.features without those that only the stream whose report said so has.
+const lastingFeatures = `array_remove(array_remove(hosts.features, 'start_retry_keys'), 'scoped_remove')`
+
 // Attach makes stream (a uuid) host's current stream, seen at at, and announces it, so the stream
 // it had before ends on whichever server instance holds it. A host that has never reported gets
 // its row here.
@@ -19,7 +22,7 @@ func (r *Registry) Attach(ctx context.Context, host, stream string, at time.Time
 		// online_since: kept across a stream that takes over a host still online (it redialed),
 		// begun anew when the host had no live stream (as host_status.online).
 		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, stream_id, online_since) VALUES ($1, $2, $3, $2)
-			ON CONFLICT (name) DO UPDATE SET last_seen = EXCLUDED.last_seen, stream_id = EXCLUDED.stream_id, start_retry_keys = false, scoped_remove = false,
+			ON CONFLICT (name) DO UPDATE SET last_seen = EXCLUDED.last_seen, stream_id = EXCLUDED.stream_id, features = `+lastingFeatures+`,
 				online_since = CASE WHEN hosts.stream_id IS NOT NULL AND hosts.last_seen > EXCLUDED.last_seen - interval '1 minute'
 					THEN coalesce(hosts.online_since, EXCLUDED.last_seen) ELSE EXCLUDED.last_seen END`,
 			host, at, stream); err != nil {
@@ -118,13 +121,13 @@ func setHostFlagTx(ctx context.Context, tx pgx.Tx, host, column string, v bool) 
 
 // Detach records that stream ended: if it was still host's stream, the host is offline.
 func (r *Registry) Detach(ctx context.Context, host, stream string) error {
-	_, err := r.p.Exec(ctx, "UPDATE hosts SET stream_id = NULL, start_retry_keys = false, scoped_remove = false WHERE name = $1 AND stream_id = $2", host, stream)
+	_, err := r.p.Exec(ctx, "UPDATE hosts SET stream_id = NULL, features = "+lastingFeatures+" WHERE name = $1 AND stream_id = $2", host, stream)
 	return err
 }
 
 // Forget deletes everything host reported, in tx: it left its account.
 func Forget(ctx context.Context, tx pgx.Tx, host string) error {
-	for _, table := range []string{"hosts", "host_minutes", "agent_minutes", "oom_kills", "host_probes", "host_filesystems", "host_admission_overrides", "usage_active", "usage_sources"} {
+	for _, table := range []string{"hosts", "host_minutes", "agent_minutes", "oom_kills", "usage_active", "usage_sources"} {
 		col := "host"
 		if table == "hosts" { // its workspaces, agents, transcripts and commands go with it
 			col = "name"

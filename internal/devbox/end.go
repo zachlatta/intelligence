@@ -55,7 +55,7 @@ func (r *Reconciler) RequestEnd(ctx context.Context, accountID int64, by, idOrHo
 		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET end_requested_at = $2, state = 'draining' WHERE id = $1`, id, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, host); err != nil {
+		if err := drainHost(ctx, tx, host); err != nil {
 			return err
 		}
 		return recorded(now)

@@ -50,9 +50,9 @@ func TestHostAdmissionOverrideAPIAndHostsPage(t *testing.T) {
 	}
 
 	// Readable via read-only SQL.
-	code, r := sqlPost(t, h, q(`SELECT max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu, reserved_memory_bytes, reserved_cpus, note FROM host_admission_overrides WHERE host = 'host-1'`))
+	code, r := sqlPost(t, h, q(`SELECT limits->'maxConcurrentRuns', limits->'cpuPct', limits->'memPct', limits->'memPeakPct', limits->'loadPerCpu', limits->'reservedMemoryBytes', limits->'reservedCpus', limits->>'note' FROM hosts WHERE name = 'host-1'`))
 	if code != http.StatusOK || len(r.Rows) != 1 {
-		t.Fatalf("host_admission_overrides SQL = %d %+v", code, r)
+		t.Fatalf("limits SQL = %d %+v", code, r)
 	}
 	if r.Rows[0][0] != float64(2) || r.Rows[0][5] != float64(4294967296) || r.Rows[0][6] != float64(2) || r.Rows[0][7] != "Reserve headroom for browser" {
 		t.Fatalf("unexpected override row: %+v", r.Rows[0])
@@ -79,6 +79,10 @@ func TestHostAdmissionOverrideAPIAndHostsPage(t *testing.T) {
 	if rec := call(t, h, http.MethodPut, "/api/hosts/other-host/admission", body, sameOriginFetch); rec.Code != http.StatusNotFound {
 		t.Errorf("other account's host = %d, want 404", rec.Code)
 	}
+	keyOf(t, h, "new-host") // enrolled, and never connected
+	if rec := call(t, h, http.MethodPut, "/api/hosts/new-host/admission", body, sameOriginFetch); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "has not reported yet") {
+		t.Errorf("a host that has not reported = %d %s, want 404", rec.Code, rec.Body)
+	}
 	for _, bad := range []string{
 		`{"maxConcurrentRuns":-1}`,
 		`{"cpuPct":101}`,
@@ -101,7 +105,7 @@ func TestHostAdmissionOverrideAPIAndHostsPage(t *testing.T) {
 	if rec := call(t, h, http.MethodDelete, "/api/hosts/host-1/admission", "", sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /api/hosts/host-1/admission = %d %s", rec.Code, rec.Body)
 	}
-	code, r = sqlPost(t, h, q(`SELECT count(*) FROM host_admission_overrides WHERE host = 'host-1'`))
+	code, r = sqlPost(t, h, q(`SELECT count(*) FROM hosts WHERE name = 'host-1' AND limits <> '{}'`))
 	if code != http.StatusOK || r.Rows[0][0] != float64(0) {
 		t.Fatalf("override not cleared: %d %+v", code, r)
 	}

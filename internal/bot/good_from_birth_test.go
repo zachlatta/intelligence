@@ -236,10 +236,10 @@ func TestFreshUnpinnedBotFirstTurnPlacementOnboardingAndSecondTurn(t *testing.T)
 	for _, h := range []string{"a-laptop", "offline-host", "draining-host", "ineligible-host", "ready-host"} {
 		f.host(f.ann, h)
 	}
-	f.exec(`UPDATE hosts SET bot_lanes = true`)
+	f.exec(`UPDATE hosts SET features = array_append(features, 'bot_lanes')`)
 	f.exec(`UPDATE hosts SET intermittent = true WHERE name = 'a-laptop'`)
 	f.exec(`UPDATE hosts SET connected = false WHERE name = 'offline-host'`)
-	f.exec(`UPDATE hosts SET draining = true WHERE name = 'draining-host'`)
+	f.exec(`UPDATE hosts SET lifecycle = 'draining' WHERE name = 'draining-host'`)
 
 	models := &fakeModels{t: t, hosts: map[string]workflow.ModelChoice{
 		"a-laptop":        choice("claude", "claude-opus-5-5", "high"),

@@ -728,10 +728,10 @@ func (r *sendRoom) take(content string) bool {
 	return true
 }
 
-// hostKeepsFiles reports whether host takes keepFiles (hosts.bot_keep_files).
+// hostKeepsFiles reports whether host takes keepFiles (bot_keep_files of hosts.features).
 func hostKeepsFiles(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
 	var ok bool
-	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT bot_keep_files FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT 'bot_keep_files' = ANY (features) FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
 	return ok, err
 }
 

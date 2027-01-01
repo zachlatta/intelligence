@@ -109,7 +109,7 @@ const (
 	DefaultGitEmail = "noreply@example.com"
 )
 
-// Phases a run container reports (run_containers.phase).
+// Phases a run container reports (containers.status).
 const (
 	PhaseCreating   = "creating"
 	PhaseCloning    = "cloning"

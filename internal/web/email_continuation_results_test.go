@@ -179,8 +179,7 @@ func (c *continuation) otherRun() string {
 // capRuns lets n runs go at once on the host.
 func (c *continuation) capRuns(n int) {
 	c.t.Helper()
-	ownerExec(c.t, c.d, `INSERT INTO host_admission_overrides(host,max_concurrent_runs) VALUES('host-1',$1)
-		ON CONFLICT(host) DO UPDATE SET max_concurrent_runs=excluded.max_concurrent_runs`, n)
+	ownerExec(c.t, c.d, `UPDATE hosts SET limits = limits || jsonb_build_object('maxConcurrentRuns', $1::int) WHERE name = 'host-1'`, n)
 }
 
 // report has the host report agents, and no other, as live: archived ones are not among them.
@@ -295,7 +294,7 @@ func (c *continuation) decisionStands(status string) {
 	if err != nil || !target.NeedsOwner {
 		c.t.Fatalf("the question is not the owner's: %+v %v", target, err)
 	}
-	c.count(1, `SELECT count(*) FROM workflow_run_secrets WHERE run_id=$1 AND status='pending' AND NOT inferred`)
+	c.count(1, `SELECT count(*) FROM run_secrets WHERE run_id=$1 AND status='pending' AND NOT inferred`)
 	c.count(0, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id=$1`)
 }
 

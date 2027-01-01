@@ -7,7 +7,7 @@ import (
 )
 
 // A host mints a run credential only for a container started from a published runtime image
-// (runtime_images): an unpublished, malformed or missing image_digest is refused (403) before any
+// (images of kind runtime): an unpublished, malformed or missing image_digest is refused (403) before any
 // credential exists.
 func TestMintRunCredentialRequiresAPublishedImage(t *testing.T) {
 	t.Parallel()

@@ -155,7 +155,7 @@ func (a *app) createBox(w http.ResponseWriter, r *http.Request, actor box.Actor,
 			return
 		}
 	}
-	if err := a.cfg.DB.QueryRow(ctx, "SELECT image_ref FROM runtime_images WHERE platform='linux/amd64' ORDER BY published_at DESC,digest LIMIT 1").Scan(&spec.Image); err != nil {
+	if err := a.cfg.DB.QueryRow(ctx, "SELECT ref FROM images WHERE kind = 'runtime' ORDER BY published_at DESC, id LIMIT 1").Scan(&spec.Image); err != nil {
 		workflowMessage(w, 409, "no runtime image available")
 		return
 	}

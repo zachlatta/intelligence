@@ -36,7 +36,7 @@ func (s *waitingCardSeeder) checkSignoff(t *testing.T, sessionID, kind, action, 
 	id := s.Signoff(t, kind).ID
 	inferred := mode == "inferred" || mode == "blank"
 	if mode != "plain" {
-		needsExec(t, s.DB, `INSERT INTO workflow_run_secrets (account_id,run_id,ask_event_id,name,inferred)
+		needsExec(t, s.DB, `INSERT INTO run_secrets (account_id,run_id,ask_event_id,name,inferred)
 			SELECT account_id,run_id,id,'Example Portal',$2 FROM workflow_run_events WHERE run_id=$1 AND kind='ask'`, id, inferred)
 	}
 	page, form := s.reviewPanel(t, "signoffs", id)
@@ -87,7 +87,7 @@ func (s *waitingCardSeeder) checkSignoff(t *testing.T, sessionID, kind, action, 
 		if filled {
 			status = "stored"
 		}
-		if got := s.SQL(t, "SELECT status FROM workflow_run_secrets WHERE run_id=$1", id); got != status {
+		if got := s.SQL(t, "SELECT status FROM run_secrets WHERE run_id=$1", id); got != status {
 			t.Errorf("secret = %s, want %s", got, status)
 		}
 	}
@@ -97,7 +97,7 @@ func TestBotsSignoffProtectsAccountPassword(t *testing.T) {
 	t.Parallel()
 	s := waitingCardServer(t)
 	id := s.Signoff(t, "required").ID
-	slot := s.ScanID(t, `INSERT INTO workflow_run_secrets (account_id,run_id,ask_event_id,name)
+	slot := s.ScanID(t, `INSERT INTO run_secrets (account_id,run_id,ask_event_id,name)
   SELECT account_id,run_id,id,'Example Portal' FROM workflow_run_events WHERE run_id=$1 AND kind='ask' RETURNING id::text`, id)
 	page, form := s.reviewPanel(t, "signoffs", id)
 	for _, action := range []string{"approve", "reply"} {
@@ -112,7 +112,7 @@ func TestBotsSignoffProtectsAccountPassword(t *testing.T) {
 				if code != 303 || q.Get("err") != "password_as_secret" {
 					t.Fatalf("%s %s: %d %s", action, field, code, q.Get("err"))
 				}
-				if signoffEvents(t, s.Handler, id) != "ask" || s.SQL(t, "SELECT status FROM workflow_run_secrets WHERE id=$1", slot) != "pending" {
+				if signoffEvents(t, s.Handler, id) != "ask" || s.SQL(t, "SELECT status FROM run_secrets WHERE id=$1", slot) != "pending" {
 					t.Fatal("expected pending ask and slot")
 				}
 				html, _ := signoffPanel(t, s.Handler, page+"&err=password_as_secret", s.proofCookie(t))

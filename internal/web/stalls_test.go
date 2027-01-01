@@ -258,7 +258,7 @@ func checkUnsafeContinuations(t *testing.T, f *stallFixture, status string) {
 					t.Fatal(err)
 				}
 			case "draining":
-				if _, err := d.Owner.Exec(t.Context(), "UPDATE hosts SET ephemeral=true,draining=true WHERE name='host-1'"); err != nil {
+				if _, err := d.Owner.Exec(t.Context(), "UPDATE hosts SET ephemeral=true,lifecycle='draining' WHERE name='host-1'"); err != nil {
 					t.Fatal(err)
 				}
 			case "waiting", "parked_signoff", "queued", "canceled":

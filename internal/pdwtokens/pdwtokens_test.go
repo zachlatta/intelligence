@@ -237,8 +237,8 @@ func (f *fixture) leaseHost(t *testing.T, host, kind string, pdw bool) {
 
 func (f *fixture) rows(t *testing.T) []string {
 	t.Helper()
-	rows, err := f.reader.Query(t.Context(), `SELECT token_id || ' ' || coalesce(revoke_reason, '') || ' ' || (remote_revoked_at IS NOT NULL)::text
-		FROM host_pdw_tokens ORDER BY issued_at, token_id`)
+	rows, err := f.reader.Query(t.Context(), `SELECT state->>'token_id' || ' ' || revoke_reason || ' ' || (state ? 'remote_revoked_at')::text
+		FROM credentials WHERE kind = 'host_pdw' ORDER BY created_at, state->>'token_id'`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestDeliverMintsOnceAndSeals(t *testing.T) {
 	}
 	var sealed []byte
 	var syncs int
-	if err := f.reader.QueryRow(ctx, `SELECT sealed, syncs FROM host_pdw_tokens WHERE host = 'devbox-1'`).Scan(&sealed, &syncs); err != nil {
+	if err := f.reader.QueryRow(ctx, `SELECT sealed, (state->>'syncs')::int FROM credentials WHERE host = 'devbox-1'`).Scan(&sealed, &syncs); err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(sealed, []byte(d.Token)) || bytes.Contains(sealed, []byte("secret")) || syncs != 2 {
@@ -358,7 +358,7 @@ func TestTeardownRevokes(t *testing.T) {
 		t.Fatal("a failed revoke was not reported")
 	}
 	var remoteErr string
-	if err := f.reader.QueryRow(ctx, `SELECT remote_error FROM host_pdw_tokens`).Scan(&remoteErr); err != nil || remoteErr == "" || strings.Contains(remoteErr, issuerToken) {
+	if err := f.reader.QueryRow(ctx, `SELECT state->>'remote_error' FROM credentials`).Scan(&remoteErr); err != nil || remoteErr == "" || strings.Contains(remoteErr, issuerToken) {
 		t.Fatalf("remote_error %q %v", remoteErr, err)
 	}
 	f.pdw.mu.Lock()
@@ -470,7 +470,7 @@ func TestAccessFollowsTheToken(t *testing.T) {
 		t.Fatalf("the live key opened %q", got)
 	}
 	var used bool
-	if err := f.reader.QueryRow(ctx, `SELECT last_used_at = $1 FROM host_pdw_tokens`, f.clock.Now()).Scan(&used); err != nil || !used {
+	if err := f.reader.QueryRow(ctx, `SELECT last_used_at = $1 FROM credentials`, f.clock.Now()).Scan(&used); err != nil || !used {
 		t.Fatalf("its use was not recorded (%v)", err)
 	}
 	f.clock.add(31 * time.Minute)

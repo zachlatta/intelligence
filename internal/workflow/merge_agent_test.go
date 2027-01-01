@@ -462,7 +462,7 @@ func (g *mergeRig) approveForPush(runID, sha string) {
 	g.exec(`UPDATE workflow_runs SET status = 'running', step = 3 WHERE id = $1`, runID)
 	g.exec(`INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, sha, created_at, decided_at) VALUES (1, $1, 2, 'risk', 'auto', $2, $3, $3)`, runID, sha, g.now)
 	g.exec(`INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, agent_id) VALUES (1, $1, 1, $2, 'review', 'review', 'pass', 'fresh-reviewer')`, runID, sha)
-	cmd := g.one(`INSERT INTO commands (host, kind, args, status, created_at, expires_at, finished_at) VALUES ('worker-a', $1, jsonb_build_object('runId', $2::text, 'sha', $3::text), 'succeeded', $4, $5, $4) RETURNING id::text`,
+	cmd := g.one(`INSERT INTO commands (host, kind, run_id, args, status, created_at, expires_at, finished_at) VALUES ('worker-a', $1, $2::text::uuid, jsonb_build_object('runId', $2::text, 'sha', $3::text), 'succeeded', $4, $5, $4) RETURNING id::text`,
 		hostclient.RunContainerGateKind, runID, sha, g.now, g.now.Add(time.Hour))
 	g.exec(`INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, command_id) VALUES (1, $1, 1, $2, 'check', 'test', 'pass', $3)`, runID, sha, cmd)
 }

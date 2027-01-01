@@ -225,7 +225,7 @@ func TestACarriedMessageThatLooksLikeASecretIsStoredAsOne(t *testing.T) {
 			if err != nil || got.Value != text {
 				t.Errorf("the agent at home fetches %q, %v, want the whole message", got.Value, err)
 			}
-			by := r.str(`SELECT s.stored_by FROM workflow_run_secrets s WHERE s.run_id = $1`, r.run)
+			by := r.str(`SELECT s.created_by FROM run_secrets s WHERE s.run_id = $1`, r.run)
 			owner := r.str(`SELECT username FROM accounts WHERE id = $1`, r.accountID)
 			if (by == owner) != (tc.caller == "browser") {
 				t.Errorf("the secret is stored by %q", by)

@@ -136,7 +136,7 @@ func TestBotsQuestionAnswers(t *testing.T) {
 			t.Fatalf("answer = %d %v", code, q)
 		}
 		s.answered(t, run, ask, `Stored 1 secret(s) in Intelligence: "Garden portal"`)
-		if got := s.SQL(t, "SELECT status FROM workflow_run_secrets WHERE run_id=$1", run); got != "stored" {
+		if got := s.SQL(t, "SELECT status FROM run_secrets WHERE run_id=$1", run); got != "stored" {
 			t.Errorf("secret = %s", got)
 		}
 		after, _ := signoffPanel(t, s.Handler, page+"&compact=1&decided=reply", s.proofCookie(t))
@@ -437,7 +437,7 @@ func TestQuestionsShownWithALinkOrAhead(t *testing.T) {
 	s := waitingCardServer(t)
 	asksOnly := map[string]any{"choices": nil, "blockedBy": nil, "secrets": []map[string]string{{"name": "Garden portal"}}}
 	elsewhere := s.Question(t, asksOnly).ID
-	needsExec(t, s.DB, `UPDATE workflow_run_secrets SET ask_event_id = NULL, source = 'launch' WHERE run_id=$1`, elsewhere)
+	needsExec(t, s.DB, `UPDATE run_secrets SET ask_event_id = NULL WHERE run_id=$1`, elsewhere)
 	needsExec(t, s.DB, `INSERT INTO hosts (name, last_seen, ephemeral) VALUES ('box-1', now(), true)`)
 	onBox := func(move map[string]any) string {
 		run := s.Question(t, move).ID
@@ -477,7 +477,7 @@ func TestQuestionsShownWithALinkOrAhead(t *testing.T) {
 		if code, q := s.answer(t, run, "reply", form); code != http.StatusSeeOther || q.Get("err") != want || q.Get("decided") != "" {
 			t.Errorf("%s: answered all the same = %d %v, want err=%s", what, code, q, want)
 		}
-		if ev, st := signoffEvents(t, s.Handler, run), s.SQL(t, `SELECT string_agg(status, ',') FROM workflow_run_secrets WHERE run_id=$1`, run); ev != "ask" || st != "pending" {
+		if ev, st := signoffEvents(t, s.Handler, run), s.SQL(t, `SELECT string_agg(status, ',') FROM run_secrets WHERE run_id=$1`, run); ev != "ask" || st != "pending" {
 			t.Errorf("%s: events %s, secret %s", what, ev, st)
 		}
 	}
@@ -496,7 +496,7 @@ func TestQuestionsShownWithALinkOrAhead(t *testing.T) {
 	if code, q := s.answer(t, moved, "reply", form); code != http.StatusSeeOther || q.Get("err") != "refused" {
 		t.Errorf("a login for a run that moved to a dev box = %d %v", code, q)
 	}
-	if ev, st := signoffEvents(t, s.Handler, moved), s.SQL(t, `SELECT status FROM workflow_run_secrets WHERE run_id=$1`, moved); ev != "ask" || st != "pending" {
+	if ev, st := signoffEvents(t, s.Handler, moved), s.SQL(t, `SELECT status FROM run_secrets WHERE run_id=$1`, moved); ev != "ask" || st != "pending" {
 		t.Errorf("after it: events %s, secret %s", ev, st)
 	}
 

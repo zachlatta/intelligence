@@ -50,7 +50,7 @@ func (g *mergeRig) reviewed() (id, sha string) {
 	g.exec(`UPDATE signoff_changes SET step = 2 WHERE run_id = $1`, id)
 	g.exec(`INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, sha, created_at, decided_at) VALUES (1, $1, 2, 'risk', 'human', $2, $3, $3)`, id, sha, g.now)
 	g.exec(`INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, agent_id) VALUES (1, $1, 1, $2, 'review', 'review', 'pass', 'checker')`, id, sha)
-	cmd := g.one(`INSERT INTO commands (host, kind, args, status, created_at, expires_at, finished_at) VALUES ('worker-a', $1, jsonb_build_object('runId', $2::text, 'sha', $3::text), 'succeeded', $4, $5, $4) RETURNING id::text`,
+	cmd := g.one(`INSERT INTO commands (host, kind, run_id, args, status, created_at, expires_at, finished_at) VALUES ('worker-a', $1, $2::text::uuid, jsonb_build_object('runId', $2::text, 'sha', $3::text), 'succeeded', $4, $5, $4) RETURNING id::text`,
 		hostclient.RunContainerGateKind, id, sha, g.now, g.now.Add(time.Hour))
 	g.exec(`INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, command_id) VALUES (1, $1, 1, $2, 'check', 'test', 'pass', $3)`, id, sha, cmd)
 	return id, sha
@@ -305,7 +305,7 @@ func TestALongCheckStillMergesOnceAfterItsRunEnded(t *testing.T) {
 	events := g.one(`SELECT count(*)::text FROM workflow_run_events WHERE run_id = $1`, run)
 	for range 14 { // 70 minutes of checks, with every sweep and watchdog there is
 		g.now = g.now.Add(5 * time.Minute)
-		g.exec(`UPDATE run_containers SET running = true, cpu_rate = 0, cpu_sampled_at = $1`, g.now)
+		g.exec(`UPDATE containers SET running = true, cpu_rate = 0, cpu_sampled_at = $1`, g.now)
 		if _, err := g.e.RunCreds.Sweep(t.Context()); err != nil {
 			t.Fatal(err)
 		}

@@ -471,8 +471,10 @@ func (b *Broker) standingApproval(ctx context.Context, q querier, r resolved, p 
 
 // Capabilities are what this broker enforces beyond what every broker does, as it reports them in
 // secret_broker_status: standing_v2_read, standing read-only PDW for V2 workflows;
-// standing_v2_full, standing full access over it; audit, it records in audit from when its role may.
-var Capabilities = []string{"standing_v2_read", "standing_v2_full", "audit"}
+// standing_v2_full, standing full access over it; audit, it records in audit from when its role may;
+// role_by_column, it checks its database role column by column (db.CheckSecretBrokerRole), so it starts
+// once that role may write issued_credentials.
+var Capabilities = []string{"standing_v2_read", "standing_v2_full", "audit", "role_by_column"}
 
 // ReportStatus records, for every account with PDW in its catalog, this broker's version and
 // capabilities and that it was seen now (rewritten at most once a minute while nothing changes),

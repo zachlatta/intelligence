@@ -202,7 +202,7 @@ func (v trainEvidence) identity(ctx context.Context, tx pgx.Tx) (string, error) 
  (SELECT jsonb_agg(jsonb_build_array(to_jsonb(q),to_jsonb(i),to_jsonb(d),r.host,r.workspace_id,r.step,r.runtime,r.orchestrator_id,c.generation)
  ORDER BY i.priority_rank NULLS LAST,q.id) FROM repo_land_requests q
  JOIN workflow_runs r ON r.id=q.run_id LEFT JOIN repo_queue_items i ON i.run_id=q.run_id
- LEFT JOIN run_containers c ON c.run_id=r.id LEFT JOIN repo_deploy_verifications d ON d.land_request_id=q.id
+ LEFT JOIN containers c ON c.run_id=r.id AND c.current LEFT JOIN repo_deploy_verifications d ON d.land_request_id=q.id
  WHERE q.account_id=$1 AND q.repo=$2 AND (q.train_id=$3 OR q.run_id=$4 OR
  (q.train_id IS NULL AND q.handover IS NOT NULL AND q.status='landing' AND EXISTS
  (SELECT 1 FROM repo_merge_trains WHERE id=$3 AND release_phase IN ('assembling','checking'))))),
@@ -214,7 +214,7 @@ func (v trainEvidence) identity(ctx context.Context, tx pgx.Tx) (string, error) 
  (SELECT max(id) FROM signoff_changes WHERE run_id=r.id),
  (SELECT max(id) FROM workflow_run_events WHERE run_id=r.id AND kind IN
  ('train_paused','denied','ask','next','back','skip','done','fail','cancel','signoff_approved','signoff_auto')))
- FROM workflow_runs r LEFT JOIN run_containers c ON c.run_id=r.id WHERE r.id=$4))::text`,
+ FROM workflow_runs r LEFT JOIN containers c ON c.run_id=r.id AND c.current WHERE r.id=$4))::text`,
 		v.k.account, v.k.repo, nullUUID(v.id), nullUUID(v.member), nullUUID(v.resolving)).Scan(&data)
 	return runner.TrainDigest(data), err
 }
@@ -395,7 +395,7 @@ func (e *Engine) sampleTrain(ctx context.Context, sub trainSubject, a trainAutho
 			i := hostclient.TrainInspection{Kind: "member", RunID: id, Workspace: r.WorkspaceID}
 			if r.Runtime == RuntimeContainer {
 				i.Workspace = ""
-				if err := tx.QueryRow(work, "SELECT coalesce(max(generation),0) FROM run_containers WHERE run_id=$1", id).Scan(&i.Generation); err != nil {
+				if err := tx.QueryRow(work, "SELECT coalesce(max(generation),0) FROM containers WHERE run_id=$1 AND current", id).Scan(&i.Generation); err != nil {
 					return err
 				}
 			}

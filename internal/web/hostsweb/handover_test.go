@@ -30,13 +30,13 @@ func newHandoverRig(t *testing.T) *handoverRig {
 	r := &handoverRig{moveRig: &moveRig{t: t, d: dbtest.New(t), repo: "/w/app"}}
 	r.h = newServer(t, r.d, r.d.Owner, "v", func(c *Config) { c.SecretBox = testSecretBox(t) })
 	for _, host := range []string{moveBox, moveHome, elsewhere} {
-		r.exec(`INSERT INTO hosts (name, last_seen, run_handovers, projects) VALUES ($1, now(), true, '[{"directory":"/w/app","name":"app","kind":"git"}]')
-			ON CONFLICT (name) DO UPDATE SET run_handovers = true, projects = excluded.projects`, host)
+		r.exec(`INSERT INTO hosts (name, last_seen, features, projects) VALUES ($1, now(), '{run_handovers}', '[{"directory":"/w/app","name":"app","kind":"git"}]')
+			ON CONFLICT (name) DO UPDATE SET features = excluded.features, projects = excluded.projects`, host)
 		keyOf(t, r.h, host)
 	}
 	r.onBox(time.Now())
-	r.command = r.str(`WITH c AS (INSERT INTO commands (host, kind, args, created_at, expires_at)
-		VALUES ($1, $2, jsonb_build_object('runId', $3::text, 'workspaceId', 'ws-box', 'branch', $4::text), now(), now() + interval '1 minute') RETURNING id) SELECT id FROM c`,
+	r.command = r.str(`WITH c AS (INSERT INTO commands (host, kind, run_id, args, created_at, expires_at)
+		VALUES ($1, $2, $3::text::uuid, jsonb_build_object('runId', $3::text, 'workspaceId', 'ws-box', 'branch', $4::text), now(), now() + interval '1 minute') RETURNING id) SELECT id FROM c`,
 		moveBox, hostclient.DevboxSaveBranchKind, r.run, moveBranch)
 	return r
 }

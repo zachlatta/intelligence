@@ -57,8 +57,8 @@ func devboxRule(run string, pdw bool) string {
 // hostReadsPDW says whether host holds live read-only PDW access (internal/pdwtokens).
 func hostReadsPDW(ctx context.Context, tx pgx.Tx, host string, now time.Time) (bool, error) {
 	var ok bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_pdw_tokens
-		WHERE host = $1 AND access_hash IS NOT NULL AND revoked_at IS NULL AND expires_at > $2)`, host, now).Scan(&ok)
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM credentials
+		WHERE kind = 'host_pdw' AND host = $1 AND token_hash IS NOT NULL AND revoked_at IS NULL AND expires_at > $2)`, host, now).Scan(&ok)
 	return ok, err
 }
 

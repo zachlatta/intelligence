@@ -83,7 +83,8 @@ func TestSecretBrokerRoleWritesOnlyItsTables(t *testing.T) {
 		`UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'manual'`,
 		`UPDATE workflow_runs SET status = 'failed'`,
 		`SELECT input FROM workflow_runs`,
-		`SELECT count(*) FROM workflow_run_secrets`,
+		`SELECT count(*) FROM run_secrets`,
+		`SELECT count(*) FROM credentials`,
 		`SELECT count(*) FROM broker_provider_logins`,
 		`INSERT INTO hosts (name, last_seen) VALUES ('evil', now())`,
 	}
@@ -119,6 +120,73 @@ func TestCheckSecretBrokerRoleRefusesPowerfulRoles(t *testing.T) {
 	})
 	if err := db.CheckSecretBrokerRole(ctx, b); err == nil || !strings.Contains(err.Error(), "hosts") {
 		t.Fatalf("broker role that can write hosts: %v", err)
+	}
+}
+
+// The check knows each column the role may fill or change, by table. One more, on a table it writes or on any other, is refused.
+func TestCheckSecretBrokerRoleReadsEachColumn(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	b := brokerPool(t, d)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := d.Owner.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for _, c := range []struct{ privilege, table, want string }{
+		{"UPDATE (expires_at)", "derived_credentials", "it can change derived_credentials.expires_at"},
+		{"INSERT (revoked_at)", "derived_credentials", "it can insert derived_credentials.revoked_at"},
+		{"UPDATE (status)", "secret_approvals", "it can change secret_approvals.status"},
+		{"INSERT (decided_by)", "secret_approvals", "it can insert secret_approvals.decided_by"},
+		{"UPDATE (revoked_at)", "secret_grants", "it can change secret_grants.revoked_at"},
+		{"UPDATE (detail)", "secret_events", "it can change secret_events.detail"},
+		{"DELETE", "secret_events", "it can delete from secret_events"},
+		{"INSERT (kind)", "credentials", "it can insert credentials.kind"},
+		{"INSERT (account_id)", "run_credentials", "it can insert run_credentials.account_id"},
+		{"UPDATE (status)", "secret_approval_status", "it can change secret_approval_status.status"},
+	} {
+		exec("GRANT " + c.privilege + " ON " + c.table + " TO intelligence_secret_broker")
+		if err := db.CheckSecretBrokerRole(ctx, b); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("a role with %s on %s: %v, want %q", c.privilege, c.table, err, c.want)
+		}
+		exec("REVOKE " + c.privilege + " ON " + c.table + " FROM intelligence_secret_broker")
+		if err := db.CheckSecretBrokerRole(ctx, b); err != nil {
+			t.Fatalf("after %s on %s is taken back: %v", c.privilege, c.table, err)
+		}
+	}
+
+	// The table that what the broker mints moves to: it may make and end a row, and not make one last longer.
+	exec(`CREATE TABLE issued_credentials (id uuid, account_id bigint, kind text, parent_id uuid, turn_id uuid, host text, upstream_id text, delivery text,
+		sealed bytea, created_at timestamptz, expires_at timestamptz, last_used_at timestamptz, revoked_at timestamptz, revoke_result text, state jsonb)`)
+	exec(`GRANT INSERT (id, account_id, kind, parent_id, turn_id, host, upstream_id, delivery, sealed, created_at, expires_at, state),
+		UPDATE (sealed, last_used_at, revoked_at, revoke_result) ON issued_credentials TO intelligence_secret_broker`)
+	if err := db.CheckSecretBrokerRole(ctx, b); err != nil {
+		t.Errorf("a role that mints in issued_credentials: %v", err)
+	}
+	exec("GRANT UPDATE (expires_at) ON issued_credentials TO intelligence_secret_broker")
+	if err := db.CheckSecretBrokerRole(ctx, b); err == nil || !strings.Contains(err.Error(), "it can change issued_credentials.expires_at") {
+		t.Errorf("a role that can make an issued credential last longer: %v", err)
+	}
+}
+
+// Every right to write is given by column. So a column that a migration adds to any table is not the role's to write, and the running broker starts again.
+func TestANewColumnIsNotTheSecretBrokersToWrite(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	b := brokerPool(t, d)
+	tables := query[string](t, d.Owner, `SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')
+		AND has_any_column_privilege('intelligence_secret_broker', oid, 'INSERT, UPDATE') AND relname <> 'secret_events' ORDER BY 1`) // that one goes, and gets no column
+	if len(tables) < 6 {
+		t.Fatalf("the broker writes only %v", tables)
+	}
+	for _, name := range tables {
+		if _, err := d.Owner.Exec(ctx, "ALTER TABLE "+name+" ADD COLUMN later text"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CheckSecretBrokerRole(ctx, b); err != nil {
+			t.Errorf("after a column was added to %s: %v", name, err)
+		}
 	}
 }
 

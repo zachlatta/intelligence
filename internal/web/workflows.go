@@ -866,7 +866,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
 	w.deleted_at IS NOT NULL, r.start_retries, r.start_retry_at,
 	COALESCE((SELECT online FROM host_status WHERE name=r.host),false),
 	COALESCE((SELECT online AND connected FROM host_status WHERE name=r.host),false),
-	COALESCE((SELECT start_retry_keys FROM hosts WHERE name=r.host),false), r.queue_reason, coalesce(q.position, 0), r.estimated_memory_bytes,
+	COALESCE((SELECT 'start_retry_keys' = ANY (features) FROM hosts WHERE name=r.host),false), r.queue_reason, coalesce(q.position, 0), r.estimated_memory_bytes,
 	r.project_selected, r.queued_at_creation, r.requested_at, r.answer_expected,
  st.answered_at, coalesce(st.answered_via::text, ''), coalesce(st.resolution, ''), coalesce(st.steered_to::text, ''), coalesce(st.reason, ''), coalesce(st.steer_live, false),
  (SELECT min(sent_at) FROM workflow_run_answers WHERE run_id=r.id AND NOT checked),
@@ -887,7 +887,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  CROSS JOIN LATERAL (SELECT * FROM workflow_run_activity a WHERE a.run_id = r.id OFFSET 0) activity
 	LEFT JOIN workflow_run_assigned_queue q ON q.run_id = r.id
 	LEFT JOIN LATERAL (SELECT * FROM workflow_run_answer_status s WHERE s.id = r.id OFFSET 0) st ON true
-	LEFT JOIN workflow_api_keys ak ON ak.id = r.api_key_id
+	LEFT JOIN credentials ak ON ak.id = r.api_key_id
 	LEFT JOIN workflow_schedules sched ON sched.id = r.schedule_id ` + waitedRunJoin
 
 // newestRunRows is runRowSelect for one page of the runs matching where (over r, workflow_runs, and w,
@@ -1801,7 +1801,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
             LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
             LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
             LEFT JOIN commands c ON c.id=i.command_id
-            LEFT JOIN workflow_api_keys ek ON ek.id=e.api_key_id
+            LEFT JOIN credentials ek ON ek.id=e.api_key_id
             WHERE e.run_id=$1 AND e.id>$2 ORDER BY e.id`, runID, afterID)
 	if err != nil {
 		return nil, err
@@ -2081,10 +2081,10 @@ type runSecretView struct {
 }
 
 func readRunSecrets(ctx context.Context, p *pgxpool.Pool, runID string) ([]runSecretView, error) {
-	rows, err := p.Query(ctx, `SELECT s.id::text, s.name, s.purpose, s.username, s.status, s.source, s.stored_by, s.purge_reason, s.multiline,
+	rows, err := p.Query(ctx, `SELECT s.id::text, s.name, s.note, s.username, s.status, CASE WHEN s.ask_event_id IS NULL THEN 'launch' ELSE 'ask' END, s.created_by, s.purge_reason, s.multiline,
 		s.status = 'pending' AND s.ask_event_id = (SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'),
 		s.stored_at, s.expires_at, s.purged_at, f.last, coalesce(f.n, 0)
-		FROM workflow_run_secrets s
+		FROM run_secrets s
 		LEFT JOIN LATERAL (SELECT count(*)::int AS n, max(at) AS last FROM audit WHERE run_id = $1 AND action = 'run.secret_fetched' AND object_id = s.id::text) f ON true
 		WHERE s.run_id = $1
 		ORDER BY s.ask_event_id NULLS FIRST, s.position, s.id`, runID)

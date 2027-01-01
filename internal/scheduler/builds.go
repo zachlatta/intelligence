@@ -38,29 +38,29 @@ func SetupBuildRoom(ctx context.Context, tx pgx.Tx, runID string, size Request, 
 		return r, "", ErrBadRequest
 	}
 	var account int64
-	var name string
+	var pool, name string
 	r.CPUs, r.Mem = size.CPUs, size.Mem
 	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, '') FROM run_placements WHERE run_id = $1`, runID).
-		Scan(&account, &r.Pool, &name)
+		Scan(&account, &pool, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, "no scheduler placed its run, so nothing says what its host has", nil
 	}
 	if err != nil {
 		return r, "", err
 	}
-	if err := lockPool(ctx, tx, account, r.Pool); err != nil {
+	if err := lockPool(ctx, tx, account, pool); err != nil {
 		return r, "", err
 	}
 	var waiting bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_placements p JOIN workflow_runs w ON w.id = p.run_id
 			WHERE p.account_id = $1 AND p.pool = $2 AND p.host IS NULL AND w.status = 'queued' AND w.runtime = 'container')
-		OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.host = $3 AND w.status = 'queued')`, account, r.Pool, name).Scan(&waiting); err != nil {
+		OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.host = $3 AND w.status = 'queued')`, account, pool, name).Scan(&waiting); err != nil {
 		return r, "", err
 	}
 	if waiting {
 		return r, "a run waits for room", nil
 	}
-	hosts, err := loadHosts(ctx, tx, account, r.Pool, at)
+	hosts, err := loadHosts(ctx, tx, account, pool, at)
 	if err != nil {
 		return r, "", err
 	}
@@ -78,7 +78,6 @@ func SetupBuildRoom(ctx context.Context, tx pgx.Tx, runID string, size Request, 
 
 // BuildRoom is what the making of a saved setup takes: the default branch's setup container.
 type BuildRoom struct {
-	Pool string
 	CPUs float64
 	Mem  int64
 }
@@ -94,8 +93,8 @@ func (h *host) claim(ctx context.Context, tx pgx.Tx, need int64, at time.Time) e
 	if h.buildMem == 0 || need <= h.spareMem() {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `UPDATE saved_setup_builds SET result = 'yielded', finished_at = $2, error = 'a run needed the room'
-		WHERE host = $1 AND finished_at IS NULL`, h.name, at); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE containers SET status = 'yielded', finished_at = $2, updated_at = $2, detail = 'a run needed the room'
+		WHERE kind = 'build' AND host = $1 AND finished_at IS NULL`, h.name, at); err != nil {
 		return err
 	}
 	h.buildMem = 0 // measuredBuildMem stays: the minute was measured with it
@@ -107,10 +106,11 @@ func (h *host) claim(ctx context.Context, tx pgx.Tx, need int64, at time.Time) e
 // its container was there when the minute began. One not heard of in a minute used what it last said.
 const BuildMemorySQL = `SELECT coalesce(sum(least(b.mem, u.mem)), 0)::bigint AS total,
 			coalesce(sum(least(b.mem, u.mem)) FILTER (WHERE b.finished_at IS NULL), 0)::bigint AS running
-		FROM saved_setup_builds b CROSS JOIN LATERAL (
-			SELECT mem FROM saved_setup_build_minutes WHERE build_id = b.id AND minute <= m.minute AND minute > m.minute - interval '5 minutes'
-			ORDER BY minute DESC LIMIT 1) u
-		WHERE b.host = m.host AND (b.removed_at IS NULL OR b.removed_at > m.minute)`
+		FROM containers b CROSS JOIN LATERAL (
+			SELECT (x ->> 1)::bigint AS mem FROM jsonb_array_elements(b.state -> 'mem_minutes') x
+			WHERE (x ->> 0)::timestamptz <= m.minute AND (x ->> 0)::timestamptz > m.minute - interval '5 minutes'
+			ORDER BY (x ->> 0)::timestamptz DESC LIMIT 1) u
+		WHERE b.kind = 'build' AND b.host = m.host AND coalesce(b.removed_at, 'infinity') > m.minute`
 
 func BuildMemory(ctx context.Context, tx pgx.Tx, host string, minute time.Time) (mem int64, err error) {
 	err = tx.QueryRow(ctx, `SELECT b.total FROM (SELECT $1::text AS host, $2::timestamptz AS minute) m
@@ -121,17 +121,17 @@ func BuildMemory(ctx context.Context, tx pgx.Tx, host string, minute time.Time) 
 // YieldBuild releases room needed by an admitted V1 run. The caller holds the
 // host's queue, so it cannot wait for a transaction that may need that lock.
 func YieldBuild(ctx context.Context, tx pgx.Tx, host string, at time.Time) error {
-	_, err := tx.Exec(ctx, `UPDATE saved_setup_builds SET result = 'yielded', finished_at = $2, error = 'a run needed the room'
-		WHERE id IN (SELECT id FROM saved_setup_builds WHERE host = $1 AND finished_at IS NULL FOR NO KEY UPDATE SKIP LOCKED)`, host, at)
+	_, err := tx.Exec(ctx, `UPDATE containers SET status = 'yielded', finished_at = $2, updated_at = $2, detail = 'a run needed the room'
+		WHERE id IN (SELECT id FROM containers WHERE kind = 'build' AND host = $1 AND finished_at IS NULL FOR NO KEY UPDATE SKIP LOCKED)`, host, at)
 	return err
 }
 
 // endBuilds expires abandoned builds. Only the queues know when a run can
 // actually start and which host's memory it needs.
 func (s *Scheduler) endBuilds(ctx context.Context) error {
-	_, err := s.DB.Exec(ctx, `UPDATE saved_setup_builds SET finished_at = $1,
-			result = 'interrupted', error = 'its host did not say how it ended in time'
-		WHERE id IN (SELECT id FROM saved_setup_builds WHERE finished_at IS NULL AND expires_at <= $1
+	_, err := s.DB.Exec(ctx, `UPDATE containers SET finished_at = $1, updated_at = $1,
+			status = 'interrupted', detail = 'its host did not say how it ended in time'
+		WHERE id IN (SELECT id FROM containers WHERE kind = 'build' AND finished_at IS NULL AND expires_at <= $1
 			FOR NO KEY UPDATE SKIP LOCKED)`, s.now())
 	return err
 }

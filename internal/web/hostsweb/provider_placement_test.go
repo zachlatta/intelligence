@@ -1,6 +1,7 @@
 package hostsweb
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -179,9 +180,61 @@ func TestProviderDisabledStartErrorFailsANamedHostRunAtOnce(t *testing.T) {
 	if reason, _ := runField(t, f.h, second, "queue_reason").(string); !strings.Contains(reason, "antigravity") {
 		t.Fatalf("queue_reason = %q, want it to name antigravity", reason)
 	}
-	code, r = sqlPost(t, f.h, q(`SELECT host, provider FROM host_provider_refusals`))
+	code, r = sqlPost(t, f.h, q(`SELECT name, jsonb_object_keys(state->'provider_refusals') FROM hosts`))
 	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != "host-a" || r.Rows[0][1] != "antigravity" {
-		t.Fatalf("host_provider_refusals = %+v", r)
+		t.Fatalf("provider_refusals = %+v", r)
+	}
+}
+
+// A host's report holds the host's row and then locks its open runs. A refused provider is kept on that row too, so the
+// start that it fails takes them in the same order: the two wait for each other, and neither is undone.
+func TestProviderRefusalWaitsForAReportWithoutTheRun(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFleet(t, map[string][]hostclient.Provider{"host-a": withAntigravity})
+	f.load(t, "host-a", 1, 0.05)
+	run := startRun(t, f.h, f.wf, "Fix the login page")
+	b := f.streams["host-a"]
+	start := b.Command()
+
+	report, err := f.d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = report.Rollback(context.Background()) }()
+	if _, err := report.Exec(t.Context(), `SELECT 1 FROM hosts WHERE name = 'host-a' FOR NO KEY UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	refused := make(chan hostclient.Frame, 1)
+	go func() {
+		refused <- b.Call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: start.ID, Status: hostclient.CommandFailed, Error: providerDisabled}})
+	}()
+	waits := `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM hosts WHERE name = $1 FOR NO KEY UPDATE%'`
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var n int
+		if err := f.d.Owner.QueryRow(t.Context(), waits).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the failed start does not wait for the report")
+		}
+	}
+	if _, err := report.Exec(t.Context(), `SET LOCAL lock_timeout = '5s'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := report.Exec(t.Context(), `SELECT 1 FROM workflow_runs WHERE host = 'host-a' AND finished_at IS NULL FOR KEY SHARE`); err != nil {
+		t.Fatalf("the report could not lock the run: %v", err)
+	}
+	if err := report.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if ack := <-refused; ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	if s := runField(t, f.h, run, "status"); s != "failed" {
+		t.Errorf("run = %v, want failed", s)
 	}
 }
 

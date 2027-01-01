@@ -82,7 +82,7 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the secret catalog's names: an ask's or launch secret's, a slot's (above), a broker entry's
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_run_secrets (run_id, account_id, name, source) VALUES ($1, $2, 'billing/API_KEY', 'launch')`,
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO run_secrets (run_id, account_id, name) VALUES ($1, $2, 'billing/API_KEY')`,
 		recent, h.Fixture.Account.ID); err != nil {
 		t.Fatal(err)
 	}

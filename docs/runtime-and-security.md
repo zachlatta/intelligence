@@ -113,7 +113,7 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   half its idle timeout (or TTL) has passed and revokes the old one in PDW five minutes later; when
   PDW cannot mint, the host keeps the one it holds, and one PDW refuses is replaced on the next sync.
   Teardown (with the leases) or leaving the broker ends the key at once, a just-replaced one too, and
-  the token in PDW within a minute. `host_pdw_tokens` has each token's id, end, last use and revoke.
+  the token in PDW within a minute. `credentials` (kind `host_pdw`) has each token's id, end, last use and revoke.
   This key cannot sign session uploads: with `DEVBOXES_PDW_INGEST_SECRET`, burst devboxes, and no
   other host, also get an upload-only key in the same sync, as `pdw-ingest.env`
   (`deploy/devbox/README.md`, Session uploads), and those uploads go to PDW directly.
@@ -229,7 +229,8 @@ the server three ways:
   (never a gateway token), `secret_*` tables and, once it is given that right, `secret.*` rows of `audit`, column by column: it can ask for an approval and
   mark one used, never decide one, and it cannot write `secret_grants` or `secret_catalog` at all.
   The broker refuses to start as any other role (`db.CheckSecretBrokerRole`: a superuser, a role
-  that can create roles or bypass row-level security, or one that can write any other table).
+  that can create roles or bypass row-level security, or one that can delete rows or write any other
+  column).
 - **Its own key.** `BROKER_SEALING_KEY` seals its upstream roots (`secret_broker_roots`, bound to
   account and name; `put-root` reads one on stdin). It refuses to start with
   `INTELLIGENCE_SECRETS_KEY` in its environment, so neither process holds the other's key.
@@ -537,7 +538,8 @@ moved grant as live, so runs keep their per-run approval (it fails closed); one 
 access gives read, and so does a new one before the migration, or to a run that a server which
 predates full access admitted (it records no `admitted_access`). Each broker that knows them
 writes its version and capabilities (`standing_v2_read`, `standing_v2_full`) to
-`secret_broker_status` every minute for each account with PDW; PDW settings says each is enforced
+`secret_broker_status` every minute for each account with PDW (`role_by_column` there says it checks
+its database role by column, `deploy/secret-broker/README.md`); PDW settings says each is enforced
 only when a broker that knows it reported in the last 5 minutes, and otherwise that it is saved but
 not confirmed. Deploy order: the server (which applies the migration) first, then the broker; the
 gateway is unchanged. Nothing turns on with an upgrade: each is off until the owner confirms it.
@@ -965,8 +967,10 @@ each CLI behaves behind it.
 - **Run activity.** Each gateway process also counts every V2 run's requests in flight (provider
   streams, WebSocket sessions, secret-route calls) and the last time the run started or finished
   one or moved bytes through a CONNECT tunnel (an intercepted one counts by its requests), and writes
-  `gateway_run_activity` every 30 seconds (`RunActivity`): the stall watchdog's gateway signal (Run
-  container liveness (V2)). Calls refused over the token cap are left out.
+  both to the run's container every 30 seconds (`RunActivity`; `containers.gateway_open_at` and
+  `gateway_called_at`): the stall watchdog's gateway signal (Run container liveness (V2)). It waits for no other
+  transaction: a container that one holds is written 30 seconds later. Calls refused over the token cap are left out.
+  A gateway from before these two columns writes `gateway_run_activity`, and the watchdog reads both.
 - **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
   gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
   Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,
@@ -1326,7 +1330,7 @@ each CLI behaves behind it.
   | --- | --- | --- |
   | A bot's warm session on a Paseo host (chat, goal, a routine that shares it) | `1h` | the host's launch (`hostclient.botAgentEnv`) |
   | A container bot's turn whose session its host may keep for the next one | `1h` | the same, and the container's Paseo daemon for a session gone on with |
-  | A bot's isolated turn (`isolated_session`), and any container turn on a host that keeps no sessions (`hosts.bot_sessions`) | `5m` | the same |
+  | A bot's isolated turn (`isolated_session`), and any container turn on a host that keeps no sessions (`bot_sessions` in `hosts.features`) | `5m` | the same |
   | The orchestrator of a one-step workflow started automatically by a schedule (V1 or V2) | `5m` | the host's launch (`hostclient.createAgent`) |
   | All other run orchestrators, including a schedule's **Run now** | `1h` | the same |
   | A run's project finder, an answer to a proposal question | `5m` | the same |
@@ -1583,8 +1587,8 @@ section above describes; and it trusts the gateway's interception CA. `deploy/ru
 builds it, runs the devbox secret scan on it, and captures its **provider model catalog** by
 running its own Paseo daemon with no login and no network. With `RUNTIME_PUSH=1` it pushes it to a
 private GHCR package (`ghcr.io/zachlatta/intelligence-runtime`), and `intelligence runtime-image
-publish` records it in `runtime_images` by registry digest, with its pins, the CA's sha256 and the
-catalog in the `hosts.providers` shape, so a run's models are a property of its image rather
+publish` records it in `images` (`kind = 'runtime'`, by registry digest) with its manifest: its pins, the CA's
+sha256 and the catalog in the `hosts.providers` shape, so a run's models are a property of its image rather
 than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
 from its backend, so it is recorded unavailable. A host with `HOST_RUNNER=on` runs it as a run
 container (Run containers (V2)), from the newest published image; V1 hosts and devboxes
@@ -1665,8 +1669,8 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   queues a checkpoint at every `next`, `back` and `skip` of a container run (for the step it
   leaves), and when the run ends (succeeded, failed or canceled) a `run_container_remove` with
   `collect` in place of V1's workspace archive. When a container host is lost and its run moves to
-  another host or ends terminally, the scheduler records each potentially surviving generation in
-  `run_container_cleanups` (readable via `/api/sql`, RLS-scoped per account) without touching the
+  another host or ends terminally, the scheduler arms a cleanup of each potentially surviving generation
+  (`containers.cleanup_status`, `cleanup`) without touching the
   first pinned retry or its surviving checkout. When the lost host reconnects (including while
   draining or after a restart or prolonged absence), the scheduler dispatches a strictly scoped
   `run_container_remove` (`containerId`, `generation`, `abandoned: true`) that legacy clients
@@ -1723,7 +1727,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   killed, as when the container runs out of memory, the daemon and every agent end with it. The agents are kept in the
   daemon's folder, so the next message to one has it go on. At most five times an hour; after that the container is left
   as it is, and the run stalls. `io/status.json` counts it (`daemon_restarts`, `daemon_gone`), the host's minute sample passes that on,
-  and the server records each as a `container` event of the run and tells its orchestrator at once (`run_containers.daemon_restarts`).
+  and the server records each as a `container` event of the run and tells its orchestrator at once (`daemon_restarts` in `containers.state`).
   On SIGTERM it stops the daemon and writes its last checkpoint to `io/collect`.
 - **Paseo.** The host dials each run's daemon over its socket (`paseo.Target.Socket`), one
   connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own. It dials
@@ -1749,7 +1753,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   turn gets them the same way. The field goes only to a host whose client is the server's version
   (`hosts.client_version`): an older one refuses a field it does not know, so its containers have the
   image's models alone until it updates (always, with `HOST_AUTOUPDATE=off` on another version). With
-  no such models, no field and no config is written. `runtime_images.catalog` stays what the image
+  no such models, no field and no config is written. The catalog in `images.manifest` stays what the image
   itself listed when it was built; nothing refuses a run for a model missing from it.
 - **Tools and PDW.** With `HOST_RUNNER_TOOLS_DIR`, the host's tools directory is mounted read-only
   at `/opt/intelligence/tools` (its `bin/` is on the image's `PATH`): tools the image does not bake,
@@ -1869,7 +1873,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
     and the API say what is missing. An entry over 8 MiB is replaced by a note.
   - *When there is nothing.* The run page says why: the host's client is too old
     (`hosts.run_transcripts_since`), the host is away, the container cannot be read
-    (`run_containers.transcripts_unread_since`), or the run ended before its host could send them.
+    (`transcripts_unread_since` in `containers.state`), or the run ended before its host could send them.
     Runs from before are not backfilled.
 - **Agent session files.** The run's agents write their CLI sessions in the container's `HOME`
   (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`, agy's
@@ -1988,11 +1992,11 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   as they are, but only when pointed at this root instead of the host's own; reading both needs a
   second root in PDW (a separate change), whose session id should be the UUID read from the
   directory's name, with the run kept apart.
-- **State.** `run_containers` (each run's current container: host, container, generation, image,
-  phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
-  /api/v2/runs/{id}/container`, refused from an older generation), `run_container_cleanups` (each
-  container left on a lost host: its cleanup's status, attempts, last error and the work it
-  preserved), `run_artifacts` (each
+- **State.** `containers` with `kind` `run` (one row for each generation, and `current` is the one the run has now:
+  host, container, generation, image, `status` (its phase), `commit_sha` (its checkout's HEAD), the checkpoint it
+  restored; of one left on a lost host also its cleanup: `cleanup_status`, and in `cleanup` the attempts, the
+  last error and the work it preserved), `run_container_events` (every phase reported, `POST
+  /api/v2/runs/{id}/container`, refused from an older generation), `run_artifacts` (each
   checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days) and
   `run_agent_transcripts` (above). A host client that restarts picks its running run containers up
   again from `run.json` in each run's directory, and goes on with a start whose environment was being
@@ -2318,7 +2322,7 @@ and try again. It exits 0 for a pass, 1 for a failure and 3 when the commit coul
 - **Nothing to steal.** For its whole life the try's container holds no provider login, PDW access,
   GitHub login, secret, agent socket or run credential, and nothing of the run's home, work or io
   directories: only the commit, and the `egress` token a setup has (No login during setup, below). It has
-  an id of its own (`run_environment_tries.id`), and by it its own fenced network and services, which
+  an id of its own (`containers.id`), and by it its own fenced network and services, which
   reach neither the run's nor any other's.
 - **Removed on every path.** The host records the try in the run's directory before it makes
   anything, and removes its container, services, network and files when it passes, fails or reaches
@@ -2333,8 +2337,8 @@ and try again. It exits 0 for a pass, 1 for a failure and 3 when the commit coul
 - **The record.** The host, not the agent, tells the server how a try ended, with its host key and the
   run credential, which no container holds (`POST /api/v2/runs/{id}/environment/tries`, then
   `.../tries/{try}/finish`). A pass needs the host's own proof (below), so a setup cannot declare one.
-  `run_environment_tries` has the run, commit, `fingerprint` (the file's SHA-256), `result`
-  (`running`, `passed`, `failed`, `error`, `interrupted`), `error`, times and `phases`, and the run's
+  Its row in `containers` (`kind` `try`) has the run, commit, `fingerprint` (the file's SHA-256), `status`
+  (`running`, `passed`, `failed`, `error`, `interrupted`), its error in `detail`, times and `phases`, and the run's
   page shows the newest five. A file that does not parse is refused before anything starts and
   records nothing.
 - **Landing a changed file.** A V2 run lands a commit that changes `.intelligence/environment.yaml` only
@@ -2348,8 +2352,8 @@ and try again. It exits 0 for a pass, 1 for a failure and 3 when the commit coul
 
 ```sql
 -- the tries of a run
-SELECT started_at, left(commit_sha, 12) AS commit, result, finished_at - started_at AS took, error
-FROM run_environment_tries WHERE run_id = '<run id>' ORDER BY started_at;
+SELECT created_at, left(commit_sha, 12) AS commit, status, finished_at - created_at AS took, detail AS error
+FROM containers WHERE run_id = '<run id>' AND kind = 'try' ORDER BY created_at;
 ```
 
 **A bad file on the base branch** stops every new V2 run of the repository from starting, and the run's
@@ -2393,7 +2397,7 @@ a repository's first file, and one its checks need, can leave the build step and
   does it start from one: it gets no saved setup, and the host makes one only of the default branch's commit
   (Saved setups (V2), below), so of this file only once it has landed.
 - **Room and record.** It takes the run's one place for a try, books the same memory, and is a row of
-  `run_environment_tries` with `purpose` `gate` or `land` (an agent's own is `try`, the only kind that counts
+  `containers` with `kind` `gate` or `land` (an agent's own is `try`, the only kind that counts
   as a passed try). Its `passed` says that the environment started and the checks ran; how they went is in
   `gate_attestations` and `repo_land_requests`.
 - **At the sign-off.** A person sees all of the change before they can approve it, on the run's page and the
@@ -2516,7 +2520,7 @@ container changes it. Setup does not run on a scratch checkout. The services' na
 **State.** `run_environments`: each run's pinned file (`source`, `commit_sha`, the parsed
 `definition`, `not_applied`, `services_mem`; `found` false for a repository without one). A run's
 page shows its environment, how long each part took and what is not applied yet.
-`run_environment_tries`: each try of a run's (Trying a file, above). `workflow_runs.without_environment`:
+`containers` with `kind` `try`: each try of a run's (Trying a file, above). `workflow_runs.without_environment`:
 the run was started without its environment.
 
 **Docker tests.** `go test -run TestDocker ./internal/runner` runs a real Postgres as a service does.
@@ -2662,7 +2666,7 @@ makes one beside it:
   sixteenth of a run's CPU weight, but what CPU it uses counts in the host's load, by which V1 runs queue.
 - **What it uses is given back.** A host's newest minute (`host_minutes`) was measured with it. So its host says every
   5 seconds what memory its container and services hold that the kernel cannot take back, and the server
-  keeps the most of each minute (`saved_setup_build_minutes`). A run is given that minute's, and never more than was
+  keeps the most of each minute (`mem_minutes` in `containers.state`). A run is given that minute's, and never more than was
   booked, from the first minute it was there to the last, also once it is over: until a minute that began after its
   container was removed (`removed_at`). While its host has said nothing, nothing is given.
 - **When it has to wait.** If there is no room, another setup is being made or a run takes the room,
@@ -2693,9 +2697,9 @@ a set-id bit or a `.git` ends it, and the setup goes from nothing. No file is wr
 **State.** The `setup` phase in `run_container_events` says where the setup started: `setup from the saved copy:
 1830 MB, made at 2026-01-02T03:04:05Z from 0123456789ab`, or `setup from nothing: no saved setup yet for this
 file, run image and inputs` with the reason. The run's page says it under Environment. A start on a host with
-the setting off says nothing. `saved_setup_builds` has each making: host, repository, commit, `result`
-(`running`, `saved`, `failed`, `error`, `interrupted`, `yielded`), `error`, `bytes`, times and `phases`, and
-`saved_setup_build_minutes` the memory it used.
+the setting off says nothing. `containers` with `kind` `build` has each making: host, repository, commit, `status`
+(`running`, `saved`, `failed`, `error`, `interrupted`, `yielded`), its error in `detail`, `bytes`, times and `phases`,
+and the memory it used (`mem_minutes` in `state`).
 
 The Environment section of the run's page also shows the latest reason the host could not make a
 saved setup. Read it with `SELECT run_id, setup_build_reason FROM run_environments`. Each ask updates
@@ -2711,8 +2715,8 @@ JOIN workflow_runs r ON r.id = e.run_id
 WHERE e.phase = 'setup' AND e.detail LIKE 'setup from %' GROUP BY 1, 2 ORDER BY 1, 2;
 
 -- what became of each making
-SELECT started_at, host, repo, left(commit_sha, 12) AS commit, result, finished_at - started_at AS took, pg_size_pretty(bytes) AS size, error
-FROM saved_setup_builds ORDER BY started_at DESC LIMIT 20;
+SELECT created_at, host, repo, left(commit_sha, 12) AS commit, status, finished_at - created_at AS took, pg_size_pretty(bytes) AS size, detail AS error
+FROM containers WHERE kind = 'build' ORDER BY created_at DESC LIMIT 20;
 ```
 
 `go test -run TestSavedSetupOnDocker`, with what `TestEnvironmentOnDocker` needs, makes one and starts a run
@@ -2731,13 +2735,13 @@ without a word is working; one that makes no call and burns no CPU is idle.
   with its host key: `POST /api/v2/runs/{id}/container/usage {"container_id", "generation",
   "running", "cpu_usage_usec"}`. The run must be a container run placed on that host and the sample
   from the container and generation of its newest phase report (409 otherwise). The server keeps
-  the newest sample in `run_containers` (`cpu_usage_usec`, `cpu_sampled_at`, `running`), the rate
+  the newest sample in `containers` (`cpu_sampled_at`, `running`, and `cpu_usage_usec` in `state`), the rate
   since the one before (`cpu_rate`, in CPUs; none for the first sample, after a restart or while
   stopped) and `cpu_busy_at`, the last sample at 2% of one core or more. A new generation starts
   its samples afresh. It answers `{"run_id", "cpu_rate", "busy"}`.
-- **Gateway.** `gateway_run_activity` (Agent API gateway (V2), Run activity): a run's requests in
-  flight count only while their row is under 2 minutes old; its last request is the newer of that
-  row's and the end of its newest `gateway_requests` row that was not refused over the token cap
+- **Gateway.** `containers.gateway_open_at` and `gateway_called_at` (Agent API gateway (V2), Run activity): a run
+  has a request in flight until 2 minutes after one was last seen open; its last request is the newer of
+  `gateway_called_at` and the end of its newest `gateway_requests` row that was not refused over the token cap
   (`intelligence_budget_exceeded`): a run that only makes such calls is idle.
 - **State.** `SELECT * FROM run_liveness_at(run, now())` adds them up (`in_flight`, `last_request_at`,
   `cpu_rate`, `cpu_busy_at`, `cpu_sampled_at`, `container_running`, `phase`, `gateway_up`, `state`).

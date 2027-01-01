@@ -201,8 +201,8 @@ var (
 )
 
 // sqlHint is what a query that named a missing column or table could have named: the columns of the
-// public tables and views it reads, or the names most like the table's. "" for any other error, or
-// when nothing fits. Without it a caller asks for the columns, and then again.
+// public tables and views it reads, where the table's rows went, or the names most like the table's.
+// "" for any other error, or when nothing fits. Without it a caller asks for the columns, and then again.
 func sqlHint(ctx context.Context, p *pgxpool.Pool, query string, err error) string {
 	var pg *pgconn.PgError
 	if !errors.As(err, &pg) {
@@ -236,9 +236,15 @@ func sqlHint(ctx context.Context, p *pgxpool.Pool, query string, err error) stri
 		if m == nil {
 			return ""
 		}
+		// A table whose rows moved stays for a release as old_<name>, and its comment says where they are. The copy
+		// itself is never the answer: it grows old.
+		if went := lines("", `SELECT obj_description(c.oid, 'pg_class') FROM pg_class c
+			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' AND c.relname = 'old_' || $1`, m[1]); went != "" {
+			return went
+		}
 		return lines("Tables and views with names like it:\n", `SELECT c.relname::text FROM pg_class c
 			CROSS JOIN LATERAL (SELECT greatest(similarity(c.relname, $1), word_similarity($1, c.relname)) AS like_it) s
-			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p') AND s.like_it >= 0.4
+			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p') AND s.like_it >= 0.4 AND c.relname NOT LIKE 'old\_%'
 			ORDER BY s.like_it DESC, c.relname LIMIT 6`, m[1])
 	}
 	return ""

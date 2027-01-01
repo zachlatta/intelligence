@@ -455,7 +455,7 @@ func TestMCPSignoffLinkIsBoundToItsAsk(t *testing.T) {
 		t.Errorf("old token with the new ask's id: %s", b)
 	}
 	var pending int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, run).Scan(&pending); err != nil || pending != 1 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending'`, run).Scan(&pending); err != nil || pending != 1 {
 		t.Errorf("pending secrets = %d (%v)", pending, err)
 	}
 }

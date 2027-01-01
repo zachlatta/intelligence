@@ -26,7 +26,7 @@ func TestStartSendsCompanionSkillFilesLastAndNamesTheRest(t *testing.T) {
 			t.Parallel()
 			f := newEngineFixture(t)
 			b := f.bot(f.ann, "example-bot")
-			f.exec(`UPDATE hosts SET bot_keep_files = $1`, c.keepFile)
+			f.exec(`UPDATE hosts SET features = CASE WHEN $1 THEN ARRAY['bot_keep_files'] ELSE '{}' END`, c.keepFile)
 			f.exec(`INSERT INTO bot_files (account_id, bot_id, path, content, sha256, origin_class, revision, updated_by)
 				SELECT $1, $2, path, content, encode(sha256(convert_to(content, 'UTF8')), 'hex'), 'bot', 1, 'seed' FROM (`+c.insert+`
 					UNION ALL SELECT unnest(ARRAY['USER.md', 'memory/2026-12-20.md', 'pages/plan.md', 'state/seen.json', '`+hostclient.BotSkillPath("triage")+`']), '{}') x(path, content)`, f.ann, b.ID)

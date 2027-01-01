@@ -61,9 +61,9 @@ func (s *Store) CreateSQLReadToken(ctx context.Context, a Account, name string, 
 		ExpiresAt: now.Add(ttl),
 	}
 	err = pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `INSERT INTO sql_read_tokens (account_id, name, token_prefix, token_hash, created_at, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`,
-			a.ID, clean, prefix, sha(raw), now, out.ExpiresAt).Scan(&out.ID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO credentials (kind, account_id, name, prefix, token_hash, created_at, expires_at)
+			VALUES ('sql', $1, $2, $3, $4, $5, $6) RETURNING id::text`,
+			a.ID, clean, prefix, tokenHash(raw), now, out.ExpiresAt).Scan(&out.ID); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -87,18 +87,18 @@ func (s *Store) AuthenticateSQLReadToken(ctx context.Context, token string) (Acc
 	if !strings.HasPrefix(token, SQLReadTokenPrefix) {
 		return Account{}, "", ErrNoSession
 	}
-	wantHash := sha(token)
+	wantHash := tokenHash(token)
 	var (
 		acct       Account
 		id         string
-		storedHash string
+		storedHash []byte
 		revoked    bool
 		expiresAt  time.Time
 	)
 	err := s.p.QueryRow(ctx, `SELECT a.id, a.username, a.role_name, t.id::text, t.token_hash, t.revoked_at IS NOT NULL, t.expires_at
-		FROM sql_read_tokens t
+		FROM credentials t
 		JOIN accounts a ON a.id = t.account_id
-		WHERE t.token_hash = $1`, wantHash).
+		WHERE t.token_hash = $1 AND t.kind = 'sql'`, wantHash).
 		Scan(&acct.ID, &acct.Username, &acct.Role, &id, &storedHash, &revoked, &expiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, "", ErrNoSession
@@ -106,7 +106,7 @@ func (s *Store) AuthenticateSQLReadToken(ctx context.Context, token string) (Acc
 	if err != nil {
 		return Account{}, "", err
 	}
-	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(wantHash)) != 1 {
+	if subtle.ConstantTimeCompare(storedHash, wantHash) != 1 {
 		return Account{}, "", ErrNoSession
 	}
 	now := s.Now()
@@ -116,7 +116,7 @@ func (s *Store) AuthenticateSQLReadToken(ctx context.Context, token string) (Acc
 	if !expiresAt.After(now) {
 		return Account{}, "", ErrNoSession
 	}
-	if _, err := s.p.Exec(ctx, `UPDATE sql_read_tokens SET last_used_at = $2 WHERE id = $1
+	if _, err := s.p.Exec(ctx, `UPDATE credentials SET last_used_at = $2 WHERE id = $1
 		AND (last_used_at IS NULL OR last_used_at <= $2::timestamptz - interval '1 minute')`, id, now); err != nil {
 		return Account{}, "", err
 	}
@@ -133,8 +133,8 @@ func (s *Store) RevokeSQLReadToken(ctx context.Context, a Account, id string) (b
 	now := s.Now()
 	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
 		var name string
-		err := tx.QueryRow(ctx, `UPDATE sql_read_tokens SET revoked_at = $3
-			WHERE account_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING name`, a.ID, id, now).Scan(&name)
+		err := tx.QueryRow(ctx, `UPDATE credentials SET revoked_at = $3
+			WHERE account_id = $1 AND id = $2 AND kind = 'sql' AND revoked_at IS NULL RETURNING name`, a.ID, id, now).Scan(&name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}

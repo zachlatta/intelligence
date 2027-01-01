@@ -238,7 +238,7 @@ func (e *Engine) ReconcileModelWaits(ctx context.Context) error {
 // orchestratorReachable is a run r whose orchestrator a message can reach: a V2 run's is in its
 // container, which must be ready.
 const orchestratorReachable = `r.orchestrator_id <> '' AND (r.runtime = 'paseo' OR (r.runtime = 'container' AND EXISTS (
-	SELECT 1 FROM run_containers rc WHERE rc.run_id = r.id AND rc.host = r.host AND rc.phase = 'ready')))`
+	SELECT 1 FROM containers rc WHERE rc.run_id = r.id AND rc.current AND rc.host = r.host AND rc.status = 'ready')))`
 
 // modelWaitResumable are the runs a returned model resumes: at work, stalled with the wait still
 // open, or refused by the gateway for want of a login. Any other status has something else to wait

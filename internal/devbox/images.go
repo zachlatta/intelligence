@@ -45,7 +45,7 @@ const (
 
 var imageVersionRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,127}$`)
 
-// Images is the devbox image catalog (devbox_images): the builder registers a build, uploads it
+// Images is the devbox image catalog (the images of kind devbox): the builder registers a build, uploads it
 // with presigned PUT URLs, and activates it once the objects check out; new boxes install the
 // active image; retired ones are kept for rollback, then pruned from the bucket.
 type Images struct {
@@ -105,7 +105,7 @@ type ImageUpload struct {
 }
 
 // ImageActivation is Activate's answer. Pruning lists the images due to be pruned now, which the
-// server does after it has answered (PruneInBackground): devbox_images says what became of each.
+// server does after it has answered (PruneInBackground): images says what became of each.
 type ImageActivation struct {
 	Version string   `json:"version"`
 	Key     string   `json:"key"`
@@ -176,12 +176,12 @@ func (m *Images) Register(ctx context.Context, rawManifest []byte, account int64
 		up.Uploads = append(up.Uploads, ImageUploadURL{Name: u.name, Key: u.key, URL: signed})
 	}
 	err = pgx.BeginFunc(ctx, m.DB, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `INSERT INTO devbox_images (version, object_key, sha256, compressed_bytes, manifest, published_by, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			ON CONFLICT (version) DO UPDATE SET object_key = EXCLUDED.object_key, sha256 = EXCLUDED.sha256,
-				compressed_bytes = EXCLUDED.compressed_bytes, manifest = EXCLUDED.manifest,
-				published_by = EXCLUDED.published_by, created_at = EXCLUDED.created_at, last_error = ''
-			WHERE devbox_images.state = 'uploading'`,
+		tag, err := tx.Exec(ctx, `INSERT INTO images (id, version, kind, status, ref, sha256, bytes, manifest, published_by, published_at)
+			VALUES ($1, $1, 'devbox', 'uploading', $2, $3, $4, $5, $6, $7)
+			ON CONFLICT (id) DO UPDATE SET ref = EXCLUDED.ref, sha256 = EXCLUDED.sha256,
+				bytes = EXCLUDED.bytes, manifest = EXCLUDED.manifest,
+				published_by = EXCLUDED.published_by, published_at = EXCLUDED.published_at, last_error = ''
+			WHERE images.status = 'uploading'`,
 			man.Version, tarball, man.SHA256, man.CompressedBytes, rawManifest, publisher, m.now())
 		if err != nil {
 			return err
@@ -219,7 +219,7 @@ func (m *Images) Activate(ctx context.Context, version string, account int64, ac
 		// being pruned is waited for, and then is pruned.
 		var state string
 		var size int64
-		err := tx.QueryRow(ctx, `SELECT object_key, sha256, compressed_bytes, state FROM devbox_images WHERE version = $1 FOR UPDATE`,
+		err := tx.QueryRow(ctx, `SELECT ref, sha256, bytes, status FROM images WHERE kind = 'devbox' AND id = $1 FOR UPDATE`,
 			version).Scan(&res.Key, &res.SHA256, &size, &state)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ErrImageNotFound, version)
@@ -234,22 +234,22 @@ func (m *Images) Activate(ctx context.Context, version string, account int64, ac
 			return nil
 		}
 		if refused = m.check(ctx, res.Key, res.SHA256, size); refused != nil {
-			_, err := tx.Exec(ctx, `UPDATE devbox_images SET last_error = $2 WHERE version = $1`,
+			_, err := tx.Exec(ctx, `UPDATE images SET last_error = $2 WHERE id = $1`,
 				version, truncate([]byte(refused.Error()), 1000))
 			return err
 		}
 		// One activation at a time from here, so that this one finds what the one before it made active
-		// (devbox_images_one_active). The one that holds the lock waits for no row but the active image's,
+		// (images_one_active). The one that holds the lock waits for no row but the active image's,
 		// and whoever holds that row does not wait for the lock.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('devbox-image-activation', 0))`); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `UPDATE devbox_images SET state = 'retired', retired_at = $1
-			WHERE state = 'active' RETURNING version`, now).Scan(&res.Retired); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if err := tx.QueryRow(ctx, `UPDATE images SET status = 'retired', retired_at = $1
+			WHERE kind = 'devbox' AND status = 'active' RETURNING id`, now).Scan(&res.Retired); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE devbox_images SET state = 'active', activated_at = $2, retired_at = NULL,
-			last_error = '', activated_by = $3 WHERE version = $1`, version, now, activator); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE images SET status = 'active', activated_at = $2, retired_at = NULL,
+			last_error = '', activated_by = $3 WHERE id = $1`, version, now, activator); err != nil {
 			return err
 		}
 		summary := map[string]any{"sha256": res.SHA256, "host": activator}
@@ -304,7 +304,7 @@ func (m *Images) check(ctx context.Context, key, sha string, size int64) error {
 
 // Active is the object key and sha256 of the active image, and false when none is active.
 func (m *Images) Active(ctx context.Context) (key, sha string, ok bool, err error) {
-	err = m.DB.QueryRow(ctx, `SELECT object_key, sha256 FROM devbox_images WHERE state = 'active'`).Scan(&key, &sha)
+	err = m.DB.QueryRow(ctx, `SELECT ref, sha256 FROM images WHERE kind = 'devbox' AND status = 'active'`).Scan(&key, &sha)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", false, nil
 	}
@@ -334,13 +334,13 @@ func (m *Images) due(ctx context.Context, q interface {
 	if after <= 0 {
 		after = DefaultImagePruneAfter
 	}
-	rows, err := q.Query(ctx, `SELECT version, object_key, created_at, retired_at FROM (
-			SELECT version, object_key, created_at, retired_at,
-			       row_number() OVER (ORDER BY retired_at DESC, version DESC) AS n
-			FROM devbox_images WHERE state = 'retired') r
+	rows, err := q.Query(ctx, `SELECT id, ref, published_at, retired_at FROM (
+			SELECT id, ref, published_at, retired_at,
+			       row_number() OVER (ORDER BY retired_at DESC, id DESC) AS n
+			FROM images WHERE kind = 'devbox' AND status = 'retired') r
 		WHERE n > $1 AND retired_at <= $2
 		UNION ALL
-		SELECT version, object_key, created_at, retired_at FROM devbox_images WHERE state = 'uploading' AND created_at <= $3
+		SELECT id, ref, published_at, retired_at FROM images WHERE kind = 'devbox' AND status = 'uploading' AND published_at <= $3
 		ORDER BY 1`, keep, now.Add(-after), now.Add(-abandonedUploadAfter))
 	if err != nil {
 		return nil, err
@@ -366,7 +366,7 @@ func (m *Images) Prune(ctx context.Context) ([]string, error) {
 			err = fmt.Errorf("prune %s: %w", d.version, err)
 			// also when it was ctx's end that stopped it
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			if _, uerr := m.DB.Exec(rctx, `UPDATE devbox_images SET last_error = $2 WHERE version = $1 AND state IN ('retired', 'uploading')`,
+			if _, uerr := m.DB.Exec(rctx, `UPDATE images SET last_error = $2 WHERE id = $1 AND status IN ('retired', 'uploading')`,
 				d.version, truncate([]byte(err.Error()), 1000)); uerr != nil {
 				err = errors.Join(err, uerr)
 			}
@@ -386,8 +386,8 @@ func (m *Images) Prune(ctx context.Context) ([]string, error) {
 // prune or an activation holds, is left alone.
 func (m *Images) prune(ctx context.Context, d dueImage) (done bool, err error) {
 	err = pgx.BeginFunc(ctx, m.DB, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `SELECT 1 FROM devbox_images WHERE version = $1 AND state IN ('retired', 'uploading')
-			AND created_at = $2 AND retired_at IS NOT DISTINCT FROM $3 FOR UPDATE SKIP LOCKED`, d.version, d.createdAt, d.retiredAt)
+		tag, err := tx.Exec(ctx, `SELECT 1 FROM images WHERE id = $1 AND status IN ('retired', 'uploading')
+			AND published_at = $2 AND retired_at IS NOT DISTINCT FROM $3 FOR UPDATE SKIP LOCKED`, d.version, d.createdAt, d.retiredAt)
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
@@ -398,7 +398,7 @@ func (m *Images) prune(ctx context.Context, d dueImage) (done bool, err error) {
 			}
 		}
 		done = true
-		_, err = tx.Exec(ctx, `UPDATE devbox_images SET state = 'pruned', pruned_at = $2, last_error = '' WHERE version = $1`, d.version, m.now())
+		_, err = tx.Exec(ctx, `UPDATE images SET status = 'pruned', pruned_at = $2, last_error = '' WHERE id = $1`, d.version, m.now())
 		return err
 	})
 	return done && err == nil, err

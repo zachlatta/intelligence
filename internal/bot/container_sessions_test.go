@@ -25,7 +25,7 @@ func newBoxFixture(t *testing.T) *boxFixture {
 	f.publishImage()
 	for _, h := range []string{"box-1", "box-2"} {
 		f.containerHost(f.ann, h)
-		f.exec(`UPDATE hosts SET bot_sessions = true WHERE name = $1`, h)
+		f.exec(`UPDATE hosts SET features = array_append(features, 'bot_sessions') WHERE name = $1`, h)
 	}
 	sp := spec("boxed")
 	sp.Runtime = RuntimeContainer
@@ -170,7 +170,7 @@ func TestAContainerTurnPrefersTheHostWithItsSession(t *testing.T) {
 		"it is off":                {`UPDATE hosts SET connected = false, last_seen = '2020-01-01' WHERE name = 'box-2'`, "box-1", "host_moved"},
 		"it may not run bots":      {`UPDATE hosts SET bot_turns_allowed = false WHERE name = 'box-2'`, "box-1", "host_moved"},
 		"it is drained":            {`UPDATE hosts SET archived_at = now() WHERE name = 'box-2'`, "box-1", "host_moved"},
-		"its client is older now":  {`UPDATE hosts SET bot_sessions = false WHERE name = 'box-2'`, "box-2", breakSessionNotKept},
+		"its client is older now":  {`UPDATE hosts SET features = array_remove(features, 'bot_sessions') WHERE name = 'box-2'`, "box-2", breakSessionNotKept},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -455,7 +455,7 @@ func TestWhichContainerSessionsAreKept(t *testing.T) {
 		"no size it can be": {&runner.BotTurnSession{ID: boxSession, ContextTokens: 1 << 40}, "", breakContextUnknown},
 		"a size below zero": {&runner.BotTurnSession{ID: boxSession, ContextTokens: -1}, "", breakContextUnknown},
 		"a path as its id":  {&runner.BotTurnSession{ID: "../../x", ContextTokens: 5}, "", "not_reported"},
-		"an older host":     {fine, `UPDATE hosts SET bot_sessions = false`, "host_too_old"},
+		"an older host":     {fine, `UPDATE hosts SET features = array_remove(features, 'bot_sessions')`, "host_too_old"},
 		"another provider":  {fine, `UPDATE bot_turns SET provider = 'example-provider'`, "provider_unknown"},
 	} {
 		t.Run(name, func(t *testing.T) {

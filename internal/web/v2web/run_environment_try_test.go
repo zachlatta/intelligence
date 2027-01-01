@@ -184,8 +184,8 @@ func TestV2RunRepairsABadEnvironmentFile(t *testing.T) {
 		t.Fatalf("the tried commit: %s %s", status, detail)
 	}
 	var tried string
-	if err := g.d.Owner.QueryRow(ctx, `SELECT string_agg(result || ' ' || left(commit_sha, 12) || ' ' || (mem >> 20) || ' ' || (phases->-1->>'phase'), ',' ORDER BY started_at)
-		FROM run_environment_tries WHERE run_id = $1 AND finished_at IS NOT NULL AND purpose = 'try'`, run).Scan(&tried); err != nil {
+	if err := g.d.Owner.QueryRow(ctx, `SELECT string_agg(status || ' ' || left(commit_sha, 12) || ' ' || (mem >> 20) || ' ' || (phases->-1->>'phase'), ',' ORDER BY created_at)
+		FROM containers WHERE run_id = $1 AND finished_at IS NOT NULL AND kind = 'try'`, run).Scan(&tried); err != nil {
 		t.Fatal(err)
 	}
 	if want := "failed " + wrong[:12] + " 4160 check,passed " + right[:12] + " 4160 check"; tried != want {
@@ -245,7 +245,7 @@ func TestATryAndARepairRunAskForNoSecret(t *testing.T) {
 		t.Fatalf("the try: %+v\n%s", res, said)
 	}
 	var try string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM run_environment_tries WHERE run_id = $1`, out.ID).Scan(&try); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM containers WHERE run_id = $1 AND kind = 'try'`, out.ID).Scan(&try); err != nil {
 		t.Fatal(err)
 	}
 	if asked := append(f.Of(out.ID), f.Of(try)...); len(asked) != 0 || routed(out.ID) != 0 {
@@ -405,13 +405,13 @@ func TestEnvironmentTryRoutes(t *testing.T) {
 	post(base, token, own("gate", 5*3600), http.StatusBadRequest)
 	post(base, token, own("try", 600), http.StatusBadRequest)
 	post(base, otherToken, own("gate", 600), http.StatusForbidden)
-	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_environment_tries SET result = 'failed' WHERE purpose = 'try'`); err != nil {
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE containers SET status = 'failed' WHERE kind = 'try'`); err != nil {
 		t.Fatal(err)
 	}
 	if got := passed(run, token, commit); got != "" {
 		t.Errorf("a start for the checks counts as a passed try: %v", got)
 	}
-	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_environment_tries SET result = 'passed' WHERE id = $1`, second["id"]); err != nil {
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE containers SET status = 'passed' WHERE id = $1`, second["id"]); err != nil {
 		t.Fatal(err)
 	}
 	// A land is told what the run's sign-off showed of the file: nothing is needed where no person signs, and
@@ -487,7 +487,7 @@ func TestEnvironmentTryRoutes(t *testing.T) {
 	if out := post(base, token, begin(), http.StatusOK); out["id"] != nil || !strings.Contains(out["no_room"].(string), "needs 5.0 GiB memory") {
 		t.Errorf("no room: %v", out)
 	}
-	if n := g.count(`SELECT count(*) FROM run_environment_tries WHERE finished_at IS NULL`); n != 0 {
+	if n := g.count(`SELECT count(*) FROM containers WHERE kind IN ('try', 'gate', 'land') AND finished_at IS NULL`); n != 0 {
 		t.Errorf("%d tries open", n)
 	}
 	// The run's agents reach none of this: no route of their socket leads here.
@@ -644,14 +644,14 @@ func TestSetupBuildRoutes(t *testing.T) {
 	}
 	var host, repo, got string
 	var mem int64
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT host, repo, mem, result FROM saved_setup_builds WHERE id = $1 AND run_id = $2 AND commit_sha = $3`, id, run, commit).
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT host, repo, mem, status FROM containers WHERE id = $1 AND run_id = $2 AND commit_sha = $3`, id, run, commit).
 		Scan(&host, &repo, &mem, &got); err != nil || mem != 5<<30 || got != "running" || repo == "" {
 		t.Fatalf("recorded %s %s %d %s (%v)", host, repo, mem, got, err)
 	}
 	may := func() (s string) {
 		t.Helper()
 		if err := g.d.Owner.QueryRow(t.Context(), `SELECT concat_ws(' ', d.host, d.providers, d.routes, d.run_credential_id, CASE WHEN d.revoked_at IS NULL THEN 'live' ELSE 'revoked' END)
-			FROM derived_credentials d JOIN saved_setup_builds b ON b.credential_id = d.id WHERE b.id = $1 AND d.expires_at = $2`, id, first["expires_at"]).Scan(&s); err != nil {
+			FROM derived_credentials d JOIN containers b ON b.credential_id = d.id WHERE b.id = $1 AND d.expires_at = $2`, id, first["expires_at"]).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
 		return s
@@ -670,12 +670,23 @@ func TestSetupBuildRoutes(t *testing.T) {
 		post(said, "", map[string]any{"memory_bytes": n}, http.StatusOK)
 	}
 	post(said, "", map[string]any{"memory_bytes": -1}, http.StatusBadRequest)
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT max(mem) FROM saved_setup_build_minutes WHERE build_id = $1`, id).Scan(&mem); err != nil || mem != 5<<20 {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT max((m ->> 1)::bigint) FROM containers, jsonb_array_elements(state -> 'mem_minutes') m WHERE id = $1`, id).Scan(&mem); err != nil || mem != 5<<20 {
 		t.Errorf("it used %d (%v)", mem, err)
+	}
+	// Each minute stays, newest first, also when a later one was said before it.
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE containers SET state = jsonb_build_object('mem_minutes', jsonb_build_array(
+		jsonb_build_array(now() + interval '1 hour', 7), jsonb_build_array(now() - interval '1 hour', 8))) WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	post(said, "", map[string]any{"memory_bytes": 5 << 20}, http.StatusOK)
+	var minutes string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT string_agg(m ->> 1, ' ' ORDER BY n) FROM containers, jsonb_array_elements(state -> 'mem_minutes') WITH ORDINALITY x(m, n) WHERE id = $1`, id).
+		Scan(&minutes); err != nil || minutes != "7 5242880 8" {
+		t.Errorf("its minutes are %q (%v)", minutes, err)
 	}
 	removed := func(id string) (s string) {
 		t.Helper()
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT result || CASE WHEN removed_at IS NULL THEN '' ELSE ' removed' END FROM saved_setup_builds WHERE id = $1`, id).Scan(&s); err != nil {
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status || CASE WHEN removed_at IS NULL THEN '' ELSE ' removed' END FROM containers WHERE id = $1`, id).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
 		return s
@@ -715,7 +726,7 @@ func TestSetupBuildRoutes(t *testing.T) {
 	if busy := post(again, otherToken, begin, http.StatusOK); busy["no_room"] == nil || alive(second) != false || removed(second) != "running" {
 		t.Error("the second ask interrupted an active build")
 	}
-	rec := call(t, g.h, http.MethodPost, "/api/sql", q("SELECT result, bytes FROM saved_setup_builds ORDER BY started_at, result"), sameOriginFetch)
+	rec := call(t, g.h, http.MethodPost, "/api/sql", q("SELECT status, bytes FROM containers WHERE kind = 'build' ORDER BY created_at, status"), sameOriginFetch)
 	if rows := rec.Body.String(); !strings.Contains(rows, "saved") || !strings.Contains(rows, "4096") {
 		t.Errorf("read with SQL: %s", rows)
 	}
@@ -763,7 +774,7 @@ func TestStartingASetupBuildDoesNotDeadlockWithPlacing(t *testing.T) {
 		t.Fatalf("the first: %d %s", rec.Code, rec.Body)
 	}
 	// It has all that the host can spare, so the next run ends it.
-	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE saved_setup_builds SET mem = 1::bigint << 40`); err != nil {
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE containers SET mem = 1::bigint << 40 WHERE kind = 'build'`); err != nil {
 		t.Fatal(err)
 	}
 	next := g.start(g.workflow("Ship more", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Add another feature")
@@ -805,7 +816,7 @@ func TestStartingASetupBuildDoesNotDeadlockWithPlacing(t *testing.T) {
 	}
 	var placed, results string
 	if err := g.d.Owner.QueryRow(t.Context(), `SELECT (SELECT coalesce(host, 'nowhere') FROM run_placements WHERE run_id = $1),
-			(SELECT string_agg(result || CASE WHEN removed_at IS NULL THEN '' ELSE ' removed' END, ',' ORDER BY started_at) FROM saved_setup_builds)`, next).Scan(&placed, &results); err != nil {
+			(SELECT string_agg(status || CASE WHEN removed_at IS NULL THEN '' ELSE ' removed' END, ',' ORDER BY created_at) FROM containers WHERE kind = 'build')`, next).Scan(&placed, &results); err != nil {
 		t.Fatal(err)
 	}
 	if placed != "host-a" || results != "yielded removed,running" {

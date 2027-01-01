@@ -140,7 +140,7 @@ func TestDevboxImagePublishUploadsAndActivates(t *testing.T) {
 	if !strings.Contains(out.String(), "active") || !strings.Contains(out.String(), "pruned old-1, old-2\n") {
 		t.Errorf("stdout = %q", out.String())
 	}
-	if len(f.queries) != 2 || !strings.Contains(f.queries[0], "FROM devbox_images WHERE version IN ('old-1','old-2')") {
+	if len(f.queries) != 2 || !strings.Contains(f.queries[0], "FROM images WHERE kind = 'devbox' AND version IN ('old-1','old-2')") {
 		t.Errorf("read the deletions with %q", f.queries)
 	}
 
@@ -213,9 +213,9 @@ func TestDevboxImageActivateReportsUnfinishedDeletions(t *testing.T) {
 		want    []string
 	}{
 		"failed and unfinished": {[]string{`["old-1","retired","DELETE: 503"],["old-2","retired",""]`},
-			[]string{"old-1 is not deleted yet (the server tries again): DELETE: 503\n", "old-2 is still being deleted\n", "last_error FROM devbox_images"}},
+			[]string{"old-1 is not deleted yet (the server tries again): DELETE: 503\n", "old-2 is still being deleted\n", "last_error FROM images"}},
 		"one done":  {[]string{`["old-1","pruned",""],["old-2","retired",""]`}, []string{"pruned old-1\n", "old-2 is still being deleted\n"}},
-		"no answer": {nil, []string{"old-1 is still being deleted\n", "old-2 is still being deleted\n", "last_error FROM devbox_images"}},
+		"no answer": {nil, []string{"old-1 is still being deleted\n", "old-2 is still being deleted\n", "last_error FROM images"}},
 	} {
 		f, srv := newFakeImageServer(t)
 		f.catalog = c.catalog

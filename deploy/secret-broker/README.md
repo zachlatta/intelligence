@@ -22,7 +22,7 @@ on the host can connect.
 
 | Variable | What |
 | --- | --- |
-| `BROKER_DATABASE_URL` | The app's database as the broker's own role. Put the same URL in the server's `SECRET_BROKER_DATABASE_URL`: the server creates the role on its next start. The broker refuses the owner's URL, the read-only role, or any role that can write tables beyond `derived_credentials`, `audit` and `secret_*`. |
+| `BROKER_DATABASE_URL` | The app's database as the broker's own role. Put the same URL in the server's `SECRET_BROKER_DATABASE_URL`: the server creates the role on its next start. The broker refuses the owner's URL, the read-only role, or any role that can delete rows or write a column that is not the broker's to write (`secretBrokerWrites` in `internal/db/secret_broker.go`). |
 | `BROKER_SEALING_KEY` | 32 random bytes in base64 (`openssl rand -base64 32`). Seals the broker's upstream roots. Never the server's `INTELLIGENCE_SECRETS_KEY`, which must not be set here (the broker refuses to start with it). |
 | `BROKER_SOCKET` | Optional; default `/run/intelligence-secret-broker/broker.sock`. |
 | `BROKER_VAULTWARDEN_URL` | `bw serve` on loopback, for example `http://127.0.0.1:8087`. Anything off loopback is refused. |
@@ -44,6 +44,17 @@ start when its role may write `audit`. So its role gets that right only in the r
 `secret_events`, and that release comes after the one of the broker that knows `audit`:
 `SELECT version, capabilities FROM secret_broker_status` has `audit` in the capabilities of the broker that runs. Until
 then the trigger `bridge_secret_events` copies each row over, and such a broker goes on through the change by itself.
+
+## Before its role may write more
+
+At its start the broker compares its role's rights with the columns it knows, and stops when there is one more. Every right to
+write is given by column (`TestANewColumnIsNotTheSecretBrokersToWrite`), so a migration may add a column to any table but
+`secret_events`, which goes. Never
+give the role a whole table to write: the next column of that table would stop the broker. Before a migration gives
+`intelligence_secret_broker` another column to write, add it to `secretBrokerWrites` and deploy the broker from `main`. It
+reports that it checks by column as `role_by_column` in `secret_broker_status.capabilities`:
+
+`SELECT version, seen_at, 'role_by_column' = ANY (capabilities) FROM secret_broker_status`
 
 ## Vaultwarden
 

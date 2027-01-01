@@ -34,7 +34,7 @@ func TestSavedSetupReasonWithoutHostFinish(t *testing.T) {
 				want = "no gateway token"
 			case "expired":
 				post("setup-builds", "", http.StatusOK)
-				exec(`UPDATE saved_setup_builds SET expires_at = now() - interval '1 minute'`)
+				exec(`UPDATE containers SET expires_at = now() - interval '1 minute' WHERE kind = 'build'`)
 				g.pass()
 				want = "the host stopped making it"
 			case "yielded", "superseded":
@@ -49,7 +49,7 @@ func TestSavedSetupReasonWithoutHostFinish(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if g.count(`SELECT count(*) FROM saved_setup_builds WHERE run_id = $1 AND finished_at IS NOT NULL`, run) != 1 {
+			if g.count(`SELECT count(*) FROM containers WHERE kind = 'build' AND run_id = $1 AND finished_at IS NOT NULL`, run) != 1 {
 				t.Fatal("the booking did not finish")
 			}
 			sql := "SELECT setup_build_reason FROM run_environments WHERE setup_build_id IS NULL AND run_id = '" + run + "'"

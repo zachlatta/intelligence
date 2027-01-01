@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -231,6 +232,12 @@ func cleanAlertRequest(req DeviceAlertRequest) (id, title, body, urgency string,
 	return id, title, body, urgency, nil
 }
 
+// alertKeyHash is what credentials keeps of an alert key.
+func alertKeyHash(key string) []byte {
+	sum := sha256.Sum256([]byte(key))
+	return sum[:]
+}
+
 func randomAlertToken() string {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -282,9 +289,9 @@ func (s *Store) CreateAlertKey(ctx context.Context, account int64, botRef, devic
 			return err
 		}
 		out.BotID = b.ID
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_alert_keys (account_id, bot_id, device_name, key_prefix, key_hash, created_at, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id::text`,
-			account, b.ID, cleanDevice, prefix, SHA256(raw), now, expiresAt).Scan(&out.ID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO credentials (kind, account_id, owner_kind, owner_id, name, prefix, token_hash, created_at, expires_at)
+			VALUES ('bot_alert', $1, 'bot', $2, $3, $4, $5, $6, $7) RETURNING id::text`,
+			account, b.ID, cleanDevice, prefix, alertKeyHash(raw), now, expiresAt).Scan(&out.ID); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -312,8 +319,8 @@ func (s *Store) RevokeAlertKey(ctx context.Context, account int64, botRef, keyID
 		}
 		now := s.now()
 		var deviceName string
-		err = tx.QueryRow(ctx, `UPDATE bot_alert_keys SET revoked_at = $4
-			WHERE account_id = $1 AND bot_id = $2 AND id = $3 AND revoked_at IS NULL RETURNING device_name`,
+		err = tx.QueryRow(ctx, `UPDATE credentials SET revoked_at = $4
+			WHERE account_id = $1 AND kind = 'bot_alert' AND owner_id = $2 AND id = $3 AND revoked_at IS NULL RETURNING name`,
 			account, b.ID, keyID, now).Scan(&deviceName)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -336,20 +343,20 @@ func (s *Store) AuthenticateAlertKey(ctx context.Context, rawKey string) (AlertK
 	if !strings.HasPrefix(rawKey, AlertKeyPrefix) {
 		return AlertKeyAuth{}, ErrAlertKeyInvalid
 	}
-	wantHash := SHA256(rawKey)
+	wantHash := alertKeyHash(rawKey)
 	var (
 		auth       AlertKeyAuth
-		storedHash string
+		storedHash []byte
 		expiresAt  time.Time
 		revoked    bool
 		botStatus  string
 		botDeleted bool
 	)
-	err := s.DB.QueryRow(ctx, `SELECT k.account_id, k.id::text, k.key_hash, k.device_name, k.expires_at, k.revoked_at IS NOT NULL,
+	err := s.DB.QueryRow(ctx, `SELECT k.account_id, k.id::text, k.token_hash, k.name, k.expires_at, k.revoked_at IS NOT NULL,
 			b.id::text, b.slug, b.name, b.status, b.deleted_at IS NOT NULL
-		FROM bot_alert_keys k
-		JOIN bots b ON b.id = k.bot_id
-		WHERE k.key_hash = $1`, wantHash).
+		FROM credentials k
+		JOIN bots b ON b.id = k.owner_id
+		WHERE k.token_hash = $1 AND k.kind = 'bot_alert'`, wantHash).
 		Scan(&auth.AccountID, &auth.KeyID, &storedHash, &auth.DeviceName, &expiresAt, &revoked,
 			&auth.BotID, &auth.BotSlug, &auth.BotName, &botStatus, &botDeleted)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -358,7 +365,7 @@ func (s *Store) AuthenticateAlertKey(ctx context.Context, rawKey string) (AlertK
 	if err != nil {
 		return AlertKeyAuth{}, err
 	}
-	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(wantHash)) != 1 {
+	if subtle.ConstantTimeCompare(storedHash, wantHash) != 1 {
 		return AlertKeyAuth{}, ErrAlertKeyInvalid
 	}
 	if revoked || !expiresAt.After(s.now()) {
@@ -427,11 +434,11 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 			botQuietHours   json.RawMessage
 		)
 		// Lock the key row so concurrent retries with the same id and rate-limit checks serialize cleanly.
-		err := tx.QueryRow(ctx, `SELECT k.account_id, k.bot_id::text, k.device_name, k.expires_at, k.revoked_at IS NOT NULL,
+		err := tx.QueryRow(ctx, `SELECT k.account_id, k.owner_id::text, k.name, k.expires_at, k.revoked_at IS NOT NULL,
 				b.slug, b.name, b.status, b.deleted_at IS NOT NULL, b.notify_policy, b.quiet_hours
-			FROM bot_alert_keys k
-			JOIN bots b ON b.id = k.bot_id
-			WHERE k.id = $1
+			FROM credentials k
+			JOIN bots b ON b.id = k.owner_id
+			WHERE k.id = $1 AND k.kind = 'bot_alert'
 			FOR UPDATE OF k`, auth.KeyID).
 			Scan(&accountID, &botID, &deviceName, &expiresAt, &revoked, &botSlug, &botName, &botStatus, &botDeleted, &botNotifyPolicy, &botQuietHours)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -459,7 +466,7 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 			WHERE account_id = $1 AND dedupe_key = $2`, accountID, dedupeKey+id).
 			Scan(&existingEventID, &existingUrgency, &existingAt)
 		if err == nil {
-			if _, uerr := tx.Exec(ctx, `UPDATE bot_alert_keys SET last_used_at = $2 WHERE id = $1`, auth.KeyID, now); uerr != nil {
+			if _, uerr := tx.Exec(ctx, `UPDATE credentials SET last_used_at = $2 WHERE id = $1`, auth.KeyID, now); uerr != nil {
 				return uerr
 			}
 			out = DeviceAlertResult{
@@ -539,7 +546,7 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET last_used_at = $2 WHERE id = $1`, auth.KeyID, now); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE credentials SET last_used_at = $2 WHERE id = $1`, auth.KeyID, now); err != nil {
 			return err
 		}
 		out = DeviceAlertResult{

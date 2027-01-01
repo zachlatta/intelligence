@@ -169,7 +169,7 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 		t.Fatalf("Activate a short upload = %v, want a size error", err)
 	}
 	var state, lastErr string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT state, last_error FROM devbox_images WHERE version = $1`, v1).Scan(&state, &lastErr); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status, last_error FROM images WHERE id = $1`, v1).Scan(&state, &lastErr); err != nil {
 		t.Fatal(err)
 	}
 	if state != "uploading" || lastErr == "" {
@@ -230,7 +230,7 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 		t.Fatalf("Activate a pruned image = %v, want ErrImagePruned", err)
 	}
 	var states []string
-	rows, err := f.d.Owner.Query(ctx, `SELECT version || '=' || state FROM devbox_images ORDER BY version`)
+	rows, err := f.d.Owner.Query(ctx, `SELECT id || '=' || status FROM images ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +345,7 @@ func TestImagesOfSeveralVersionsActivatedAtOnce(t *testing.T) {
 			t.Errorf("round %d: recorded %q, the callers were told %q", round, recorded, changed)
 		}
 		var now []string
-		if err := rig.imgs.DB.QueryRow(ctx, `SELECT array_agg(version) FROM devbox_images WHERE state = 'active'`).Scan(&now); err != nil {
+		if err := rig.imgs.DB.QueryRow(ctx, `SELECT array_agg(id) FROM images WHERE status = 'active'`).Scan(&now); err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(now, []string{active}) {
@@ -413,7 +413,7 @@ func newImageRig(t *testing.T) imageRig {
 
 func (r imageRig) row(t *testing.T, version string) (state, lastError string) {
 	t.Helper()
-	if err := r.imgs.DB.QueryRow(t.Context(), `SELECT state, last_error FROM devbox_images WHERE version = $1`, version).Scan(&state, &lastError); err != nil {
+	if err := r.imgs.DB.QueryRow(t.Context(), `SELECT status, last_error FROM images WHERE id = $1`, version).Scan(&state, &lastError); err != nil {
 		t.Fatal(err)
 	}
 	return state, lastError

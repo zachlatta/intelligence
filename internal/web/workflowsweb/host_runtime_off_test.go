@@ -225,7 +225,7 @@ func TestV1OffStartsAnOpenV1RunAgain(t *testing.T) {
 	clock := newClock(eng.Now())
 	eng.Now = clock.Now
 	depHostOnline(t, d)
-	ownerExec(t, d, `UPDATE hosts SET start_retry_keys = true WHERE name = 'host-1'`)
+	ownerExec(t, d, `UPDATE hosts SET features = array_append(features, 'start_retry_keys') WHERE name = 'host-1'`)
 	run, err := eng.StartRun(ctx, acct.ID, wf, "Look around", "")
 	if err != nil {
 		t.Fatal(err)

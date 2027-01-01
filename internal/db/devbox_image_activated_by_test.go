@@ -12,7 +12,7 @@ const activatedByMigration = "20261229T0738_devbox_image_activated_by.sql"
 
 // Upgrading adds activated_by to the images there are, empty, and changes nothing else about them.
 // The server from before it still registers and activates images beside it: these are its own
-// statements.
+// statements. The migration that puts the images in one table with the others comes later.
 func TestActivatedByIsAddedBesideThePreviousServer(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -56,7 +56,7 @@ func TestActivatedByIsAddedBesideThePreviousServer(t *testing.T) {
 	if strings.Contains(before, "activated_by") {
 		t.Fatalf("the previous schema already has activated_by: %s", before)
 	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
+	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, imagesMigration)); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
 	if got := images("(to_jsonb(devbox_images) - 'activated_by')::text"); got != before {

@@ -1,5 +1,5 @@
 // Device alert keys in a bot's Settings tab: create a scoped ibak_ key for one trusted device
-// (shown once), list active/expired/revoked keys via SQL (bot_alert_key_status), and revoke live keys.
+// (shown once), list active/expired/revoked keys via SQL (credentials), and revoke live keys.
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";

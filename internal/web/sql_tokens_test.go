@@ -56,7 +56,7 @@ func TestSQLReadTokenLifecycleAndReadOnlyEnforcement(t *testing.T) {
 		t.Fatalf("unexpected created token: %+v", created)
 	}
 
-	// Verify it appears in /account UI and sql_read_token_status (without its hash).
+	// Verify it appears in /account UI with its prefix.
 	page := call(t, h, http.MethodGet, "/account", "", nil)
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Analytics sync") || !strings.Contains(page.Body.String(), created.Prefix) {
 		t.Fatalf("/account missing created SQL token (status=%d)", page.Code)
@@ -156,7 +156,7 @@ func TestChangingThePasswordRevokesSQLReadTokens(t *testing.T) {
 		t.Fatalf("revoke: %v %v", ok, err)
 	}
 	const earlier = "2026-01-02 03:04:05+00"
-	if _, err := d.Owner.Exec(ctx, "UPDATE sql_read_tokens SET created_at = $2::text::timestamptz, revoked_at = $2::text::timestamptz WHERE id = $1", old.ID, earlier); err != nil {
+	if _, err := d.Owner.Exec(ctx, "UPDATE credentials SET created_at = $2::text::timestamptz, revoked_at = $2::text::timestamptz WHERE id = $1", old.ID, earlier); err != nil {
 		t.Fatal(err)
 	}
 	reads := func(tok accounts.SQLReadToken, want int) {
@@ -191,7 +191,7 @@ func TestChangingThePasswordRevokesSQLReadTokens(t *testing.T) {
 	reads(bobs, http.StatusOK)
 
 	var kept bool
-	if err := d.Owner.QueryRow(ctx, "SELECT revoked_at = $2::text::timestamptz FROM sql_read_tokens WHERE id = $1", old.ID, earlier).Scan(&kept); err != nil || !kept {
+	if err := d.Owner.QueryRow(ctx, "SELECT revoked_at = $2::text::timestamptz FROM credentials WHERE id = $1", old.ID, earlier).Scan(&kept); err != nil || !kept {
 		t.Errorf("a token revoked before keeps when it was: %v %v", kept, err)
 	}
 	var counted string

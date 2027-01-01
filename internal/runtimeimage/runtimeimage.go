@@ -1,6 +1,6 @@
 // Package runtimeimage is the V2 run container image, intelligence-runtime (Dockerfile.runner,
 // deploy/runtime): its build manifest, the provider model catalog captured from the image at
-// build time, and the runtime_images table that stores both under the image's digest, so a run's
+// build time, and the table images, which stores both under the image's digest, so a run's
 // models are a property of the image it runs, not of whatever daemon a host happens to have.
 package runtimeimage
 

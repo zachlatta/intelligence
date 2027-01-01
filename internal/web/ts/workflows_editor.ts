@@ -850,7 +850,7 @@ function insert(at: number, kind: "step" | "gate" | "signoff"): void {
 }
 
 async function refreshAPIKeys(): Promise<void> {
-  const q = `SELECT id::text, name, key_prefix, created_at, last_used_at, revoked_at FROM workflow_api_keys WHERE workflow_id = '${wf.id}' ORDER BY created_at DESC, id DESC`;
+  const q = `SELECT id::text, name, prefix, created_at, last_used_at, revoked_at FROM credentials WHERE kind = 'workflow' AND owner_id = '${wf.id}' ORDER BY created_at DESC, id DESC`;
   const res = await fetch("/api/sql", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

@@ -200,7 +200,7 @@ func (a *app) verifyEmbedToken(ctx context.Context, scope, id, token string) (vi
 	}
 	if session != "" {
 		var live bool
-		if err := a.cfg.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sessions WHERE account_id=$1 AND id=$2 AND expires_at>$3 AND kind='browser')`, accountID, session, a.cfg.Now()).Scan(&live); err != nil {
+		if err := a.cfg.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM credentials WHERE account_id=$1 AND id=$2 AND kind='session' AND revoked_at IS NULL AND expires_at>$3)`, accountID, session, a.cfg.Now()).Scan(&live); err != nil {
 			return viewer{}, err
 		}
 		if !live {

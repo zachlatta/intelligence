@@ -127,17 +127,17 @@ intelligence runtime-image publish .factory-scratch/runtime/out/intelligence-run
 `publish` posts the manifest with the host's key to `POST /api/runtime-images`, which the server
 takes only from a permanent host named in `RUNTIME_IMAGE_PUBLISHERS`. The server checks the
 manifest again (pushed, a registry digest, a gateway CA, the pins, agy's sha256, the catalog
-contract) and records it in `runtime_images`, keyed by digest. Publishing the same manifest again
-is a no-op; another manifest under a published digest is a 409. `catalog` lists the image's
-providers as `hosts.providers` does a host's:
+contract) and records it in `images` (`kind = 'runtime'`, `id` is the digest). Publishing the same manifest
+again is a no-op; another manifest under a published digest is a 409. The manifest's `catalog` lists the
+image's providers as `hosts.providers` does a host's:
 
 ```sql
 SELECT p ->> 'name' AS provider, m ->> 'id' AS id, m -> 'thinking' AS thinking, m ->> 'defaultThinking' AS default_thinking
-FROM runtime_images, jsonb_array_elements(catalog) p, jsonb_array_elements(p -> 'models') m
-WHERE digest = 'sha256:...' ORDER BY 1, 2;
+FROM images i, jsonb_array_elements(i.manifest -> 'catalog') p, jsonb_array_elements(p -> 'models') m
+WHERE i.id = 'sha256:...' ORDER BY 1, 2;
 ```
 
-New run containers start from the newest published image (`runtime_images` by `published_at`), so
+New run containers start from the newest published runtime image (`images` by `published_at`), so
 publishing a build rolls every later run onto it; a running container keeps its own.
 
 ## Pull credentials on container hosts

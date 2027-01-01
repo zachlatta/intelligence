@@ -75,7 +75,7 @@ func needsOwnReply(ctx context.Context, pool *pgxpool.Pool, runID string) (strin
 	var signoff, secrets bool
 	err := pool.QueryRow(ctx, `SELECT r.status = 'parked_signoff'
 			OR coalesce((v.definition -> 'steps' -> r.step ->> 'requireHumanSignoff')::boolean, false),
-			EXISTS (SELECT 1 FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.status = 'pending')
+			EXISTS (SELECT 1 FROM run_secrets s WHERE s.run_id = r.id AND s.status = 'pending')
 		FROM workflow_runs r JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
 		WHERE r.id = $1::uuid`, runID).Scan(&signoff, &secrets)
 	switch {

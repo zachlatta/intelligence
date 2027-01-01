@@ -236,10 +236,10 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 			t.Fatalf("after completion on host-b: (%q, %q), want (succeeded, host-b)", status, host)
 		}
 
-		// Record host-b's run_containers state and latest checkpoint before host-a reconnects.
+		// Record the state of host-b's container and latest checkpoint before host-a reconnects.
 		var rcHostBefore, rcPhaseBefore string
 		var rcGenBefore int
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT host, generation, phase FROM run_containers WHERE run_id = $1`, run).
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT host, generation, status FROM containers WHERE run_id = $1 AND current`, run).
 			Scan(&rcHostBefore, &rcGenBefore, &rcPhaseBefore); err != nil {
 			t.Fatal(err)
 		}
@@ -280,9 +280,9 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 		var cleanupStatus, recoveryDir string
 		var recoveryKept bool
 		if err := g.d.Owner.QueryRow(t.Context(),
-			`SELECT status, recovery_kept, recovery_dir FROM run_container_cleanups WHERE run_id = $1 AND host = 'host-a' AND generation = 0`, run).
+			`SELECT cleanup_status, (cleanup -> 'recovery' ->> 'kept')::boolean, cleanup -> 'recovery' ->> 'dir' FROM containers WHERE run_id = $1 AND host = 'host-a' AND generation = 0`, run).
 			Scan(&cleanupStatus, &recoveryKept, &recoveryDir); err != nil {
-			t.Fatalf("query run_container_cleanups: %v", err)
+			t.Fatalf("query its cleanup: %v", err)
 		}
 		if cleanupStatus != "succeeded" || !recoveryKept || recoveryDir == "" {
 			t.Fatalf("cleanup = (%q, kept=%v, dir=%q), want (succeeded, true, non-empty)", cleanupStatus, recoveryKept, recoveryDir)
@@ -292,15 +292,15 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 			t.Fatalf("preserved uncheckpointed file %s = %q (%v), want saved-after-checkpoint", recoveredFile, b, err)
 		}
 
-		// Verify host-b's run_containers phase/host/generation and workflow_runs status were NOT overwritten!
+		// Verify host-b's container's phase, host and generation and workflow_runs status were NOT overwritten!
 		var rcHostAfter, rcPhaseAfter string
 		var rcGenAfter int
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT host, generation, phase FROM run_containers WHERE run_id = $1`, run).
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT host, generation, status FROM containers WHERE run_id = $1 AND current`, run).
 			Scan(&rcHostAfter, &rcGenAfter, &rcPhaseAfter); err != nil {
 			t.Fatal(err)
 		}
 		if rcHostAfter != rcHostBefore || rcGenAfter != rcGenBefore || rcPhaseAfter != rcPhaseBefore {
-			t.Fatalf("run_containers changed from (%s, g%d, %s) to (%s, g%d, %s)",
+			t.Fatalf("the run's container changed from (%s, g%d, %s) to (%s, g%d, %s)",
 				rcHostBefore, rcGenBefore, rcPhaseBefore, rcHostAfter, rcGenAfter, rcPhaseAfter)
 		}
 	})
@@ -340,7 +340,7 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 			t.Fatalf("after first loss: status = %q, want queued", status)
 		}
 		var cleanups int
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&cleanups); err != nil {
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&cleanups); err != nil {
 			t.Fatal(err)
 		}
 		if cleanups != 0 {
@@ -405,13 +405,13 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 			t.Fatalf("host-a final transcript receipt = (%+v, %v), want %d bytes", rowA, ok, len(wantBody))
 		}
 
-		// Uncheckpointed work preserved separately and visible in run_container_cleanups.
+		// Uncheckpointed work preserved separately and visible in the container's cleanup.
 		var cleanupStatus, recoveryDir string
 		var recoveryKept bool
 		if err := g.d.Owner.QueryRow(t.Context(),
-			`SELECT status, recovery_kept, recovery_dir FROM run_container_cleanups WHERE run_id = $1 AND host = 'host-a' AND generation = 1`, run).
+			`SELECT cleanup_status, (cleanup -> 'recovery' ->> 'kept')::boolean, cleanup -> 'recovery' ->> 'dir' FROM containers WHERE run_id = $1 AND host = 'host-a' AND generation = 1`, run).
 			Scan(&cleanupStatus, &recoveryKept, &recoveryDir); err != nil {
-			t.Fatalf("query run_container_cleanups: %v", err)
+			t.Fatalf("query its cleanup: %v", err)
 		}
 		if cleanupStatus != "succeeded" || !recoveryKept || recoveryDir == "" {
 			t.Fatalf("cleanup = (%q, kept=%v, dir=%q), want (succeeded, true, non-empty)", cleanupStatus, recoveryKept, recoveryDir)
@@ -444,7 +444,7 @@ func TestV2HostLossShortDisconnectAndSameHostReturnWithoutCheckout(t *testing.T)
 			t.Fatalf("after 1m disconnect: (%q, %q), want (running, host-a)", status, host)
 		}
 		var cleanups int
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&cleanups); err != nil {
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&cleanups); err != nil {
 			t.Fatal(err)
 		}
 		if cleanups != 0 {
@@ -546,7 +546,7 @@ func TestV2HostLossProlongedAbsenceAndHostProcessRestart(t *testing.T) {
 	}
 	var st string
 	var attempts int
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &attempts); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup ->> 'attempts')::int FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st, &attempts); err != nil {
 		t.Fatal(err)
 	}
 	if st != "pending" || attempts != 0 {
@@ -581,7 +581,7 @@ func TestV2HostLossProlongedAbsenceAndHostProcessRestart(t *testing.T) {
 		t.Fatalf("transcript after 48h + restart = (%+v, %v)", rowA, ok)
 	}
 	var recoveryDir string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, recovery_dir FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &recoveryDir); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, cleanup -> 'recovery' ->> 'dir' FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st, &recoveryDir); err != nil {
 		t.Fatal(err)
 	}
 	if st != "succeeded" || recoveryDir == "" {
@@ -654,7 +654,7 @@ func TestV2HostLossLegacyClientExpiredRetriesAndCancelWhileQueued(t *testing.T) 
 		// Row stays pending with backoff (not immediately spammed on the same tick).
 		var st, lastErr string
 		var attempts int
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts, last_error FROM run_container_cleanups WHERE run_id = $1`, run).
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup ->> 'attempts')::int, coalesce(cleanup ->> 'error', '') FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).
 			Scan(&st, &attempts, &lastErr); err != nil {
 			t.Fatal(err)
 		}
@@ -678,7 +678,7 @@ func TestV2HostLossLegacyClientExpiredRetriesAndCancelWhileQueued(t *testing.T) 
 		if up, _ := g.eng.Running(t.Context(), c0); up {
 			t.Fatalf("abandoned container %s still running after client update", c0)
 		}
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup ->> 'attempts')::int FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).
 			Scan(&st, &attempts); err != nil {
 			t.Fatal(err)
 		}
@@ -723,7 +723,7 @@ func TestV2HostLossLegacyClientExpiredRetriesAndCancelWhileQueued(t *testing.T) 
 
 		var st, lastErr string
 		var attempts int
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts, last_error FROM run_container_cleanups WHERE run_id = $1`, run).
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup ->> 'attempts')::int, coalesce(cleanup ->> 'error', '') FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).
 			Scan(&st, &attempts, &lastErr); err != nil {
 			t.Fatal(err)
 		}
@@ -757,7 +757,7 @@ func TestV2HostLossLateReportsAndAccountIsolation(t *testing.T) {
 
 	gen0, _ := runner.ContainerName(run, 0)
 	var digest string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT digest FROM runtime_images LIMIT 1`).Scan(&digest); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id FROM images WHERE kind = 'runtime'`).Scan(&digest); err != nil {
 		t.Fatal(err)
 	}
 	// Late reports from host-a must all be refused (403/409) and never overwrite host-b's state.
@@ -777,20 +777,20 @@ func TestV2HostLossLateReportsAndAccountIsolation(t *testing.T) {
 		}
 	}
 
-	// Verify account isolation (RLS) on run_container_cleanups via /api/sql:
+	// Verify account isolation (RLS) on containers via /api/sql:
 	// Account 1 sees its own cleanup row; Account 2 sees 0 rows.
-	code, res1 := sqlPost(t, g.h, q(`SELECT run_id::text, host, generation, status FROM run_container_cleanups`))
+	code, res1 := sqlPost(t, g.h, q(`SELECT run_id::text, host, generation, cleanup_status FROM containers WHERE cleanup_status <> ''`))
 	if code != http.StatusOK || len(res1.Rows) != 1 {
-		t.Fatalf("account 1 sql on run_container_cleanups: code=%d rows=%v, want 1 row", code, res1.Rows)
+		t.Fatalf("account 1 sql on the cleanups: code=%d rows=%v, want 1 row", code, res1.Rows)
 	}
 	otherAcct, err := g.h.store.Create(t.Context(), "other-acct", "other-password-123")
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := newTestServer(g.h.Handler, g.h.srv, g.h.d, fixtureOf(webtest.NewFixture(t, g.h.store, otherAcct)))
-	code2, res2 := sqlPost(t, other, q(`SELECT run_id::text FROM run_container_cleanups`))
+	code2, res2 := sqlPost(t, other, q(`SELECT run_id::text FROM containers`))
 	if code2 != http.StatusOK || len(res2.Rows) != 0 {
-		t.Fatalf("account 2 sql on run_container_cleanups: code=%d rows=%v, want 0 rows (RLS isolation)", code2, res2.Rows)
+		t.Fatalf("account 2 sql on the cleanups: code=%d rows=%v, want 0 rows (RLS isolation)", code2, res2.Rows)
 	}
 }
 
@@ -958,7 +958,7 @@ func TestV2HostLossMintedGenNeverStartedCleansLiveGen0(t *testing.T) {
 	// Host-a mints gen 1's credential, then loses connectivity before gen 1 container starts.
 	c1, _ := runner.ContainerName(run, 1)
 	var digest string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT digest FROM runtime_images LIMIT 1`).Scan(&digest); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id FROM images WHERE kind = 'runtime'`).Scan(&digest); err != nil {
 		t.Fatal(err)
 	}
 	rec := call(t, anon(g.h), http.MethodPost, "/api/v2/runs/"+run+"/credentials",
@@ -987,7 +987,7 @@ func TestV2HostLossMintedGenNeverStartedCleansLiveGen0(t *testing.T) {
 		t.Fatalf("live gen 0 container %s is still running after terminal loss cleanup", c0)
 	}
 	var succeeded int
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_container_cleanups WHERE run_id = $1 AND status = 'succeeded'`, run).Scan(&succeeded); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM containers WHERE run_id = $1 AND cleanup_status = 'succeeded'`, run).Scan(&succeeded); err != nil {
 		t.Fatal(err)
 	}
 	if succeeded != 2 {
@@ -1049,7 +1049,7 @@ func TestV2HostLossLateSuccessAfterExpiryPreservesRecovery(t *testing.T) {
 
 	var st, recDir string
 	var kept bool
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, recovery_kept, recovery_dir FROM run_container_cleanups WHERE run_id = $1`, run).
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup -> 'recovery' ->> 'kept')::boolean, cleanup -> 'recovery' ->> 'dir' FROM containers WHERE run_id = $1`, run).
 		Scan(&st, &kept, &recDir); err != nil {
 		t.Fatal(err)
 	}
@@ -1106,7 +1106,7 @@ func TestV2HostLossPermanentPartialFailureRecordsFinalTranscriptReceipts(t *test
 
 	var st string
 	var attempts int
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &attempts); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup ->> 'attempts')::int FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st, &attempts); err != nil {
 		t.Fatal(err)
 	}
 	if st != "failed" || attempts != scheduler.DefaultCleanupMaxAttempts {
@@ -1179,7 +1179,7 @@ func TestV2HostLossTransientEngineErrorRetriesAndRecovers(t *testing.T) {
 
 	var st string
 	var attempts int
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &attempts); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup ->> 'attempts')::int FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st, &attempts); err != nil {
 		t.Fatal(err)
 	}
 	if st != "pending" || attempts != 1 {
@@ -1201,7 +1201,7 @@ func TestV2HostLossTransientEngineErrorRetriesAndRecovers(t *testing.T) {
 	if up, _ := g.eng.Running(t.Context(), c0); up {
 		t.Fatalf("container %s still running after Docker recovered", c0)
 	}
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &attempts); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, (cleanup ->> 'attempts')::int FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st, &attempts); err != nil {
 		t.Fatal(err)
 	}
 	if st != "succeeded" || attempts != 2 {
@@ -1218,7 +1218,7 @@ func TestV2HostLossDrainingArchivedAndRetiredHosts(t *testing.T) {
 		wantStatus string
 		wantUp     bool
 	}{
-		{"draining_online", `UPDATE hosts SET draining = true WHERE name = 'host-a'`, "succeeded", false},
+		{"draining_online", `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-a'`, "succeeded", false},
 		{"archived_online", `UPDATE hosts SET archived_at = now() WHERE name = 'host-a'`, "succeeded", false},
 		{"retired", `UPDATE hosts SET lifecycle = 'retired' WHERE name = 'host-a'`, "failed", true},
 	} {
@@ -1247,7 +1247,7 @@ func TestV2HostLossDrainingArchivedAndRetiredHosts(t *testing.T) {
 			c0, _ := runner.ContainerName(run, 0)
 			up, _ := g.eng.Running(t.Context(), c0)
 			var st, lastErr string
-			if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, last_error FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &lastErr); err != nil {
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status, coalesce(cleanup ->> 'error', '') FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st, &lastErr); err != nil {
 				t.Fatal(err)
 			}
 			if st != tc.wantStatus || up != tc.wantUp {
@@ -1391,7 +1391,7 @@ func TestV2HostLossScopedRemoveCapabilityAndBackoffPreservedAcrossReports(t *tes
 			now = now.Add(20 * time.Minute)
 		}
 		var st string
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st); err != nil {
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st); err != nil {
 			t.Fatal(err)
 		}
 		if st != "failed" {
@@ -1399,14 +1399,14 @@ func TestV2HostLossScopedRemoveCapabilityAndBackoffPreservedAcrossReports(t *tes
 		}
 
 		// Host updates and reports ScopedRemove=true -> revives cleanup and stops the abandoned guest!
-		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1, scoped_remove = false WHERE name = 'host-a'`, now); err != nil {
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1, features = array_remove(features, 'scoped_remove') WHERE name = 'host-a'`, now); err != nil {
 			t.Fatal(err)
 		}
 		reportHost(t, g, now, true)
 		g.pass()
 		deliverHost(t, g, "host-a", g.w)
 
-		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st); err != nil {
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st); err != nil {
 			t.Fatal(err)
 		}
 		if st != "succeeded" {
@@ -1469,7 +1469,7 @@ func TestV2HostLossScopedRemoveCapabilityAndBackoffPreservedAcrossReports(t *tes
 				}
 			}
 			var st string
-			if err := g.d.Owner.QueryRow(t.Context(), `SELECT status FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st); err != nil {
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT cleanup_status FROM containers WHERE run_id = $1 AND cleanup_status <> ''`, run).Scan(&st); err != nil {
 				t.Fatal(err)
 			}
 			if st == "failed" {

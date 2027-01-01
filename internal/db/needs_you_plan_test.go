@@ -66,7 +66,7 @@ INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, ta
 	({run done}, ACCT, {flow}, 1, 'HOST', 'Run thirteen', '', 'in', 'succeeded', 0, 'Done', '', '', '', NULL, '', '', false, now() - interval '39 minutes', now());
 INSERT INTO workflow_run_events (run_id, account_id, at, kind, text)
 SELECT id, ACCT, updated_at, 'ask', note FROM workflow_runs WHERE account_id = ACCT AND status IN ('waiting', 'parked_signoff') AND title <> 'Run two';
-INSERT INTO workflow_run_secrets (run_id, account_id, name, source) VALUES ({run needs a secret}, ACCT, 'login', 'launch');
+INSERT INTO run_secrets (run_id, account_id, name) VALUES ({run needs a secret}, ACCT, 'login');
 INSERT INTO signoff_changes (account_id, run_id, step, created_at, approved_at, hold_kind, hold_state, hold_run_id) VALUES (ACCT, {run held}, 1, now(), now(), 'lands', 'waiting', {run at work});
 INSERT INTO workflow_run_step_agents (run_id, account_id, step, agent_id) VALUES ({run done}, ACCT, 0, 'step-agent');
 
@@ -236,7 +236,7 @@ func seedNeedsYou(t *testing.T, d dbtest.DB, account int, host string) {
 
 // earlierNeedsYou makes needs_you, bot_update_proposal_groups and proposal_asker as they were before
 // 20261225T0641_needs_you_planned_once, from the migrations that defined them, each by its name with "earlier_"
-// before it. What else they read is not changed since.
+// before it. What else they read is not changed since, but for the name of one table, run_secrets now.
 func earlierNeedsYou(t *testing.T, d dbtest.DB) {
 	t.Helper()
 	rename := regexp.MustCompile(`\b(proposal_asker|bot_update_proposal_groups|needs_you)\b`)
@@ -254,7 +254,8 @@ func earlierNeedsYou(t *testing.T, d dbtest.DB) {
 		if !found || !ends {
 			t.Fatalf("%s does not have %q", def.file, def.from)
 		}
-		if _, err := d.Owner.Exec(ctx, rename.ReplaceAllString(def.from+sql+def.to, "earlier_$1")); err != nil {
+		sql = strings.ReplaceAll(rename.ReplaceAllString(def.from+sql+def.to, "earlier_$1"), " workflow_run_secrets ", " run_secrets ")
+		if _, err := d.Owner.Exec(ctx, sql); err != nil {
 			t.Fatalf("%s: %v", def.from, err)
 		}
 	}

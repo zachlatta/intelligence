@@ -1135,7 +1135,7 @@ func TestRobotProviderFromEnv(t *testing.T) {
 		t.Errorf("defaults = %+v", p)
 	}
 
-	// The image may come from the catalog (devbox_images) alone: both image settings may be
+	// The image may come from the catalog (images) alone: both image settings may be
 	// left out, but not just one.
 	noImage := map[string]string{}
 	for k, v := range env {
@@ -1277,7 +1277,7 @@ func TestRobotCreateNamesAnUndeliveredOrder(t *testing.T) {
 	}
 }
 
-// TestRobotCreateInstallsTheCatalogsActiveImage: with ActiveImage set (the devbox_images
+// TestRobotCreateInstallsTheCatalogsActiveImage: with ActiveImage set (the image
 // catalog), Create installs the active image, not the env one; with none active it falls back to
 // the env image, and with neither it fails before ordering anything.
 func TestRobotCreateInstallsTheCatalogsActiveImage(t *testing.T) {

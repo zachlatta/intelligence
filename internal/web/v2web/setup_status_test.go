@@ -84,7 +84,7 @@ func TestSavedSetupReasonInSQLAndOnRun(t *testing.T) {
 	post("setup-status", "busy", 200)
 	check("another is being made")
 	post("setup-status", "anything", 400)
-	if g.count(`SELECT count(*) FROM saved_setup_builds`) != 0 {
+	if g.count(`SELECT count(*) FROM containers WHERE kind = 'build'`) != 0 {
 		t.Fatal("a refusal created a build")
 	}
 	setMemory(32)
@@ -95,10 +95,10 @@ func TestSavedSetupReasonInSQLAndOnRun(t *testing.T) {
 	}
 	check("another is being made")
 	post("setup-status", "busy", 200)
-	if g.count(`SELECT count(*) FROM saved_setup_builds WHERE id = $1 AND finished_at IS NULL`, id) != 1 {
+	if g.count(`SELECT count(*) FROM containers WHERE id = $1 AND finished_at IS NULL`, id) != 1 {
 		t.Fatal("reporting local contention interrupted a build")
 	}
-	if _, err := g.d.Owner.Exec(ctx, `UPDATE saved_setup_builds SET result = 'yielded', finished_at = now() WHERE id = $1`, id); err != nil {
+	if _, err := g.d.Owner.Exec(ctx, `UPDATE containers SET status = 'yielded', finished_at = now() WHERE id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := post(id, runner.SetupSaved, 200)["result"]; got != runner.SetupYielded {

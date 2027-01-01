@@ -277,7 +277,7 @@ func TestSecretAskReleasesAndResumesAtFrontOfQueue(t *testing.T) {
 
 	// Submit secret for A while host is full -> A goes to position 1 ahead of C.
 	var secretID string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM workflow_run_secrets WHERE run_id=$1`, runA).Scan(&secretID); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM run_secrets WHERE run_id=$1`, runA).Scan(&secretID); err != nil {
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(map[string]any{

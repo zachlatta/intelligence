@@ -35,9 +35,9 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, digest, _ := strings.Cut(image, "@")
-	ownerExec(t, g.d, "DELETE FROM runtime_images")
+	ownerExec(t, g.d, "DELETE FROM images WHERE kind='runtime'")
 	publishTestImage(t, g.d, digest)
-	ownerExec(t, g.d, "UPDATE runtime_images SET image_ref=$1", image)
+	ownerExec(t, g.d, "UPDATE images SET ref=$1 WHERE kind='runtime'", image)
 	host := openStream(t, g.h, "host-a")
 	ownerExec(t, g.d, "UPDATE hosts SET box_ready_at=now(),online_since=now()-interval '1 hour',last_seen=now(),lifecycle='ready'")
 	api := func(path string, in, out any) {

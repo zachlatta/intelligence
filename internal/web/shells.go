@@ -109,7 +109,7 @@ func (a *app) openShell(acct accounts.Account, host string) http.HandlerFunc {
 			}
 		}
 		err = pgx.BeginFunc(ctx, a.cfg.DB, func(tx pgx.Tx) error {
-			if err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&out.Image); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT ref FROM images WHERE kind = 'runtime' ORDER BY published_at DESC, id LIMIT 1`).Scan(&out.Image); err != nil {
 				return err
 			}
 			disabled, err := fleet.DisabledProviders(ctx, tx)

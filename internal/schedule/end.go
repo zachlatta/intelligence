@@ -195,8 +195,8 @@ func (req *endRequest) liveRun(ctx context.Context, tx pgx.Tx) error {
 		return refuse(409, "run_not_live", "this run is not live on this host (it is %s), so it cannot end its schedule", status)
 	}
 	var current bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_containers rc JOIN run_credentials k ON k.run_id = rc.run_id
-		WHERE rc.run_id = $1 AND rc.account_id = $2 AND rc.host = $3 AND rc.container_id = $4 AND rc.generation = $5 AND rc.phase = 'ready'
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM containers rc JOIN run_credentials k ON k.run_id = rc.run_id
+		WHERE rc.run_id = $1 AND rc.current AND rc.account_id = $2 AND rc.host = $3 AND rc.container_id = $4 AND rc.generation = $5 AND rc.status = 'ready'
 			AND k.id = $6 AND k.host = rc.host AND k.container_id = rc.container_id AND k.generation = rc.generation
 			AND k.revoked_at IS NULL AND k.suspended_at IS NULL)`,
 		c.RunID, req.account, c.Host, c.ContainerID, c.Generation, c.CredentialID).Scan(&current); err != nil {

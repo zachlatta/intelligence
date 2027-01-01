@@ -22,7 +22,7 @@ func (s *Store) CreateMCPToken(ctx context.Context, a Account) (MCPToken, error)
 	now := s.Now()
 	tok := MCPToken{Token: "imcp_" + randomToken(), ExpiresAt: now.Add(90 * 24 * time.Hour)}
 	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `INSERT INTO mcp_tokens (account_id,token_hash,created_at,expires_at) VALUES ($1,$2,$3,$4) RETURNING id`, a.ID, sha(tok.Token), now, tok.ExpiresAt).Scan(&tok.ID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO credentials (kind,account_id,token_hash,created_at,expires_at) VALUES ('mcp',$1,$2,$3,$4) RETURNING id`, a.ID, tokenHash(tok.Token), now, tok.ExpiresAt).Scan(&tok.ID); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -47,8 +47,8 @@ func (s *Store) MCPAccount(ctx context.Context, token string) (Account, error) {
 func (s *Store) MCPIdentity(ctx context.Context, token string) (Account, string, error) {
 	var a Account
 	var id string
-	err := s.p.QueryRow(ctx, `SELECT a.id,a.username,a.role_name,t.id::text FROM mcp_tokens t JOIN accounts a ON a.id=t.account_id
- WHERE t.token_hash=$1 AND t.expires_at>$2`, sha(token), s.Now()).Scan(&a.ID, &a.Username, &a.Role, &id)
+	err := s.p.QueryRow(ctx, `SELECT a.id,a.username,a.role_name,t.id::text FROM credentials t JOIN accounts a ON a.id=t.account_id
+ WHERE t.token_hash=$1 AND t.kind='mcp' AND t.revoked_at IS NULL AND t.expires_at>$2`, tokenHash(token), s.Now()).Scan(&a.ID, &a.Username, &a.Role, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, "", ErrNoSession
 	}
@@ -58,7 +58,7 @@ func (s *Store) MCPIdentity(ctx context.Context, token string) (Account, string,
 func (s *Store) RevokeMCPToken(ctx context.Context, a Account, id string) (bool, error) {
 	var revoked bool
 	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM mcp_tokens WHERE account_id=$1 AND id::text=$2`, a.ID, id)
+		tag, err := tx.Exec(ctx, `DELETE FROM credentials WHERE account_id=$1 AND id::text=$2 AND kind='mcp'`, a.ID, id)
 		if err != nil {
 			return err
 		}

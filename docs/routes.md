@@ -149,7 +149,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   Create marks the box `failed` and removes its ephemeral `hosts` and `host_keys` rows.
 - `POST /api/runtime-images` (the build's manifest.json): host key only, from a permanent host
   named in `RUNTIME_IMAGE_PUBLISHERS` (else 403). Records a pushed runtime image and its catalog in
-  `runtime_images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
+  `images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
   for the same manifest again, 400 for one that cannot be published (says why), 409 for another
   manifest under a published digest. A new image is recorded in `audit`
   (`runtime_image.publish`: its digest, version and host) in the same transaction.
@@ -304,14 +304,14 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `PUT /api/hosts/{host}/admission` with optional `{"maxConcurrentRuns", "cpuPct", "memPct",
   "memPeakPct", "loadPerCpu", "reservedMemoryBytes", "reservedCpus", "note"}`: sets per-host workflow
   queue admission overrides without a redeploy (204; 400 on invalid bounds; 404 outside the
-  account; accepts browser session or host key bearer). `DELETE /api/hosts/{host}/admission` clears
+  account or for a host that has not reported yet; accepts browser session or host key bearer). `DELETE /api/hosts/{host}/admission` clears
   the overrides so the host inherits global defaults again (204). Both re-check the queue immediately.
 - `POST /api/accounts` with `{"username", "password"}`: makes an account and signs the browser in
   (201); 409 for a taken username, 400 for one that cannot be used or a password under 12 characters.
 - `POST /api/session` with `{"username", "password"}`: signs a browser in (204, with the session
   cookie); 401 for a wrong username or password, 429 with `Retry-After` after several failures
   ([Accounts and host keys](architecture.md#accounts-and-host-keys)). `DELETE /api/session` signs it out.
-  `DELETE /api/sessions/{id}` signs out any one browser of the account by its `sessions.id` (204;
+  `DELETE /api/sessions/{id}` signs out any one browser of the account by its `credentials.id` (204;
   404 for one the account does not have).
   Both sign-in and account creation accept an optional `next` local path for session diagnostics.
 - `PUT /api/account/password` with `{"current", "password"}`: changes the password, signs every
@@ -350,7 +350,7 @@ origin (another site's request is refused with 403), and those with a body must 
   read-only query, as the account's own role, so it reads only the account's rows. Returns `{"columns": [{"name", "type"}], "rows": [[...]], "rowCount",
   "truncated"}`, or 400 with `{"error", "hint"?}`: a query that names a column that is not there gets
   the columns of the tables and views it reads as `hint`, and one that names a table that is not
-  there the names most like it, so that the next query needs no look-up. At most 10000 rows; the
+  there where its rows went or the names most like it, so that the next query needs no look-up. At most 10000 rows; the
   query is stopped once it has more than its limit; 5 seconds per query. It takes a
   signed-in session or a host's key (`Authorization: Bearer`, as `intelligence sql` sends it),
   which reads as the key's account through the same role; a request with a key is never read as a
@@ -700,7 +700,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",
   "hard_expires_at", "idle_timeout_seconds", "account_id"}` (`Cache-Control: no-store`); 403 when `image_digest`
-  is not a published runtime image (`runtime_images.digest`: the container-image allowlist, checked
+  is not a published runtime image (`images` of `kind = 'runtime'`: the container-image allowlist, checked
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
 - `intelligence shell`'s routes (Shell sessions (V2) in `docs/runtime-and-security.md`), each with the host key:

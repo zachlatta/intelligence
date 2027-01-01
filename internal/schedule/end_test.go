@@ -26,7 +26,7 @@ func (f *fixture) containerRun(id string) RunCaller {
 		f.t.Fatal(err)
 	}
 	c.CredentialID = cred.ID
-	f.exec(`INSERT INTO run_containers (run_id, account_id, host, container_id, generation, phase) VALUES ($1, $2, $3, $4, 0, 'ready')`,
+	f.exec(`INSERT INTO containers (kind, current, run_id, account_id, host, container_id, status) VALUES ('run', true, $1, $2, $3, $4, 'ready')`,
 		run, f.account, c.Host, c.ContainerID)
 	return c
 }
@@ -159,9 +159,9 @@ func TestEndNeedsAllItsEvidence(t *testing.T) {
 		{"run over", "run_not_live", `UPDATE workflow_runs SET status = 'succeeded' WHERE id = $1`},
 		{"credential revoked", "stale_container", `UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'manual' WHERE run_id = $1`},
 		{"credential suspended", "stale_container", `UPDATE run_credentials SET suspended_at = now() WHERE run_id = $1`},
-		{"container gone", "stale_container", `UPDATE run_containers SET phase = 'removed' WHERE run_id = $1`},
-		{"no container on record", "stale_container", `DELETE FROM run_containers WHERE run_id = $1`},
-		{"a newer container", "stale_container", `UPDATE run_containers SET generation = 1 WHERE run_id = $1`},
+		{"container gone", "stale_container", `UPDATE containers SET status = 'removed' WHERE run_id = $1`},
+		{"no container on record", "stale_container", `DELETE FROM containers WHERE run_id = $1`},
+		{"a newer container", "stale_container", `UPDATE containers SET generation = 1 WHERE run_id = $1`},
 	} {
 		id := f.create(browser, Spec{Name: tc.name, Every: "1h", RunsMayEnd: true})
 		f.hour()

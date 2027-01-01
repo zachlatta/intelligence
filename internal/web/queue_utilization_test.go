@@ -301,8 +301,7 @@ func TestAHeldStartRetryDoesNotHoldTheRunsBehindIt(t *testing.T) {
 }
 
 // TestBalloonCeilingAndLightRunEndToEnd verifies observed balloon ceilings from host_minutes,
-// configured hosts.mem_ceiling_bytes overrides, light-run admission, and SQL-readable
-// admission_reason persistence.
+// light-run admission, and SQL-readable admission_reason persistence.
 func TestBalloonCeilingAndLightRunEndToEnd(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -374,18 +373,6 @@ func TestBalloonCeilingAndLightRunEndToEnd(t *testing.T) {
 	if reason := runField(t, h, f1, "admission_reason").(string); !strings.Contains(reason, "light run") {
 		t.Fatalf("f1 admission_reason = %q, want light run", reason)
 	}
-
-	// Explicit hosts.mem_ceiling_bytes overrides the non-ballooning host_minutes max.
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET mem_ceiling_bytes = $1 WHERE name = 'host-1'`, int64(32082<<20)); err != nil {
-		t.Fatal(err)
-	}
-	r4 := startRun(t, h, heavy, "heavy run admitted by configured ceiling")
-	if got := runField(t, h, r4, "status"); got != "starting" {
-		t.Fatalf("r4 status = %v, want starting (queue_reason=%v)", got, runField(t, h, r4, "queue_reason"))
-	}
-	if reason := runField(t, h, r4, "admission_reason").(string); !strings.Contains(reason, "balloon ceiling") {
-		t.Fatalf("r4 admission_reason = %q, want balloon ceiling", reason)
-	}
 }
 
 // TestRetryAdmissionRecordsReasonAndLogs verifies that both immediate-priority retries
@@ -397,7 +384,7 @@ func TestRetryAdmissionRecordsReasonAndLogs(t *testing.T) {
 	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 	b := sendReport(t, h, wfReport())
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET start_retry_keys = true, last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET features = array_append(features, 'start_retry_keys'), last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	rawMinute(t, d, clock.Now(), 10, 16*gib, 16*gib)
@@ -518,17 +505,14 @@ func TestASavedSetupDelaysNoV1Run(t *testing.T) {
 			wf := fixedWorkflow(t, h)
 			minute := clock.Now().Truncate(time.Minute).Add(-time.Minute)
 			var id string
-			if err := d.Owner.QueryRow(t.Context(), `INSERT INTO saved_setup_builds (account_id, host, pool, repo, commit_sha, fingerprint, mem, started_at, expires_at)
-				SELECT account_id, 'host-1', 'default', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour'
-				FROM host_keys WHERE host = 'host-1' RETURNING id::text`, c.booked*gib, minute.Add(-3*time.Minute)).Scan(&id); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := d.Owner.Exec(t.Context(), `INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
-				SELECT id, account_id, $1, $2 FROM saved_setup_builds`, minute, c.uses*gib); err != nil {
+			if err := d.Owner.QueryRow(t.Context(), `INSERT INTO containers (kind, status, account_id, host, repo, commit_sha, fingerprint, mem, created_at, expires_at, state)
+				SELECT 'build', 'running', account_id, 'host-1', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour',
+					jsonb_build_object('mem_minutes', jsonb_build_array(jsonb_build_array($3::timestamptz, $4::bigint)))
+				FROM host_keys WHERE host = 'host-1' RETURNING id::text`, c.booked*gib, minute.Add(-3*time.Minute), minute, c.uses*gib).Scan(&id); err != nil {
 				t.Fatal(err)
 			}
 			if c.gone > 0 {
-				if _, err := d.Owner.Exec(t.Context(), `UPDATE saved_setup_builds SET result = 'saved', finished_at = $1, removed_at = $1`, clock.Now().Add(-c.gone)); err != nil {
+				if _, err := d.Owner.Exec(t.Context(), `UPDATE containers SET status = 'saved', finished_at = $1, removed_at = $1`, clock.Now().Add(-c.gone)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -538,7 +522,7 @@ func TestASavedSetupDelaysNoV1Run(t *testing.T) {
 				t.Errorf("the run is %v, want %s: %v", got, c.status, runField(t, h, run, "queue_reason"))
 			}
 			var got string
-			if err := d.Owner.QueryRow(t.Context(), `SELECT result FROM saved_setup_builds WHERE id = $1`, id).Scan(&got); err != nil || got != c.build {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM containers WHERE id = $1`, id).Scan(&got); err != nil || got != c.build {
 				t.Errorf("the making is %s (%v), want %s", got, err, c.build)
 			}
 		})

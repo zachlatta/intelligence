@@ -236,7 +236,7 @@ func TestAskAheadPlainReplyAndAPlainAskCarryingIt(t *testing.T) {
 	if r["status"] != workflow.Waiting || !strings.Contains(note, "Which base image?") || !strings.Contains(note, "registry login") {
 		t.Fatalf("plain ask over an open ask ahead: %v", r)
 	}
-	if n := countRows(t, d, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'
+	if n := countRows(t, d, `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending'
 		AND ask_event_id = (SELECT max(id) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask')`, run); n != 1 {
 		t.Fatalf("pending secrets on the plain ask = %d, want the ask ahead's one", n)
 	}

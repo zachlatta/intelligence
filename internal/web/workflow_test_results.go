@@ -36,9 +36,9 @@ func (a *app) testAttempt(acct accounts.Account, host string) http.HandlerFunc {
 		ctx := r.Context()
 		err := pgx.BeginFunc(ctx, a.cfg.DB, func(tx pgx.Tx) error {
 			var step int
-			err := tx.QueryRow(ctx, `SELECT r.step FROM workflow_runs r JOIN run_containers c ON c.run_id=r.id AND c.account_id=r.account_id
+			err := tx.QueryRow(ctx, `SELECT r.step FROM workflow_runs r JOIN containers c ON c.run_id=r.id AND c.current AND c.account_id=r.account_id
  WHERE r.account_id=$1 AND r.id=$2 AND r.host=$3 AND r.runtime='container' AND r.finished_at IS NULL
- AND c.host=$3 AND c.container_id=$4 AND c.generation=$5 AND c.phase='ready' FOR UPDATE OF r,c`, acct.ID, run, host, cred.ContainerID, cred.Generation).Scan(&step)
+ AND c.host=$3 AND c.container_id=$4 AND c.generation=$5 AND c.status='ready' FOR UPDATE OF r,c`, acct.ID, run, host, cred.ContainerID, cred.Generation).Scan(&step)
 			if err != nil {
 				return err
 			}

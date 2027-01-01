@@ -57,7 +57,7 @@ func setup(t *testing.T) *fixture {
 	d := dbtest.New(t)
 	ctx := context.Background()
 	f := &fixture{t: t, d: d}
-	f.exec(`INSERT INTO hosts (name, last_seen, run_handovers) VALUES ('seed-host', $1, true)`, t0)
+	f.exec(`INSERT INTO hosts (name, last_seen, features) VALUES ('seed-host', $1, '{run_handovers}')`, t0)
 	dbtest.Reader(t, d, "seed-host")
 	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = 'seed-host'`).Scan(&f.accountID); err != nil {
 		t.Fatal(err)
@@ -81,7 +81,15 @@ func (f *fixture) exec(sql string, args ...any) {
 func (f *fixture) markReady(hostName string, at time.Time) {
 	f.t.Helper()
 	f.exec(`UPDATE devbox_instances SET state = 'ready', ready_at = $2, last_active_at = $2 WHERE host_name = $1`, hostName, at)
-	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true, run_handovers = true WHERE name = $1`, hostName, at)
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true, features = array_append(features, 'run_handovers') WHERE name = $1`, hostName, at)
+}
+
+func (f *fixture) lifecycle(hostName string) (s string) {
+	f.t.Helper()
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT lifecycle FROM hosts WHERE name = $1`, hostName).Scan(&s); err != nil {
+		f.t.Fatal(err)
+	}
+	return s
 }
 
 func (f *fixture) insertRun(hostName, status string, at time.Time) string {
@@ -231,10 +239,18 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 
 	// Insert an active workflow run -> box stays ready and idle_since stays NULL.
 	runID := f.insertRun(inst.HostName, "running", now)
+	// Its host takes work again when it was draining. One that the scheduler calls lost stays so.
 	now = now.Add(30 * time.Minute)
-	if err := rec.Reconcile(ctx); err != nil {
-		t.Fatal(err)
+	for was, want := range map[string]string{"draining": "ready", "lost": "lost", "ready": "ready"} {
+		f.exec(`UPDATE hosts SET lifecycle = $2 WHERE name = $1`, inst.HostName, was)
+		if err := rec.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.lifecycle(inst.HostName); got != want {
+			t.Errorf("the host of an active box was %s and is %s, want %s", was, got, want)
+		}
 	}
+	f.exec(`UPDATE hosts SET lifecycle = 'ready' WHERE name = $1`, inst.HostName)
 	state, _, _, _, _, idleSince, _ := f.instanceRow(inst.ID)
 	if state != "ready" || idleSince != nil {
 		t.Fatalf("active box should stay ready with nil idle_since; got state=%q idle_since=%v", state, idleSince)
@@ -1576,8 +1592,8 @@ func TestPlacementRefusesShortRemainingLifetimeDevbox(t *testing.T) {
 		`{"trigger":"task","host":"seed-host","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"claude-sonnet-4-6"},"steps":[{"id":"do","title":"Do","prompt":"go"}]}`)
 
 	// Ready devbox with only 2h until hard_expires_at (1h40m left after 20m Robot wipe budget < 2h floor).
-	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, draining, projects, providers)
-		VALUES ('devbox-old-1', gen_random_uuid(), true, $1, true, false, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $2::jsonb)`, now, providersJSON)
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers)
+		VALUES ('devbox-old-1', gen_random_uuid(), true, $1, true, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $2::jsonb)`, now, providersJSON)
 	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at)
 		VALUES ('devbox-old-1', $1, 'hash-old-1', $2)`, f.accountID, now)
 	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
@@ -1616,8 +1632,8 @@ func TestPlacementRefusesShortRemainingLifetimeDevbox(t *testing.T) {
 	}
 
 	// Add a newer ready devbox with 8h left (7h40m after wipe budget > 2h floor): run should move there.
-	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, draining, projects, providers)
-		VALUES ('devbox-new-1', gen_random_uuid(), true, $1, true, false, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $2::jsonb)`, now, providersJSON)
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers)
+		VALUES ('devbox-new-1', gen_random_uuid(), true, $1, true, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $2::jsonb)`, now, providersJSON)
 	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at)
 		VALUES ('devbox-new-1', $1, 'hash-new-1', $2)`, f.accountID, now)
 	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
@@ -1710,8 +1726,8 @@ func TestPlacementUsesWorkflowP75AndPrefersNewerBox(t *testing.T) {
 	}
 
 	addBox := func(name string, hardExpiresAt time.Time) {
-		f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, draining, projects, providers)
-			VALUES ($1, gen_random_uuid(), true, $2, true, false, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $3::jsonb)`,
+		f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers)
+			VALUES ($1, gen_random_uuid(), true, $2, true, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $3::jsonb)`,
 			name, now, providersJSON)
 		f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'hash-'||$1, $3)`, name, f.accountID, now)
 		f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)

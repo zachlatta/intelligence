@@ -363,8 +363,8 @@ func (b *Broker) RemoveLeaseHost(ctx context.Context, account int64, host string
 		if err != nil {
 			return err
 		}
-		pdwTag, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $3, revoke_reason = 'policy'
-			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, now)
+		pdwTag, err := tx.Exec(ctx, `UPDATE credentials SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND kind = 'host_pdw' AND revoked_at IS NULL`, account, host, now)
 		if err != nil {
 			return err
 		}

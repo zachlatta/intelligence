@@ -63,7 +63,9 @@ func newLaneRigVia(t *testing.T, via func(url string) string, settle time.Durati
 	running.Go(func() { h.srv.botEngine.Run(ctx, 50*time.Millisecond) })
 	t.Cleanup(func() { cancel(); running.Wait() })
 
-	r.wait("the host to say it keeps lanes", func() bool { return r.str(`SELECT bot_lanes FROM hosts WHERE name = 'host-1'`) == "true" })
+	r.wait("the host to say it keeps lanes", func() bool {
+		return r.str(`SELECT 'bot_lanes' = ANY (features) FROM hosts WHERE name = 'host-1'`) == "true"
+	})
 	allowBotTurns(t, d, "host-1")
 	r.post("/api/bots", `{"slug":"helper","name":"Helper","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5","host":"host-1","ownerMain":false}`, &r.bot)
 	// Its owner lets it run three turns at once; a bot runs one until then.
@@ -440,7 +442,7 @@ func TestARoutineOnASecondComputerEndToEnd(t *testing.T) {
 	}
 	startHostClient(t, "attic-box", r.url, key, second.botsDir, second.daemon)
 	r.wait("the second computer to say it keeps lanes", func() bool {
-		return r.str(`SELECT bot_lanes AND connected FROM hosts WHERE name = 'attic-box'`) == "true"
+		return r.str(`SELECT 'bot_lanes' = ANY (features) AND connected FROM hosts WHERE name = 'attic-box'`) == "true"
 	})
 	allowBotTurns(t, r.d, "attic-box")
 

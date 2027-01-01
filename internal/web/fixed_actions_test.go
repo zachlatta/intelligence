@@ -450,7 +450,7 @@ func TestFixedActionOnATornDownDevboxStartsNoAgentAtHome(t *testing.T) {
 	for _, sql := range []string{
 		`INSERT INTO hosts (name, last_seen, projects) VALUES ('host-2', now(), '[{"directory":"/w/app","name":"app","kind":"git"}]')
 			ON CONFLICT (name) DO UPDATE SET projects = excluded.projects`,
-		`UPDATE hosts SET ephemeral = true, draining = true WHERE name = 'host-1'`,
+		`UPDATE hosts SET ephemeral = true, lifecycle = 'draining' WHERE name = 'host-1'`,
 	} {
 		if _, err := f.d.Owner.Exec(t.Context(), sql); err != nil {
 			t.Fatal(err)

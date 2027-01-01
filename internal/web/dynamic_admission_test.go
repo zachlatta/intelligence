@@ -204,7 +204,7 @@ func TestAHostsCapSetByHandDecidesWithTheDynamicCheckOn(t *testing.T) {
 	}
 	f.pressed(1)
 	f.wantChecks("at the cap", third, "waited by host cap: static f dynamic t on pressure")
-	if got := fmt.Sprint(oneRow(t, f.h, `SELECT max_concurrent_runs, note FROM host_admission_overrides WHERE host = 'host-1'`)); got != "[2 set by hand]" {
+	if got := fmt.Sprint(oneRow(t, f.h, `SELECT limits->'maxConcurrentRuns', limits->>'note' FROM hosts WHERE name = 'host-1'`)); got != "[2 set by hand]" {
 		t.Errorf("the cap = %s", got)
 	}
 	if rec := call(t, f.h, http.MethodDelete, "/api/hosts/host-1/admission", "", sameOriginFetch); rec.Code != http.StatusNoContent {

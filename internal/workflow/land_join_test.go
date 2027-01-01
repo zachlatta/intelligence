@@ -109,7 +109,7 @@ func TestJoinRunningChecksCostNoTry(t *testing.T) {
 	g.exec(`INSERT INTO gate_attestations(account_id,run_id,step,sha,kind,check_name,result,agent_id) VALUES(1,$1,0,$2,'review','review','pass','checker')`, v2, sha)
 	start := func() string {
 		g.wait(time.Second)
-		return g.one(`INSERT INTO commands(host,kind,args,status,created_at,expires_at) VALUES('worker-a',$1,jsonb_build_object('runId',$2::text,'sha',$3::text),'sent',$4,$5) RETURNING id::text`,
+		return g.one(`INSERT INTO commands(host,kind,run_id,args,status,created_at,expires_at) VALUES('worker-a',$1,$2::text::uuid,jsonb_build_object('runId',$2::text,'sha',$3::text),'sent',$4,$5) RETURNING id::text`,
 			hostclient.RunContainerGateKind, v2, sha, g.now, g.now.Add(time.Hour))
 	}
 	pass := func(cmd string) {

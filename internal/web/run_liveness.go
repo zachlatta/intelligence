@@ -53,13 +53,14 @@ func (a *app) reportRunContainerUsage(acct accounts.Account, host string) http.H
 				return err
 			}
 			var gen int
-			var container string
+			var id, container string
 			var prev *int64
 			var prevAt *time.Time
 			var restarts int
 			var gone bool
-			err := tx.QueryRow(r.Context(), `SELECT generation, container_id, cpu_usage_usec, cpu_sampled_at, daemon_restarts, daemon_gone FROM run_containers
-				WHERE run_id = $1 AND removed_at IS NULL FOR UPDATE`, runID).Scan(&gen, &container, &prev, &prevAt, &restarts, &gone)
+			err := tx.QueryRow(r.Context(), `SELECT id::text, generation, container_id, (state ->> 'cpu_usage_usec')::bigint, cpu_sampled_at,
+					coalesce((state ->> 'daemon_restarts')::int, 0), coalesce((state ->> 'daemon_gone')::boolean, false)
+				FROM containers WHERE run_id = $1 AND current AND removed_at IS NULL FOR UPDATE`, runID).Scan(&id, &gen, &container, &prev, &prevAt, &restarts, &gone)
 			switch {
 			case errors.Is(err, pgx.ErrNoRows):
 				return errUsageContainer
@@ -80,9 +81,10 @@ func (a *app) reportRunContainerUsage(acct accounts.Account, host string) http.H
 				}
 			}
 			restarted = in.DaemonRestarts > restarts || in.DaemonGone && !gone
-			_, err = tx.Exec(r.Context(), `UPDATE run_containers SET cpu_usage_usec = $2, cpu_sampled_at = $3, cpu_rate = $4, running = $5,
-				cpu_busy_at = CASE WHEN $6 THEN $3 ELSE cpu_busy_at END, daemon_restarts = greatest(daemon_restarts, $7), daemon_gone = daemon_gone OR $8 WHERE run_id = $1`,
-				runID, usage, now, rate, in.Running, busy, in.DaemonRestarts, in.DaemonGone)
+			_, err = tx.Exec(r.Context(), `UPDATE containers SET cpu_sampled_at = $3, cpu_rate = $4, running = $5, cpu_busy_at = CASE WHEN $6 THEN $3 ELSE cpu_busy_at END,
+				state = jsonb_strip_nulls(state || jsonb_build_object('cpu_usage_usec', $2::bigint, 'daemon_restarts', nullif($7::int, 0), 'daemon_gone', nullif($8::boolean, false)))
+				WHERE id = $1::uuid`,
+				id, usage, now, rate, in.Running, busy, max(in.DaemonRestarts, restarts), in.DaemonGone || gone)
 			return err
 		})
 		if errors.Is(err, errUsageContainer) {

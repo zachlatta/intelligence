@@ -57,13 +57,13 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 	}
 
 	// 3. The requests are readable through read-only SQL; another account sees none of them.
-	sqlCode, sqlRes := sqlPost(t, h, q(`SELECT id::text, name, status, ciphertext IS NULL FROM workflow_run_secrets WHERE run_id = '`+runID+`' ORDER BY position`))
+	sqlCode, sqlRes := sqlPost(t, h, q(`SELECT id::text, name, status, sealed IS NULL FROM run_secrets WHERE run_id = '`+runID+`' ORDER BY position`))
 	if sqlCode != http.StatusOK || len(sqlRes.Rows) != 3 || sqlRes.Rows[0][2] != "pending" || sqlRes.Rows[0][3] != true {
 		t.Fatalf("SQL secret requests = %d %+v", sqlCode, sqlRes)
 	}
 	ids := []string{sqlRes.Rows[0][0].(string), sqlRes.Rows[1][0].(string), sqlRes.Rows[2][0].(string)}
 	otherHeaders, otherKey, otherRun := otherAccount(t, h, d)
-	for _, rel := range []string{"workflow_run_secrets", "audit WHERE run_id = '" + runID + "'"} {
+	for _, rel := range []string{"run_secrets", "audit WHERE run_id = '" + runID + "'"} {
 		rec := call(t, anon(h), http.MethodPost, "/api/sql", q(`SELECT * FROM `+rel), otherHeaders)
 		var res struct{ Rows [][]any }
 		_ = json.Unmarshal(rec.Body.Bytes(), &res)
@@ -90,7 +90,7 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 		t.Fatalf("other account stores into the run = %d %s", rec.Code, rec.Body.String())
 	}
 	var stored int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secrets WHERE status <> 'pending'`).Scan(&stored); err != nil || stored != 0 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_secrets WHERE status <> 'pending'`).Scan(&stored); err != nil || stored != 0 {
 		t.Fatalf("refused stores left %d rows stored (%v)", stored, err)
 	}
 
@@ -107,10 +107,10 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 	// 6. The rows hold only ciphertext, bound to their row: it opens there and nowhere else.
 	var sealed, sealed2 []byte
 	var expires time.Time
-	if err := d.Owner.QueryRow(ctx, `SELECT ciphertext, expires_at FROM workflow_run_secrets WHERE id = $1 AND status = 'stored'`, ids[0]).Scan(&sealed, &expires); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT sealed, expires_at FROM run_secrets WHERE id = $1 AND status = 'stored'`, ids[0]).Scan(&sealed, &expires); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Owner.QueryRow(ctx, `SELECT ciphertext FROM workflow_run_secrets WHERE id = $1`, ids[1]).Scan(&sealed2); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT sealed FROM run_secrets WHERE id = $1`, ids[1]).Scan(&sealed2); err != nil {
 		t.Fatal(err)
 	}
 	var account int64
@@ -124,13 +124,13 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 		t.Errorf("expires in %v, want 7 days", d)
 	}
 	// Swapping the PEM's ciphertext into the key's row does not give the PEM for the key's name.
-	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_run_secrets SET ciphertext = $2 WHERE id = $1`, ids[0], sealed2); err != nil {
+	if _, err := d.Owner.Exec(ctx, `UPDATE run_secrets SET sealed = $2 WHERE id = $1`, ids[0], sealed2); err != nil {
 		t.Fatal(err)
 	}
 	if code, v, _ := fetchSecretAs(t, h, hostKey, runID, "Stripe API key"); code != http.StatusInternalServerError || v != "" {
 		t.Fatalf("swapped ciphertext fetch = %d %q", code, v)
 	}
-	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_run_secrets SET ciphertext = $2 WHERE id = $1`, ids[0], sealed); err != nil {
+	if _, err := d.Owner.Exec(ctx, `UPDATE run_secrets SET sealed = $2 WHERE id = $1`, ids[0], sealed); err != nil {
 		t.Fatal(err)
 	}
 
@@ -211,7 +211,7 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 	}
 
 	// 10. Past its expiry a secret cannot be fetched and is wiped.
-	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_run_secrets SET expires_at = now() - interval '1 second' WHERE id = $1`, ids[2]); err != nil {
+	if _, err := d.Owner.Exec(ctx, `UPDATE run_secrets SET expires_at = now() - interval '1 second' WHERE id = $1`, ids[2]); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, m := fetchSecretAs(t, h, hostKey, runID, "PIN"); code != http.StatusConflict || !strings.Contains(m, "expired") {
@@ -229,11 +229,11 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 		t.Fatalf("cancel = %d %s", rec.Code, rec.Body.String())
 	}
 	var left int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND ciphertext IS NOT NULL`, runID).Scan(&left); err != nil || left != 0 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND sealed IS NOT NULL`, runID).Scan(&left); err != nil || left != 0 {
 		t.Fatalf("%d ciphertexts left after the run ended (%v)", left, err)
 	}
 	var reason string
-	if err := d.Owner.QueryRow(ctx, `SELECT purge_reason FROM workflow_run_secrets WHERE id = $1`, ids[1]).Scan(&reason); err != nil || reason != "run_ended" {
+	if err := d.Owner.QueryRow(ctx, `SELECT purge_reason FROM run_secrets WHERE id = $1`, ids[1]).Scan(&reason); err != nil || reason != "run_ended" {
 		t.Fatalf("PEM purge reason = %q (%v)", reason, err)
 	}
 	if code, _, m := fetchSecretAs(t, h, hostKey, runID, "Deploy key"); code != http.StatusConflict || !strings.Contains(m, "ended") {
@@ -262,7 +262,7 @@ func TestWorkflowSecretPurgeExpired(t *testing.T) {
 	}
 	var status, reason string
 	var gone bool
-	if err := d.Owner.QueryRow(context.Background(), `SELECT status, purge_reason, ciphertext IS NULL FROM workflow_run_secrets WHERE id = $1`, id).Scan(&status, &reason, &gone); err != nil {
+	if err := d.Owner.QueryRow(context.Background(), `SELECT status, purge_reason, sealed IS NULL FROM run_secrets WHERE id = $1`, id).Scan(&status, &reason, &gone); err != nil {
 		t.Fatal(err)
 	}
 	if status != "purged" || reason != "expired" || !gone {
@@ -306,7 +306,7 @@ func TestWorkflowSecretUnconfiguredStoresNothing(t *testing.T) {
 		t.Fatalf("plain reply = %d %s", rec.Code, rec.Body.String())
 	}
 	var status string
-	if err := d.Owner.QueryRow(context.Background(), `SELECT status FROM workflow_run_secrets WHERE id = $1`, id).Scan(&status); err != nil || status != "dismissed" {
+	if err := d.Owner.QueryRow(context.Background(), `SELECT status FROM run_secrets WHERE id = $1`, id).Scan(&status); err != nil || status != "dismissed" {
 		t.Fatalf("after a plain reply: %q %v", status, err)
 	}
 }
@@ -342,7 +342,7 @@ func TestWorkflowSecretsWorkForEveryAccount(t *testing.T) {
 		t.Fatalf("first account's host fetches other's secret = %d", code)
 	}
 	// Nor read it through SQL.
-	_, res := sqlPost(t, h, q(`SELECT id FROM workflow_run_secrets`))
+	_, res := sqlPost(t, h, q(`SELECT id FROM run_secrets`))
 	if len(res.Rows) != 0 {
 		t.Fatalf("first account reads other's secrets: %+v", res.Rows)
 	}
@@ -427,7 +427,7 @@ func TestWorkflowPlainReplyTellsOrchestratorSecretsWereDismissed(t *testing.T) {
 		t.Errorf("secrets_dismissed events = %q", events)
 	}
 	var pending int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND (status <> 'dismissed' OR ciphertext IS NOT NULL)`, runID).Scan(&pending); err != nil || pending != 0 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND (status <> 'dismissed' OR sealed IS NOT NULL)`, runID).Scan(&pending); err != nil || pending != 0 {
 		t.Fatalf("%d secret rows not dismissed (%v)", pending, err)
 	}
 	page := call(t, h, http.MethodGet, "/workflow-runs/"+runID, "", nil).Body.String()
@@ -616,7 +616,7 @@ func TestSealedInputLeavesTheOpenAsk(t *testing.T) {
 		t.Fatalf("input = %d %s", code, answer)
 	}
 	g.wantSealed("host key", commandText(t, nextMessage(t, g.host)), "Input credential", inputSecret)
-	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND name = 'Credential' AND status = 'pending'`, g.run); n != 1 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND name = 'Credential' AND status = 'pending'`, g.run); n != 1 {
 		t.Errorf("%d secrets asked for, want the one", n)
 	}
 }

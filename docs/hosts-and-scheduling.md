@@ -335,7 +335,7 @@ Every host measures itself (`internal/resources`) and sends each finished minute
   `/proc/self/mounts`, each device once, a ZFS pool once, network filesystems left out, as statfs
   on one whose server is gone can hang; macOS: `df -kPl`, its Data volume and external volumes,
   not Xcode's read-only simulator images).
-  The newest reading replaces the host's rows in `host_filesystems` (`used_frac` is how full).
+  The newest reading replaces `hosts.filesystems` (`filesystems_at` is its minute).
 - Each agent, every 15 seconds: its processes are those whose environment names it
   (`PASEO_AGENT_ID`, which commands inherit); a minute keeps their most memory (proportional set
   size on Linux, resident size on macOS) and how many there were. On macOS this walks the current
@@ -346,9 +346,7 @@ Every host measures itself (`internal/resources`) and sends each finished minute
   short-lived commands (`cpu_source` says which).
 
 The server keeps 90 days of minutes (OOM kills are kept). `host_current` is each host's newest
-minute (with `load1_per_cpu`, `cpu_steal_avg_pct`, `cpu_steal_max_pct`, and `cpu_exec_avg_pct`);
-`host_days` sums days (the day's executing and stolen CPU, highest load, fullest home filesystem,
-busiest disk and bytes read and written).
+minute (with `load1_per_cpu`, `cpu_steal_avg_pct`, `cpu_steal_max_pct`, and `cpu_exec_avg_pct`).
 
 ### Host capacity
 
@@ -360,26 +358,24 @@ OCI runtimes (`docker info`); its NVIDIA GPUs (`nvidia-smi --query-gpu`: index, 
 MIG mode; `hosts.gpu_error` says why they could not be read, and a host without NVIDIA tools has
 none); its pool and labels (`HOST_POOL`, `HOST_LABELS`); how many runs it takes at once
 (`HOST_RUN_SLOTS`); and what it keeps for itself (`system_reserved`: 1 CPU, 2 GiB and 20 GiB). The
-server keeps it on the host's row (`capacity_at` is when) and its GPUs in `host_gpus`, replaced
+server keeps it on the host's row (`capacity_at` is when), its GPUs in `gpus`, replaced
 whole, and refuses a frame with a bad pool, label, runtime or GPU. An older server refuses the frame
 too; the host then does not send it again on that stream.
 
 `host_capacity` reads, per host, its `allocatable_cpus`, `allocatable_mem` and `allocatable_disk`
-(capacity less `system_reserved` and the host's `host_admission_overrides` reserves), what is free
+(capacity less `system_reserved` and the reserves of `hosts.limits`), what is free
 now (`cpus_free` and `mem_free` from its newest minute, null without one in the last 3 minutes;
 `disk_free`), `gpus` and `gpu_vram_bytes`, and `slots` (the smaller of `run_slots` and the
-override's `max_concurrent_runs`; null when neither limits), `active_runs` and `slots_free`.
+limits' `maxConcurrentRuns`; null when neither limits), `active_runs` and `slots_free`.
 
 `hosts.runtime` (`paseo`, the default; `container`; `both`) and `hosts.lifecycle` (`enrolling`,
 `ready`, the default, `draining`, `drained`, `retired`, `lost`) are for V2's container runs and
 its pool scheduler (below). A host running with `HOST_RUNNER=on` reports `runner: true` in its
 capacity frame, which upgrades `hosts.runtime` from `paseo` to `both` automatically (preserving
 `container`-only hosts) and drops `both` back to `paseo` if `HOST_RUNNER` is turned off; an owner
-can also set a host's runtime directly with `POST /api/hosts/{host}/runtime`. A trigger keeps
-`hosts.draining`, which the queue,
-start retries and the devbox reconciler use, in step with `lifecycle`: setting either sets the other
-(`draining` is `lifecycle` `draining` or `drained`). An `enrolling` host becomes `ready` when its first
-capacity frame arrives. Nothing in V1's queue reads the capacity: it still admits by host minutes.
+can also set a host's runtime directly with `POST /api/hosts/{host}/runtime`. `hosts.draining`, which the
+queue, start retries and the devbox reconciler read, is worked out from `lifecycle` (`draining` or
+`drained`); nothing sets it. An `enrolling` host becomes `ready` when its first capacity frame arrives. Nothing in V1's queue reads the capacity: it still admits by host minutes.
 
 ### Pool scheduler (V2)
 
@@ -426,7 +422,7 @@ its run credentials revoked (`host_lost`), a `host_lost` event, and waits in its
 of the others, to go on from its current step on another host: once. That placement is a
 `reschedule` in `workflow_run_host_moves`. A run that loses a second host fails. An intermittent
 host that is away keeps its runs. What a lost host still runs of a run that moved or ended is
-cleaned up when the host is back (`run_container_cleanups`; Run containers, Host commands).
+cleaned up when the host is back (`containers.cleanup_status`; Run containers, Host commands).
 
 
 ### The eBPF probe

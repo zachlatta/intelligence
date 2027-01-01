@@ -172,8 +172,8 @@ func TestTriesAreBooked(t *testing.T) {
 	}
 	begin := func(minutes int) {
 		t.Helper()
-		f.exec(`INSERT INTO run_environment_tries (run_id, account_id, host, container_id, generation, commit_sha, fingerprint, source, mem, started_at, expires_at)
-			SELECT id, account_id, 'host-a', 'c', 0, repeat('a', 40), repeat('b', 64), '', 6::bigint << 30, $2, $2::timestamptz + $3 * interval '1 minute' FROM workflow_runs WHERE id = $1`,
+		f.exec(`INSERT INTO containers (kind, status, run_id, account_id, host, container_id, commit_sha, fingerprint, mem, created_at, expires_at)
+			SELECT 'try', 'running', id, account_id, 'host-a', 'c', repeat('a', 40), repeat('b', 64), 6::bigint << 30, $2, $2::timestamptz + $3 * interval '1 minute' FROM workflow_runs WHERE id = $1`,
 			run, f.now, minutes)
 	}
 	begin(10)
@@ -185,19 +185,19 @@ func TestTriesAreBooked(t *testing.T) {
 		t.Fatal("a waiting run's try books nothing")
 	}
 	f.pass()
-	if got := f.str(`SELECT result FROM run_environment_tries`); got != "running" {
+	if got := f.str(`SELECT status FROM containers`); got != "running" {
 		t.Fatalf("a try in its time is %s", got)
 	}
 	f.now = f.now.Add(11 * time.Minute)
 	f.exec(`UPDATE hosts SET last_seen = $1`, f.now)
 	f.pass()
-	if got := f.str(`SELECT result FROM run_environment_tries`); got != "interrupted" {
+	if got := f.str(`SELECT status FROM containers`); got != "interrupted" {
 		t.Fatalf("a try past its time is %s", got)
 	}
 	begin(10)
 	f.finish(run)
 	f.pass()
-	if n := f.num(`SELECT count(*) FROM run_environment_tries WHERE result = 'interrupted' AND finished_at IS NOT NULL`); n != 2 {
+	if n := f.num(`SELECT count(*) FROM containers WHERE status = 'interrupted' AND finished_at IS NOT NULL`); n != 2 {
 		t.Fatalf("%d tries are over once their run is", n)
 	}
 }

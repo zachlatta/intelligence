@@ -1,6 +1,6 @@
 // Narrow read-only SQL tokens on the account page (/account#sql-tokens): create one with
 // POST /api/sql-tokens (its isql_ token is shown once, then hidden), list the live ones from
-// sql_read_token_status through /api/sql, and revoke one with POST /api/sql-tokens/{id}/revoke.
+// credentials through /api/sql, and revoke one with POST /api/sql-tokens/{id}/revoke.
 
 const jsonHeaders = { "Content-Type": "application/json" };
 

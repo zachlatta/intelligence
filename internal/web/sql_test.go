@@ -161,6 +161,26 @@ func TestSQLNamesTheColumnsThereAre(t *testing.T) {
 	}
 }
 
+// A table whose rows moved stays for a release as old_<name>. A query by its name is answered with where they are, never with the copy, which grows old.
+func TestSQLNamesWhereATablesRowsWent(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	if _, err := d.Owner.Exec(context.Background(), `CREATE TABLE old_kettle_logs (id bigint);
+		COMMENT ON TABLE old_kettle_logs IS 'Its rows are in kettles, with kind = ''log''';
+		CREATE TABLE kettle_log_lines (id bigint)`); err != nil {
+		t.Fatal(err)
+	}
+	for query, want := range map[string]string{
+		"SELECT id FROM kettle_logs":        "Its rows are in kettles, with kind = 'log'",
+		"SELECT id FROM public.kettle_logs": "Its rows are in kettles, with kind = 'log'",
+		"SELECT id FROM kettle_log":         "Tables and views with names like it:\nkettle_log_lines",
+	} {
+		if code, r := sqlPost(t, h, q(query)); code != http.StatusBadRequest || r.Hint != want {
+			t.Errorf("%s: %d hint %q, want %q", query, code, r.Hint, want)
+		}
+	}
+}
+
 func TestSQLTimesOut(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)

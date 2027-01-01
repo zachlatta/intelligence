@@ -2,6 +2,9 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,11 +14,12 @@ import (
 )
 
 // RecordHost stores a host's host report, received at at. Minutes already stored (a retried send)
-// are replaced.
+// are replaced. What it says of the host's own row comes after the minutes, which the queue waits for:
+// the report of the host's agents may hold that row for long.
 func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Report, at time.Time) error {
-	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+	var newest *resources.Minute // with a reading of its filesystems
+	if err := pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		b := &pgx.Batch{}
-		var newest *resources.Minute
 		for i, m := range rep.Minutes {
 			b.Queue(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, cpu_max_pct, cpu_steal_avg_pct, cpu_steal_max_pct, load1, load5, load15,
 				mem_total, mem_available_min, swap_total, swap_used_max, disk_total, disk_available_min,
@@ -46,17 +50,6 @@ func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Re
 				newest = &rep.Minutes[i]
 			}
 		}
-		if newest != nil {
-			// the newest reading replaces the host's filesystems, unless a newer one is stored
-			b.Queue(`DELETE FROM host_filesystems WHERE host = $1 AND minute <= $2`, host, newest.Minute)
-			for _, f := range newest.Filesystems {
-				b.Queue(`INSERT INTO host_filesystems (host, mount, device, fs_type, total, available, minute)
-					SELECT $1, $2, $3, $4, $5, $6, $7
-					WHERE NOT EXISTS (SELECT 1 FROM host_filesystems WHERE host = $1 AND minute > $7)
-					ON CONFLICT (host, mount) DO NOTHING`,
-					host, f.Mount, f.Device, f.Type, int64(f.Total), int64(f.Available), newest.Minute)
-			}
-		}
 		for _, a := range rep.Agents {
 			if a.AgentID == "" {
 				continue
@@ -73,22 +66,43 @@ func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Re
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING`,
 				host, o.At, o.PID, o.Comm, o.AgentID, int64(o.AnonRSS), int64(o.FileRSS), int64(o.ShmemRSS))
 		}
-		if p := rep.Probe; p != nil {
-			if p.Unsupported {
-				b.Queue(`DELETE FROM host_probes WHERE host = $1`, host)
-			} else {
-				b.Queue(`INSERT INTO host_probes (host, running, version, error, tracked, received_at) VALUES ($1, $2, $3, $4, $5, $6)
-					ON CONFLICT (host) DO UPDATE SET running = EXCLUDED.running, version = EXCLUDED.version, error = EXCLUDED.error,
-					tracked = EXCLUDED.tracked, received_at = EXCLUDED.received_at`,
-					host, p.Running, p.Version, p.Error, p.Tracked, at)
-			}
-		}
-		if err := tx.SendBatch(ctx, b).Close(); err != nil {
+		b.Queue(notifySQL, HostResourcesTopic(host))
+		return tx.SendBatch(ctx, b).Close()
+	}); err != nil {
+		return err
+	}
+	b := &pgx.Batch{}
+	if newest != nil {
+		filesystems, err := json.Marshal(storedFilesystems(newest.Filesystems))
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, notifySQL, HostResourcesTopic(host))
-		return err
-	})
+		b.Queue(`UPDATE hosts SET filesystems = $2, filesystems_at = $3 WHERE name = $1 AND (filesystems_at IS NULL OR filesystems_at <= $3)`,
+			host, filesystems, newest.Minute)
+	}
+	if p := rep.Probe; p != nil && p.Unsupported {
+		b.Queue(`UPDATE hosts SET state = state - 'probe' WHERE name = $1 AND state ? 'probe'`, host)
+	} else if p != nil {
+		b.Queue(`UPDATE hosts SET state = state || jsonb_build_object('probe', jsonb_build_object('running', $2::boolean, 'version', $3::text,
+			'error', $4::text, 'tracked', $5::int, 'received_at', $6::timestamptz)) WHERE name = $1`, host, p.Running, p.Version, p.Error, p.Tracked, at)
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	b.Queue(notifySQL, HostResourcesTopic(host))
+	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error { return tx.SendBatch(ctx, b).Close() })
+}
+
+// storedFilesystems is fs as hosts.filesystems keeps it: each mount once, and sizes that a bigint holds.
+func storedFilesystems(fs []resources.Filesystem) []resources.Filesystem {
+	out := []resources.Filesystem{}
+	for _, f := range fs {
+		if !slices.ContainsFunc(out, func(o resources.Filesystem) bool { return o.Mount == f.Mount }) {
+			f.Total, f.Available = min(f.Total, math.MaxInt64), min(f.Available, math.MaxInt64)
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func i64(p *uint64) *int64 {
@@ -279,17 +293,21 @@ func (r *Registry) HostResources(ctx context.Context) (map[string]*HostNow, erro
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = r.p.Query(ctx, `SELECT host, mount, device, fs_type, total, available, coalesce(used_frac, 0), minute
-		FROM host_filesystems ORDER BY host, mount`)
+	rows, err = r.p.Query(ctx, `SELECT h.name, f->>'mount' AS mount, coalesce(f->>'device', ''), coalesce(f->>'type', ''),
+			(f->>'total')::bigint, (f->>'available')::bigint, h.filesystems_at
+		FROM hosts h, jsonb_array_elements(h.filesystems) f ORDER BY h.name, mount`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var host string
 		var f FilesystemRow
-		if err := rows.Scan(&host, &f.Mount, &f.Device, &f.Type, &f.Total, &f.Available, &f.UsedFrac, &f.Minute); err != nil {
+		if err := rows.Scan(&host, &f.Mount, &f.Device, &f.Type, &f.Total, &f.Available, &f.Minute); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if f.Total > 0 {
+			f.UsedFrac = float64(f.Total-f.Available) / float64(f.Total)
 		}
 		f.Minute = f.Minute.UTC()
 		h := get(host)
@@ -299,7 +317,8 @@ func (r *Registry) HostResources(ctx context.Context) (map[string]*HostNow, erro
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = r.p.Query(ctx, "SELECT host, running, version, error, tracked, received_at FROM host_probes")
+	rows, err = r.p.Query(ctx, `SELECT name, (p->>'running')::boolean, p->>'version', p->>'error', (p->>'tracked')::int, (p->>'received_at')::timestamptz
+		FROM hosts, LATERAL (SELECT state->'probe') s(p) WHERE p IS NOT NULL`)
 	if err != nil {
 		return nil, err
 	}

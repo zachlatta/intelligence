@@ -79,7 +79,7 @@ func (a *app) revokeWorkflowAPIKey(v viewer) http.HandlerFunc {
 	}
 }
 
-// workflowAPIKeyRow is one row of workflow_api_keys as shown on the workflow editor page.
+// workflowAPIKeyRow is one of a workflow's API keys as shown on the workflow editor page.
 type workflowAPIKeyRow struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
@@ -90,8 +90,8 @@ type workflowAPIKeyRow struct {
 }
 
 func readWorkflowAPIKeys(ctx context.Context, p *pgxpool.Pool, workflowID string) ([]workflowAPIKeyRow, error) {
-	rows, err := p.Query(ctx, `SELECT id::text, name, key_prefix, created_at, last_used_at, revoked_at
-		FROM workflow_api_keys WHERE workflow_id = $1 ORDER BY created_at DESC, id DESC`, workflowID)
+	rows, err := p.Query(ctx, `SELECT id::text, name, prefix, created_at, last_used_at, revoked_at
+		FROM credentials WHERE kind = 'workflow' AND owner_id = $1 ORDER BY created_at DESC, id DESC`, workflowID)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +425,7 @@ func readRunEventsWithID(ctx context.Context, p *pgxpool.Pool, runID string, aft
 		coalesce(e.api_key_id::text, ''), coalesce(ek.name, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_model_suggestions s ON s.id = e.suggestion_id
-		LEFT JOIN workflow_api_keys ek ON ek.id = e.api_key_id
+		LEFT JOIN credentials ek ON ek.id = e.api_key_id
 		WHERE e.run_id = $1 AND e.id > $2 ORDER BY e.id`, runID, afterID)
 	if err != nil {
 		return nil, nil, err

@@ -17,7 +17,7 @@ func (f *quotaRun) onBox() {
 	f.t.Helper()
 	keyOf(f.t, f.h, "host-2")
 	f.exec(`INSERT INTO hosts (name, last_seen) VALUES ('host-2', now()) ON CONFLICT (name) DO NOTHING`)
-	f.exec(`UPDATE hosts SET projects = '[{"directory":"/w/app","name":"app","kind":"git"}]', run_handovers = true WHERE name = 'host-2'`)
+	f.exec(`UPDATE hosts SET projects = '[{"directory":"/w/app","name":"app","kind":"git"}]', features = array_append(features, 'run_handovers') WHERE name = 'host-2'`)
 	f.exec(`UPDATE hosts SET ephemeral = true WHERE name = 'host-1'`)
 }
 
@@ -150,7 +150,7 @@ func TestAQuotaHandoffAtHomeKeepsWhatWasCommittedThere(t *testing.T) {
 // waitsForClient has run come home with saved work that host-1's client cannot start it from yet.
 func waitsForClient(t *testing.T, exec func(sql string, args ...any), run string) {
 	t.Helper()
-	exec(`UPDATE hosts SET run_handovers = false WHERE name = 'host-1'`)
+	exec(`UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE name = 'host-1'`)
 	exec(`INSERT INTO run_handovers (account_id, run_id, from_host, branch, head, bytes, started_at, stored_at)
 		SELECT account_id, id, 'box-1', 'wf-work', $2, 1, now(), now() FROM workflow_runs WHERE id = $1`, run, movedHead)
 }

@@ -171,7 +171,7 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		return nil, err
 	}
 	secrets := map[string]bool{}
-	rows, err = p.Query(ctx, `SELECT DISTINCT run_id::text FROM workflow_run_secrets WHERE status = 'pending' AND run_id = ANY($1::uuid[])`, ids)
+	rows, err = p.Query(ctx, `SELECT DISTINCT run_id::text FROM run_secrets WHERE status = 'pending' AND run_id = ANY($1::uuid[])`, ids)
 	if err != nil {
 		return nil, err
 	}

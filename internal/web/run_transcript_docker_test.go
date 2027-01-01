@@ -76,7 +76,7 @@ func TestRunTranscriptOnDocker(t *testing.T) {
 	watchTranscripts(t, g.w)
 	_, digest, _ := strings.Cut(image, "@")
 	publishTestImage(t, g.d, digest)
-	needsExec(t, g.d, "UPDATE runtime_images SET image=split_part($1,'@',1),image_ref=$1 WHERE digest=$2", image, digest)
+	needsExec(t, g.d, "UPDATE images SET ref=$1 WHERE id=$2", image, digest)
 	repo := (&url.URL{Scheme: "file", Path: runner.WorkDir + "/app.git"}).String()
 	run := g.start(g.workflow("Ship it", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: repo})), "Prune the trees")
 	t.Cleanup(func() { _, _ = g.m.Remove(context.Background(), run, false) })

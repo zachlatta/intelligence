@@ -317,7 +317,7 @@ func (g *Rig) End(run, why string) {
 func (g *Rig) Container(run string) string {
 	g.T.Helper()
 	var name string
-	if err := g.D.Owner.QueryRow(g.T.Context(), `SELECT container_id FROM run_containers WHERE run_id = $1`, run).Scan(&name); err != nil {
+	if err := g.D.Owner.QueryRow(g.T.Context(), `SELECT container_id FROM containers WHERE run_id = $1 AND current`, run).Scan(&name); err != nil {
 		g.T.Fatal(err)
 	}
 	return name

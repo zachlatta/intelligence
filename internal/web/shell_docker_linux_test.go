@@ -73,11 +73,11 @@ func TestShellOnDocker(t *testing.T) {
 	acct := g.h.acct.ID
 	_, digest, _ := strings.Cut(image, "@")
 	// The newest image is the one that a session runs.
-	if _, err := g.d.Owner.Exec(t.Context(), `DELETE FROM runtime_images`); err != nil {
+	if _, err := g.d.Owner.Exec(t.Context(), `DELETE FROM images`); err != nil {
 		t.Fatal(err)
 	}
 	publishTestImage(t, g.d, digest)
-	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE runtime_images SET image_ref = $1`, image); err != nil {
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE images SET ref = $1 WHERE kind = 'runtime'`, image); err != nil {
 		t.Fatal(err)
 	}
 	issuer := func() {

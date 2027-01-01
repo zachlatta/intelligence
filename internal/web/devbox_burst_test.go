@@ -317,7 +317,7 @@ func TestBurstRehomingMovesUnlaunchedQueuedRunsOntoReadyDevbox(t *testing.T) {
 	}
 
 	// 4. A draining devbox must NOT receive new queued runs.
-	if _, err := f.d.Owner.Exec(context.Background(), `UPDATE hosts SET draining = true WHERE name = 'devbox-ready-1'`); err != nil {
+	if _, err := f.d.Owner.Exec(context.Background(), `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'devbox-ready-1'`); err != nil {
 		t.Fatal(err)
 	}
 	run2 := startRun(t, f.h, f.wf, "should stay queued while draining")
