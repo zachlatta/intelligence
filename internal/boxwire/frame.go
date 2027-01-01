@@ -37,6 +37,9 @@ type Report struct {
 }
 
 type Assignment struct {
+	RunID                                                   string
+	CPUs                                                    float64
+	MemoryMB                                                int
 	Fresh                                                   bool
 	Placed                                                  time.Time
 	ID, Session, Repo, Branch, Host, Phase, Image, Manifest string

@@ -25,11 +25,27 @@ func idleDecision(age time.Duration, attached, active bool) string {
 
 // Report is accepted only for the host and generation that hold the disk.
 // A missing probe can never be evidence of inactivity.
-func (s Store) Report(ctx context.Context, a Actor, k Key, phase string, active bool, manifest string) error {
+func (s Store) Report(ctx context.Context, a Owner, k Key, phase string, active bool, manifest string) error {
 	return s.Observe(ctx, a, boxwire.Report{ID: k.ID, Generation: k.Generation, Phase: phase, Active: active, Manifest: manifest})
 }
 
-func (s Store) Observe(ctx context.Context, a Actor, in boxwire.Report) error {
+// ObserveHost resolves the owner on the server. A reporting host cannot
+// supply a run identity or report another placement's generation.
+func (s Store) ObserveHost(ctx context.Context, host Personal, in boxwire.Report) error {
+	var runID string
+	if err := s.DB.QueryRow(ctx, `SELECT coalesce(b.run_id::text,'') FROM boxes b
+ JOIN box_placements p ON p.box_id=b.id
+ WHERE b.account_id=$1 AND b.id=$2 AND b.generation=$3 AND p.host=$4`, host.Account, in.ID, in.Generation, host.Host).Scan(&runID); err != nil {
+		return err
+	}
+	if runID != "" {
+		return s.Observe(ctx, Workflow{Account: host.Account, RunID: runID, reportingHost: host.Host}, in)
+	}
+	return s.Observe(ctx, host, in)
+}
+
+func (s Store) Observe(ctx context.Context, o Owner, in boxwire.Report) error {
+	a := o.binding()
 	k := Key{ID: in.ID, Generation: in.Generation}
 	phase, active, manifest := in.Phase, in.Active, in.Manifest
 	var kinds []string
@@ -42,12 +58,17 @@ func (s Store) Observe(ctx context.Context, a Actor, in boxwire.Report) error {
 		kinds = []string{"unknown"}
 	}
 	return s.change(ctx, a, k, "", func(tx pgx.Tx, b Status) error {
-		if a.Host != b.Host {
+		if a.Host != b.Host && !(a.kind == "workflow" && a.Host == "") {
 			return ErrConflict
 		}
 		now := s.Now()
 		switch phase {
 		case "running":
+			if b.runID != "" {
+				if host, err := a.admittedHost(ctx, tx); err != nil || host != b.Host {
+					return ErrConflict
+				}
+			}
 			if b.Phase != "running" && b.Phase != "starting" {
 				return ErrConflict
 			}
@@ -56,7 +77,10 @@ func (s Store) Observe(ctx context.Context, a Actor, in boxwire.Report) error {
 				return err
 			}
 			active = active || b.Phase == "starting"
-			decision := idleDecision(now.Sub(b.LastActivity), attached, active)
+			decision := ""
+			if b.runID == "" {
+				decision = idleDecision(now.Sub(b.LastActivity), attached, active)
+			}
 			if decision == "stop" {
 				if err := stop(ctx, tx, b, now); err != nil {
 					return err
@@ -125,27 +149,31 @@ func (s Store) Sweep(ctx context.Context) error {
 	// Display sockets are process-local. Expire an abandoned attachment
 	// after a server restart without ending its terminal.
 	if _, err := s.DB.Exec(ctx, `UPDATE box_terminals SET state='detached',detached_at=$1
- WHERE state='attached' AND last_activity_at<$1::timestamptz-interval '90 seconds'`, now); err != nil {
+ WHERE state='attached' AND last_activity_at<$1::timestamptz-interval '90 seconds'
+ AND EXISTS (SELECT FROM boxes b WHERE b.id=box_terminals.box_id AND b.owner_kind='personal')`, now); err != nil {
 		return err
 	}
-	rows, err := s.DB.Query(ctx, `SELECT b.account_id,b.id::text,b.generation FROM boxes b
+	rows, err := s.DB.Query(ctx, `SELECT b.account_id,b.id::text,b.generation,coalesce(b.run_id::text,'') FROM boxes b
  JOIN box_placements p ON p.box_id=b.id LEFT JOIN hosts h ON h.name=p.host
- WHERE b.owner_kind='personal' AND (b.phase='queued' OR
+ WHERE (b.owner_kind='personal' AND (b.phase='queued' OR
  (b.phase='stopped' AND b.stopped_at<=$1::timestamptz-interval '30 days' AND b.reminder_sent_at IS NULL) OR
  (b.phase IN ('running','starting') AND (h.name IS NULL OR h.lifecycle IN ('retired','lost') OR h.archived_at IS NOT NULL
  OR NOT EXISTS (SELECT FROM host_keys k WHERE k.host=h.name AND k.account_id=b.account_id)
- OR h.ephemeral OR h.last_seen<$1::timestamptz-interval '5 minutes' OR NOT EXISTS(SELECT FROM shell_sessions e WHERE e.box_id=b.id AND e.ended_at IS NULL))))
+ OR h.ephemeral OR h.last_seen<$1::timestamptz-interval '5 minutes' OR NOT EXISTS(SELECT FROM shell_sessions e WHERE e.box_id=b.id AND e.ended_at IS NULL)))))
+ OR (b.owner_kind='workflow' AND b.phase IN ('running','starting') AND NOT EXISTS
+ (SELECT FROM workflow_runs r WHERE r.id=b.run_id AND r.host=p.host AND r.status IN ('starting','running')))
  ORDER BY b.updated_at`, now)
 	if err != nil {
 		return err
 	}
 	type item struct {
 		account int64
+		runID   string
 		k       Key
 	}
 	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (item, error) {
 		var x item
-		err := r.Scan(&x.account, &x.k.ID, &x.k.Generation)
+		err := r.Scan(&x.account, &x.k.ID, &x.k.Generation, &x.runID)
 		return x, err
 	})
 	if err != nil {
@@ -153,11 +181,14 @@ func (s Store) Sweep(ctx context.Context) error {
 	}
 	var failures []error
 	for _, x := range items {
-		a := Actor{Account: x.account}
+		a := Personal{Account: x.account}.binding()
+		if x.runID != "" {
+			a = Workflow{Account: x.account, RunID: x.runID}.binding()
+		}
 		err = s.change(ctx, a, x.k, "", func(tx pgx.Tx, b Status) error {
 			switch b.Phase {
 			case "queued":
-				return place(ctx, tx, a.Account, b.ID, now)
+				return a.place(ctx, tx, b.ID, now)
 			case "stopped":
 				if b.Reminder != nil || b.Stopped == nil || now.Sub(*b.Stopped) < 30*24*time.Hour {
 					return nil
@@ -167,6 +198,16 @@ func (s Store) Sweep(ctx context.Context) error {
 				}
 				return record(ctx, tx, a, b, "retained_30_days")
 			case "starting", "running":
+				if b.runID != "" {
+					var current bool
+					if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM workflow_runs WHERE id=$1 AND host=$2 AND status IN ('starting','running'))", b.runID, b.Host).Scan(&current); err != nil || current {
+						return err
+					}
+					if err := stop(ctx, tx, b, now); err != nil {
+						return err
+					}
+					return record(ctx, tx, a, b, "run_ended")
+				}
 				var available bool
 				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM hosts h JOIN shell_sessions e ON e.host=h.name
  WHERE e.box_id=$1 AND e.ended_at IS NULL AND NOT h.ephemeral AND EXISTS(SELECT FROM host_keys k WHERE k.host=h.name AND k.account_id=e.account_id) AND h.lifecycle NOT IN ('lost','retired') AND h.archived_at IS NULL AND h.last_seen>=$2)`, b.ID, now.Add(-5*time.Minute)).Scan(&available); err != nil || available {
@@ -187,4 +228,24 @@ func (s Store) Sweep(ctx context.Context) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (s Store) Sync(ctx context.Context, actor Personal, providers []string) ([]boxwire.Assignment, error) {
+	rows, err := s.DB.Query(ctx, `SELECT b.id::text,b.generation,b.repo,b.branch,b.image,b.phase,p.host,p.placed_at,coalesce(b.run_id::text,''),p.req_cpus,greatest(1,p.req_mem/1048576),
+ coalesce(e.id::text,''),coalesce(b.snapshot_meta->>'manifest',''), b.storage_path='' FROM boxes b JOIN box_placements p ON p.box_id=b.id
+ LEFT JOIN shell_sessions e ON e.box_id=b.id AND e.generation=b.generation AND e.ended_at IS NULL
+ WHERE b.account_id=$1 AND p.host=$2 AND (
+   b.phase IN ('stopping','removing') OR
+   (b.phase IN ('starting','running') AND p.lost_at IS NULL AND (
+     (b.owner_kind='personal' AND e.id IS NOT NULL) OR
+     EXISTS (SELECT FROM workflow_runs r WHERE r.id=b.run_id AND r.account_id=b.account_id
+             AND r.host=p.host AND r.status IN ('starting','running')))))`, actor.Account, actor.Host)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (boxwire.Assignment, error) {
+		j := boxwire.Assignment{Providers: providers}
+		err := row.Scan(&j.ID, &j.Generation, &j.Repo, &j.Branch, &j.Image, &j.Phase, &j.Host, &j.Placed, &j.RunID, &j.CPUs, &j.MemoryMB, &j.Session, &j.Manifest, &j.Fresh)
+		return j, err
+	})
 }

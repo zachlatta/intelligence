@@ -1989,6 +1989,19 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   again from `run.json` in each run's directory, and goes on with a start whose environment was being
   made ready (Repository environments, A replaced host client).
 
+### Box ownership
+
+The box store, host sync and runner share one lifecycle for a workspace and
+its container generations. A personal box uses a shell session per generation.
+A workflow box adopts the scheduler's existing admission and uses the run's
+credentials and broker policy. The host checks the box generation and keeps
+the relay token outside the guest. Workflow boxes allow command execution
+through the workflow adapter. Interactive attach, phone viewing, idle stop
+and retention reminders apply only to personal boxes.
+
+The workflow adapter is exercised in tests. Live V2 runs still use their
+existing container lifecycle.
+
 ### Personal boxes
 
 Run `intelligence shell --repo acme/app --branch topic` from a connected computer.
@@ -2009,7 +2022,7 @@ The Shells page and `intelligence shell list` show where the box is and why it w
 - Use `intelligence shell stop <id>` to revoke access and release compute.
   This ends processes. Files remain on the assigned host. `intelligence shell resume <id>`
   waits for that host and requests fresh credentials. Storage has no automatic failover.
-- A connected display, foreground job, active command or busy daemon agent prevents
+- A connected display, foreground or background job, or busy daemon agent prevents
   idle stop. A failed activity probe counts as busy. At 23 hours the box records a
   warning. At 24 hours the controller checks again under the box lock and stops it.
   After 30 days stopped, the Shells page reminds you that files are still there.

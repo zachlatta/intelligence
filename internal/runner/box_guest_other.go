@@ -7,4 +7,4 @@ import (
 	"errors"
 )
 
-func runPersonal(context.Context, *Config) error { return errors.New("box guests require Linux") }
+func runBoxGuest(context.Context, *Config) error { return errors.New("box guests require Linux") }

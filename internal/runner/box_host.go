@@ -19,29 +19,29 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
-// PersonalHost uses the Manager's identity locks, network, image, credential
+// BoxHost uses the Manager's identity locks, network, image, credential
 // renewals and container builder. Workflow recovery never scans its mounts.
-type PersonalHost struct {
+type BoxHost struct {
 	m    *Manager
 	mu   sync.Mutex
-	live map[string]*personalInstance
+	live map[string]*boxInstance
 }
-type personalInstance struct {
+type boxInstance struct {
 	r     *run
 	relay *http.Server
 }
 
-func (m *Manager) PersonalBoxes() *PersonalHost {
-	return &PersonalHost{m: m, live: make(map[string]*personalInstance)}
+func (m *Manager) Boxes() *BoxHost {
+	return &BoxHost{m: m, live: make(map[string]*boxInstance)}
 }
 
-func (h *PersonalHost) instance(id string) *personalInstance {
+func (h *BoxHost) instance(id string) *boxInstance {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.live[id]
 }
 
-func (h *PersonalHost) Close() {
+func (h *BoxHost) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for id, p := range h.live {
@@ -50,20 +50,32 @@ func (h *PersonalHost) Close() {
 	}
 }
 
-func (h *PersonalHost) root(id string) string {
+func (h *BoxHost) root(id string) string {
 	return filepath.Join(h.m.cfg.StateDir, "boxes", id)
+}
+
+func validBoxOwner(a boxwire.Assignment) bool {
+	if a.RunID != "" {
+		return a.Session == "" && runIDRE.MatchString(a.RunID) && a.CPUs > 0 && a.MemoryMB > 0
+	}
+	return runIDRE.MatchString(a.Session)
+}
+
+func (p *boxInstance) matches(a boxwire.Assignment) bool {
+	st := &p.r.st
+	return st.Generation == a.Generation && st.personal == a.Session && st.boxRun == a.RunID
 }
 
 // Start is also recovery after a host update. The current epoch must mint
 // successfully before touching any guest state. Never recreate a lost disk.
-func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
-	if !runIDRE.MatchString(a.ID) || !runIDRE.MatchString(a.Session) || a.Generation < 1 || !imageRE.MatchString(a.Image) {
+func (h *BoxHost) Start(ctx context.Context, a boxwire.Assignment) error {
+	if !runIDRE.MatchString(a.ID) || !validBoxOwner(a) || a.Generation < 1 || !imageRE.MatchString(a.Image) {
 		return ErrNoRun
 	}
 	m := h.m
 	defer m.lockRun(a.ID)()
 	if live := h.instance(a.ID); live != nil {
-		if live.r.st.Generation != a.Generation || live.r.st.personal != a.Session {
+		if !live.matches(a) {
 			return ErrNoRun
 		}
 		return nil
@@ -90,7 +102,7 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 	}
 	root := h.root(a.ID)
 	dir := filepath.Join(root, fmt.Sprint(a.Generation))
-	r := &run{dir: dir, st: state{Shell: true, personal: a.Session, RunID: a.ID, Generation: a.Generation, Container: name, Image: a.Image, Providers: a.Providers,
+	r := &run{dir: dir, st: state{personal: a.Session, boxRun: a.RunID, RunID: a.ID, Generation: a.Generation, Container: name, Image: a.Image, Providers: a.Providers,
 		Routes: []string{"git", "pdw", "secrets"}, Branch: "main", Base: a.Branch}}
 	if a.Repo != "" {
 		r.st.Repo = "https://" + a.Repo
@@ -133,7 +145,7 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 		return err
 	}
 	relay := &gatewayrelay.Relay{Gateway: target, Proxy: m.cfg.GatewayProxy, Token: func(context.Context) (string, error) {
-		g := r.personalGateway.Load()
+		g := r.boxGateway.Load()
 		if g == nil || !m.now().Before(g.ExpiresAt) {
 			return "", errNoGatewayToken
 		}
@@ -150,7 +162,11 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 	if !running {
 		env := m.runnerEnv(r.st)
 		env[EnvPDW] = "on"
-		cs, err := m.containerSpec(r, env, 365*24*time.Hour, 2, 4096, 0)
+		cpus, memory := 2.0, 4096
+		if a.RunID != "" {
+			cpus, memory = a.CPUs, a.MemoryMB
+		}
+		cs, err := m.containerSpec(r, env, 365*24*time.Hour, cpus, memory, 0)
 		if err != nil {
 			return err
 		}
@@ -164,7 +180,7 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 		}
 	}
 	h.mu.Lock()
-	h.live[a.ID] = &personalInstance{r, server}
+	h.live[a.ID] = &boxInstance{r, server}
 	h.mu.Unlock()
 	success = true
 	return nil
@@ -188,7 +204,7 @@ func claimBoxDisk(root string, generation int) error {
 	return writeFileAtomic(path, []byte(strconv.Itoa(generation)), 0600)
 }
 
-func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, error) {
+func (h *BoxHost) Stop(ctx context.Context, a boxwire.Assignment) (string, error) {
 	if !runIDRE.MatchString(a.ID) || a.Generation < 1 {
 		return "", ErrNoRun
 	}
@@ -200,7 +216,7 @@ func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, 
 	}
 	root := h.root(a.ID)
 	p := h.instance(a.ID)
-	if p != nil && p.r.st.Generation != a.Generation {
+	if p != nil && (p.r.st.Generation != a.Generation || p.r.st.boxRun != a.RunID) {
 		return "", ErrNoRun
 	}
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -242,7 +258,7 @@ func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, 
 	return manifest, nil
 }
 
-func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
+func (h *BoxHost) remove(a boxwire.Assignment) (string, error) {
 	if !runIDRE.MatchString(a.ID) || a.Generation < 1 || a.Manifest == "" {
 		return "", ErrNoRun
 	}
@@ -295,7 +311,7 @@ func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
 	return finish()
 }
 
-func (p *personalInstance) busy(ctx context.Context) bool {
+func (p *boxInstance) busy(ctx context.Context) bool {
 	dir := filepath.Join(p.r.dir, "io")
 	busy, err := readGuest(dir, "activity", 16)
 	if err != nil || string(busy) != "idle" {
@@ -342,7 +358,7 @@ func dialBoxPaseo(ctx context.Context, dir string) (*paseo.Client, error) {
 
 // Watch announces runner capability only from a configured, connected
 // host. The server returns desired state, so a lost response is retried.
-func (h *PersonalHost) Watch(ctx context.Context) {
+func (h *BoxHost) Watch(ctx context.Context) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	tick := time.NewTicker(10 * time.Second)
@@ -369,7 +385,7 @@ func (h *PersonalHost) Watch(ctx context.Context) {
 	}
 }
 
-func (h *PersonalHost) Reconcile(ctx context.Context, a boxwire.Assignment) {
+func (h *BoxHost) Reconcile(ctx context.Context, a boxwire.Assignment) {
 	result := boxwire.Report{ID: a.ID, Generation: a.Generation}
 	var err error
 	switch a.Phase {
@@ -427,7 +443,7 @@ func (h *PersonalHost) Reconcile(ctx context.Context, a boxwire.Assignment) {
 			break
 		}
 		probe, cancel := context.WithTimeout(ctx, 4*time.Second)
-		result.Active = p.busy(probe)
+		result.Active = a.RunID == "" && p.busy(probe)
 		cancel()
 		result.Phase = "running"
 	default:

@@ -43,7 +43,7 @@ func TestBoxTerminalCapacity(t *testing.T) {
 
 func TestBoxStaleStop(t *testing.T) {
 	t.Parallel()
-	h := newShellRig(t).m.PersonalBoxes()
+	h := newShellRig(t).m.Boxes()
 	defer h.Close()
 	root := h.root(testShell)
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -62,7 +62,7 @@ func TestBoxStaleStop(t *testing.T) {
 
 func TestBoxDiscardCleanup(t *testing.T) {
 	t.Parallel()
-	h := newShellRig(t).m.PersonalBoxes()
+	h := newShellRig(t).m.Boxes()
 	defer h.Close()
 	root := h.root(testShell)
 	work := filepath.Join(root, "work")

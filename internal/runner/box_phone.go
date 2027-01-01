@@ -20,7 +20,7 @@ import (
 
 // ServePhone is opt-in. Bind only to this machine's tailnet address, and
 // match the transport peer's stable device ID, never a forwarded header.
-func (h *PersonalHost) ServePhone(ctx context.Context, name, node string) error {
+func (h *BoxHost) ServePhone(ctx context.Context, name, node string) error {
 	if node == "" {
 		return errors.New("no phone enrolled")
 	}
@@ -56,11 +56,14 @@ func (h *PersonalHost) ServePhone(ctx context.Context, name, node string) error 
 
 type phoneSource func(context.Context) (*paseo.Client, error)
 
-func (h *PersonalHost) phoneSources() map[string]phoneSource {
+func (h *BoxHost) phoneSources() map[string]phoneSource {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	sources := map[string]phoneSource{}
 	for id, p := range h.live {
+		if p.r.st.personal == "" {
+			continue
+		}
 		sources[fmt.Sprintf("%s-%d", id, p.r.st.Generation)] = func(ctx context.Context) (*paseo.Client, error) {
 			if h.instance(id) != p {
 				return nil, ErrNoRun

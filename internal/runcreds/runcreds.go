@@ -379,6 +379,24 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 				return ErrNotContainer
 			}
 		}
+		// A workflow that adopted a box can mint only for its active
+		// placement. The run lock above also serializes box transitions.
+		if col == "run_id" {
+			var allowed bool
+			err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM boxes WHERE run_id=$1) OR EXISTS(
+ SELECT FROM boxes b JOIN box_containers c ON c.box_id=b.id JOIN box_placements p ON p.box_id=b.id
+ JOIN workflow_runs r ON r.id=b.run_id
+ WHERE b.run_id=$1 AND b.account_id=$2 AND b.phase IN ('starting','running')
+ AND r.status IN ('starting','running') AND p.host=$3 AND p.lost_at IS NULL
+ AND c.host=$3 AND c.container_id=$4 AND b.generation=$5 AND c.generation=$5
+ AND $6::text<>'' AND split_part(b.image,'@',2)=$6)`, owner, r.AccountID, r.Host, r.ContainerID, r.Generation, r.ImageDigest).Scan(&allowed)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return ErrNotPlaced
+			}
+		}
 		now := s.now()
 		var (
 			lastID, lastContainer, lastReason string

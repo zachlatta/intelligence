@@ -10,12 +10,12 @@ import (
 )
 
 // WaitReady waits for the supervised guest and its private daemon to start.
-func (h *PersonalHost) WaitReady(ctx context.Context, a boxwire.Assignment) error {
+func (h *BoxHost) WaitReady(ctx context.Context, a boxwire.Assignment) error {
 	ctx, cancel := context.WithTimeout(ctx, h.m.cfg.ReadyTimeout)
 	defer cancel()
 	for {
 		p := h.instance(a.ID)
-		if p == nil || p.r.st.Generation != a.Generation || p.r.st.personal != a.Session {
+		if p == nil || !p.matches(a) {
 			return ErrNoRun
 		}
 		dir := filepath.Join(p.r.dir, "io")

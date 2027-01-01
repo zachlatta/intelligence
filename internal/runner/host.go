@@ -237,6 +237,7 @@ type RemoveResult struct {
 
 // state is a run's host-side record, in <run dir>/run.json (0600, never mounted).
 type state struct {
+	boxRun         string    // workflow that owns this box, distinct from its disk and network ID
 	personal       string    // server-issued personal epoch, never a workflow ID
 	RunID          string    `json:"run_id"`
 	Container      string    `json:"container"`
@@ -282,6 +283,9 @@ type state struct {
 
 // owner is the server path of the run (or bot turn, or shell) the container belongs to.
 func (s state) owner() string {
+	if s.boxRun != "" {
+		return ownerPath(s.boxRun)
+	}
 	if s.personal != "" {
 		return "/api/v2/shells/" + s.personal
 	}
@@ -297,16 +301,16 @@ func (s state) owner() string {
 // run is a live run on this host. mu serializes what changes it (checkpoints, renewals,
 // teardown); its agent socket reads only root, which never waits on them.
 type run struct {
-	personalGateway atomic.Pointer[GatewayToken]
-	mu              sync.Mutex
-	root            atomic.Pointer[string] // st.Root, as last set
-	st              state
-	spare           standbyKey // Docker settings for a session turn's next container
-	dir             string
-	sock            *agentSock
-	paseo           *paseo.Client
-	cancel          context.CancelFunc // the renewal loop
-	done            chan struct{}
+	boxGateway atomic.Pointer[GatewayToken]
+	mu         sync.Mutex
+	root       atomic.Pointer[string] // st.Root, as last set
+	st         state
+	spare      standbyKey // Docker settings for a session turn's next container
+	dir        string
+	sock       *agentSock
+	paseo      *paseo.Client
+	cancel     context.CancelFunc // the renewal loop
+	done       chan struct{}
 	// removed is set by the run's removal: a start still waiting for this container stops, and
 	// leaves the removal's outcome as it is.
 	removed atomic.Bool
@@ -1126,7 +1130,7 @@ func (r *run) currentRoot() string {
 }
 
 func (m *Manager) save(r *run) error {
-	if r.try != nil || r.st.Shell {
+	if r.try != nil || r.st.Shell || r.st.personal != "" || r.st.boxRun != "" {
 		return nil // neither is picked up again: their records are tryRecordName and shellRecordName
 	}
 	b, err := json.Marshal(r.st)
@@ -1218,8 +1222,8 @@ func (m *Manager) renewGateway(ctx context.Context, r *run) error {
 	if err != nil {
 		return err
 	}
-	if r.st.personal != "" {
-		r.personalGateway.Store(&g)
+	if r.st.personal != "" || r.st.boxRun != "" {
+		r.boxGateway.Store(&g)
 		r.st.GatewayExpires = g.ExpiresAt
 		return nil
 	}

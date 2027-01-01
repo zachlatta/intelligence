@@ -14,9 +14,9 @@ import (
 	"time"
 )
 
-// preparePersonal configures the private relay before any clone. On resume
-// the workspace, including a modified checkout, belongs to the person.
-func (c *Config) preparePersonal(ctx context.Context) (string, error) {
+// prepareBox configures the private relay before any clone. On resume
+// the workspace, including a modified checkout, belongs to the box owner.
+func (c *Config) prepareBox(ctx context.Context) (string, error) {
 	home := c.home()
 	for _, d := range []string{home, filepath.Join(c.Work, GoTmpDir)} {
 		if err := os.MkdirAll(d, 0700); err != nil {
@@ -63,9 +63,9 @@ func (c *Config) preparePersonal(ctx context.Context) (string, error) {
 	return dir, os.Rename(temp, dir)
 }
 
-// runPersonal uses the workflow daemon supervisor and the same runtime
+// runBoxGuest uses the workflow daemon supervisor and the same runtime
 // wrapper. Only this loopback listener talks to the host's token relay.
-func runPersonal(ctx context.Context, c *Config) error {
+func runBoxGuest(ctx context.Context, c *Config) error {
 	if err := keepMemoryPrivate(); err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func runPersonal(ctx context.Context, c *Config) error {
 			go forwardBox(ctx, conn, filepath.Join(c.IO, "relay.sock"))
 		}
 	}()
-	dir, err := c.preparePersonal(ctx)
+	dir, err := c.prepareBox(ctx)
 	if err != nil {
 		return err
 	}

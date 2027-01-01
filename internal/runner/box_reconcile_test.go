@@ -50,7 +50,7 @@ func TestBoxReconcile(t *testing.T) {
 			t.Run(strings.TrimPrefix(endpoint, "/")+strconv.Itoa(status), func(t *testing.T) {
 				var reports boxReports
 				g := newShellRig(t, func(cfg *HostConfig) { cfg.Client = &http.Client{Transport: &reports} })
-				h := g.m.PersonalBoxes()
+				h := g.m.Boxes()
 				defer h.Close()
 				a := boxwire.Assignment{ID: testShell, Session: testRun, Generation: 1, Image: shellImage + strings.Repeat("1", 64), Providers: []string{"claude", "codex"}, Phase: "starting"}
 				if err := h.Start(t.Context(), a); err != nil {

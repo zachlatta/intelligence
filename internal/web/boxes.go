@@ -93,7 +93,7 @@ func (a *app) boxAction(w http.ResponseWriter, r *http.Request, actor box.Actor,
 		if !decodeJSON(w, r, &in) {
 			return
 		}
-		err = s.Observe(ctx, actor, in)
+		err = s.ObserveHost(ctx, actor, in)
 	default:
 		var in boxwire.Action
 		if !decodeJSON(w, r, &in) {
@@ -181,16 +181,5 @@ func (a *app) syncBoxes(ctx context.Context, actor box.Actor) ([]boxwire.Assignm
 			providers = append(providers, p)
 		}
 	}
-	rows, err := a.cfg.DB.Query(ctx, `SELECT b.id::text,b.generation,b.repo,b.branch,b.image,b.phase,p.host,p.placed_at,
- coalesce(e.id::text,''),coalesce(b.snapshot_meta->>'manifest',''), b.storage_path='' FROM boxes b JOIN box_placements p ON p.box_id=b.id
- LEFT JOIN shell_sessions e ON e.box_id=b.id AND e.generation=b.generation AND e.ended_at IS NULL
- WHERE b.account_id=$1 AND b.owner_kind='personal' AND p.host=$2 AND b.phase IN ('starting','running','stopping','removing')`, actor.Account, actor.Host)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (boxwire.Assignment, error) {
-		j := boxwire.Assignment{Providers: providers}
-		err := row.Scan(&j.ID, &j.Generation, &j.Repo, &j.Branch, &j.Image, &j.Phase, &j.Host, &j.Placed, &j.Session, &j.Manifest, &j.Fresh)
-		return j, err
-	})
+	return a.boxes().Sync(ctx, actor, providers)
 }

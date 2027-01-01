@@ -205,7 +205,7 @@ func (a *app) mintRunCredential(acct accounts.Account, host string) http.Handler
 		}
 		owner := runcreds.Owner{RunID: r.PathValue("id")}
 		tok, c, err := a.runCreds.Mint(r.Context(), runcreds.MintRequest{AccountID: acct.ID, Host: host, Owner: owner,
-			ContainerID: in.ContainerID, Generation: in.Generation})
+			ContainerID: in.ContainerID, Generation: in.Generation, ImageDigest: in.ImageDigest})
 		if err != nil {
 			runCredentialError(w, err)
 			return

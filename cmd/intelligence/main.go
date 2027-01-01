@@ -1389,13 +1389,13 @@ func runHost(ctx context.Context) error {
 		}
 		defer mgr.Close()
 		if !c.DevboxWipe {
-			personal := mgr.PersonalBoxes()
-			defer personal.Close()
-			b.Link.BoxDisplay = personal.Display
-			go personal.Watch(ctx)
+			boxes := mgr.Boxes()
+			defer boxes.Close()
+			b.Link.BoxDisplay = boxes.Display
+			go boxes.Watch(ctx)
 			if node := os.Getenv("HOST_BOX_PHONE_NODE"); node != "" {
 				go func() {
-					if err := personal.ServePhone(ctx, c.Name, node); err != nil && ctx.Err() == nil {
+					if err := boxes.ServePhone(ctx, c.Name, node); err != nil && ctx.Err() == nil {
 						log.Printf("box phone: %v", err)
 					}
 				}()

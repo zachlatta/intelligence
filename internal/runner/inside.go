@@ -1511,7 +1511,7 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 	}
 	switch {
 	case len(args) == 1 && args[0] == "box":
-		if err := runPersonal(ctx, &c); err != nil {
+		if err := runBoxGuest(ctx, &c); err != nil {
 			c.report(Status{Phase: PhaseFailed, Error: "personal box startup failed"})
 			return 1
 		}

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	g, ch := newPDWRigWith(t, func(cfg *runner.HostConfig) {
 		cfg.Engine, cfg.Network, cfg.Binary = runner.Docker{}, fence, bin
 	}, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	acct := g.h.acct.ID
 	if _, err := ch.admin.CreateCatalog(ctx, acct, "owner", secretbroker.CatalogEntry{Name: "pdw", Engine: "pdw"}); err != nil {
@@ -52,13 +53,16 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 			}
 		}
 	}
+	h := g.m.Boxes()
+	defer h.Close()
+	t.Run("workflow", func(t *testing.T) { workflowBoxOnDocker(t, ctx, g, image, h, api) })
+	ownerExec(t, g.d, "UPDATE hosts SET box_ready_at=now(),last_seen=now(),capacity_at=now() WHERE name='host-a'")
 	var b box.Status
 	api("", boxwire.Action{Request: uuid.NewString()}, &b)
 	if b.Phase != "starting" {
 		t.Fatalf("phase %s: %s", b.Phase, b.Reason)
 	}
-	h := g.m.PersonalBoxes()
-	defer h.Close()
+
 	var jobs []boxwire.Assignment
 	api("/sync", struct{}{}, &jobs)
 	if len(jobs) != 1 {
@@ -113,7 +117,10 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	}
 	defer ws.CloseNow()
 	f, err := host.ReadFrame(ctx)
-	if err != nil || f.Box == nil {
+	for err == nil && f.Box == nil {
+		f, err = host.ReadFrame(ctx)
+	}
+	if err != nil || f.Box == nil || f.Box.ID != b.ID {
 		t.Fatalf("control %v", err)
 	}
 	go h.Display(ctx, *f.Box)
@@ -187,4 +194,100 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatal("discard retained booking")
 	}
 	removed = true
+}
+
+func workflowBoxOnDocker(t *testing.T, ctx context.Context, g *v2Rig, image string, h *runner.BoxHost, api func(string, any, any)) {
+	t.Helper()
+	acct := g.h.acct.ID
+	run := uuid.NewString()
+	ownerExec(t, g.d, "INSERT INTO workflows(account_id,name,version,created_at,updated_at) VALUES($1,'Box task',1,now(),now())", acct)
+	ownerExec(t, g.d, "INSERT INTO workflow_versions(workflow_id,version,account_id,definition,created_at) SELECT id,1,$1,'{}',now() FROM workflows WHERE name='Box task'", acct)
+	ownerExec(t, g.d, "INSERT INTO workflow_runs(id,account_id,workflow_id,version,host,title,input,status,runtime,created_at,updated_at) SELECT $1,$2,id,1,'host-a','Task','Test','starting','container',now(),now() FROM workflows WHERE name='Box task'", run, acct)
+	ownerExec(t, g.d, "INSERT INTO run_placements(account_id,run_id,host,req_cpus,req_mem,req_disk,queued_at,placed_at) VALUES($1,$2,'host-a',2,4294967296,500,now(),now())", acct, run)
+	s := box.Store{DB: g.d.Owner, Now: time.Now}
+	owner := box.Workflow{Account: acct, RunID: run}
+	spec := box.Spec{Request: uuid.NewString(), Image: image}
+	b, err := s.Create(ctx, owner, spec)
+	key := b.Key
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncJob := func(phase string) boxwire.Assignment {
+		t.Helper()
+		var jobs []boxwire.Assignment
+		api("/sync", struct{}{}, &jobs)
+		if len(jobs) != 1 || jobs[0].ID != key.ID || jobs[0].Phase != phase || jobs[0].Session != "" || jobs[0].RunID != run {
+			t.Fatalf("missing workflow assignment for %s: %+v", phase, jobs)
+		}
+		return jobs[0]
+	}
+	a := syncJob("starting")
+	if err := h.Start(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	removed := false
+	defer func() {
+		if !removed {
+			_, _ = h.Stop(t.Context(), a)
+		}
+	}()
+	if err := h.WaitReady(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	h.Reconcile(ctx, a)
+	if g.count("SELECT count(*) FROM boxes WHERE id=$1 AND phase='running'", key.ID) != 1 {
+		t.Fatal("workflow failed to reach running")
+	}
+	if g.count("SELECT count(*) FROM shell_sessions") != 0 || g.count("SELECT count(*) FROM secret_approvals WHERE shell_id IS NOT NULL") != 0 {
+		t.Fatal("personal authority for workflow")
+	}
+	if g.count("SELECT count(*) FROM run_credentials WHERE run_id=$1 AND revoked_at IS NULL", run) != 1 {
+		t.Fatal("expected live run credential")
+	}
+	for _, action := range []string{"attach", "exec", "stop", "resume", "remove"} {
+		if r := call(t, g.h, http.MethodPost, "/api/boxes/"+key.ID+"/"+action, `{"Generation":1,"Args":["true"]}`, hostJSON(g.key)); r.Code/100 == 2 {
+			t.Fatalf("personal %s allowed", action)
+		}
+	}
+	a = syncJob("running")
+	if _, err := s.Attach(ctx, owner, key, ""); err == nil {
+		t.Fatal("workflow got an interactive terminal")
+	}
+	term, err := s.Exec(ctx, owner, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Exec(ctx, a, term, nil, io.Discard, io.Discard); err == nil {
+		t.Fatal("empty command opened a shell")
+	}
+	var out strings.Builder
+	code, err := h.Exec(ctx, a, term, []string{"sh", "-c", "printf shared; exit 7"}, &out, io.Discard)
+	if err != nil || code != 7 || out.String() != "shared" {
+		t.Fatalf("workflow exec %d %q %v", code, out.String(), err)
+	}
+	if err := s.Detach(ctx, owner, key, term, &code); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop(ctx, owner, key); err != nil {
+		t.Fatal(err)
+	}
+	if g.count("SELECT count(*) FROM run_credentials WHERE run_id=$1 AND revoked_at IS NULL", run) != 0 {
+		t.Fatal("workflow credential survived stop")
+	}
+	h.Reconcile(ctx, syncJob("stopping"))
+	stopped, err := s.Status(ctx, owner, key.ID)
+	if err != nil || stopped.Phase != "stopped" || stopped.Manifest == "" {
+		t.Fatalf("stopped %+v %v", stopped, err)
+	}
+	if err := s.Delete(ctx, owner, key, stopped.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	h.Reconcile(ctx, syncJob("removing"))
+	if b, err := s.Status(ctx, owner, key.ID); err != nil || b.Phase != "deleted" {
+		t.Fatalf("deleted %+v %v", b, err)
+	}
+	removed = true
+	if g.count("SELECT count(*) FROM shell_sessions") != 0 || g.count("SELECT count(*) FROM secret_approvals WHERE shell_id IS NOT NULL") != 0 {
+		t.Fatal("workflow created personal access")
+	}
 }

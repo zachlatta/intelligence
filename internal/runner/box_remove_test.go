@@ -9,7 +9,7 @@ import (
 
 func TestBoxRemoveRetries(t *testing.T) {
 	t.Parallel()
-	h := newShellRig(t).m.PersonalBoxes()
+	h := newShellRig(t).m.Boxes()
 	defer h.Close()
 	a := boxwire.Assignment{ID: testShell, Generation: 1}
 	root := h.root(a.ID)
@@ -51,7 +51,7 @@ func TestBoxDiscardModuleCache(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"work", "renamed"} {
 		t.Run(mode, func(t *testing.T) {
-			h := newShellRig(t).m.PersonalBoxes()
+			h := newShellRig(t).m.Boxes()
 			defer h.Close()
 			root := h.root(testShell)
 			work := filepath.Join(root, "work")

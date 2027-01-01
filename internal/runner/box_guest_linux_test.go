@@ -12,7 +12,7 @@ func TestBoxGuestSetup(t *testing.T) {
 	t.Parallel()
 	c := testConfig(t, "")
 	c.relay = "127.0.0.1:25347"
-	dir, err := c.preparePersonal(t.Context())
+	dir, err := c.prepareBox(t.Context())
 	if err != nil || dir != c.home() {
 		t.Fatalf("setup %s %v", dir, err)
 	}

@@ -11,7 +11,7 @@ import (
 func TestBoxStopMissingStorage(t *testing.T) {
 	t.Parallel()
 	g := newShellRig(t)
-	h := g.m.PersonalBoxes()
+	h := g.m.Boxes()
 	defer h.Close()
 	a := boxwire.Assignment{ID: testShell, Generation: 2, Phase: "stopping"}
 	h.Reconcile(t.Context(), a)
