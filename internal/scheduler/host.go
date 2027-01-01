@@ -17,6 +17,7 @@ import (
 // its placed runs have booked, and its GPUs. A pass books each run it places here as it goes.
 type host struct {
 	name, lifecycle, availability, arch, docker string
+	durable                                     bool
 	ephemeral, measured                         bool
 	labels                                      map[string]string
 	runtimes                                    []string
@@ -57,6 +58,9 @@ type gpu struct {
 // their availability at now, what their room-holding container runs booked, and their GPUs.
 func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now time.Time) ([]*host, error) {
 	rows, err := tx.Query(ctx, `SELECT c.host, c.lifecycle, host_availability(h, $3), coalesce(c.arch, ''), c.docker_version, h.ephemeral,
+            coalesce(NOT h.intermittent AND NOT h.draining AND h.archived_at IS NULL
+                AND h.stream_id IS NOT NULL AND h.box_ready_at > $3 - interval '1 minute'
+                AND c.capacity_at > $3 - interval '3 minutes',false),
 			c.labels, c.runtimes, c.capacity_at, c.gpu_error <> '', coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
 			coalesce(c.allocatable_disk, 0), coalesce(c.disk_free, 0), m.mem_available_min IS NOT NULL,
 			coalesce(least(c.allocatable_mem, m.mem_available_min - (c.mem_total - c.allocatable_mem)), 0), c.slots, c.active_runs,
@@ -77,7 +81,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		h := &host{}
 		var labels []byte
 		var pressure float64
-		err := row.Scan(&h.name, &h.lifecycle, &h.availability, &h.arch, &h.docker, &h.ephemeral, &labels, &h.runtimes, &h.capacityAt, &h.gpuReadFailed,
+		err := row.Scan(&h.name, &h.lifecycle, &h.availability, &h.arch, &h.docker, &h.ephemeral, &h.durable, &labels, &h.runtimes, &h.capacityAt, &h.gpuReadFailed,
 			&h.allocCPUs, &h.allocMem, &h.allocDisk, &h.diskFree, &h.measured, &h.measuredMem, &h.slots, &h.activeRuns, &pressure, &h.unread, &h.minute)
 		if err != nil {
 			return nil, err
@@ -96,9 +100,10 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	}
 	// What placed, room-holding container runs booked.
 	booked, err := tx.Query(ctx, `SELECT p.host, sum(p.req_cpus), sum(p.req_mem + p.services_mem)::bigint, sum(p.req_disk)::bigint,
-			coalesce(sum(p.req_mem + p.services_mem) FILTER (WHERE r.status = 'starting'), 0)::bigint
-		FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
-		WHERE p.host = ANY($1) AND `+holdsRoom+`
+			coalesce(sum(p.req_mem + p.services_mem) FILTER (WHERE p.starting), 0)::bigint,
+            count(*) FILTER (WHERE personal AND req_cpus>0)
+		FROM box_bookings p
+		WHERE p.host = ANY($1)
 		GROUP BY p.host`, names)
 	if err != nil {
 		return nil, err
@@ -107,11 +112,13 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		var name string
 		var c float64
 		var m, d, st int64
-		if err := booked.Scan(&name, &c, &m, &d, &st); err != nil {
+		var personal int
+		if err := booked.Scan(&name, &c, &m, &d, &st, &personal); err != nil {
 			booked.Close()
 			return nil, err
 		}
 		if h, ok := byName[name]; ok && h != nil {
+			h.activeRuns += personal
 			h.bookedCPUs, h.bookedMem, h.bookedDisk, h.startingMem = c, m, d, st
 		}
 	}
@@ -158,8 +165,8 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		}
 	}
 	gpus, err := tx.Query(ctx, `SELECT g.host, g.uuid, g.idx, g.model, g.vram_bytes,
-			EXISTS (SELECT 1 FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
-			        WHERE p.host = g.host AND g.uuid = ANY(p.gpu_uuids) AND `+holdsRoom+`)
+			EXISTS (SELECT 1 FROM box_bookings p
+			        WHERE p.host = g.host AND g.uuid = ANY(p.gpu_uuids))
 		FROM host_gpus g WHERE g.host = ANY($1) ORDER BY g.host, g.idx`, names)
 	if err != nil {
 		return nil, err
