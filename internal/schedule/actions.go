@@ -132,7 +132,7 @@ func (s *Service) ApplyActionTx(ctx context.Context, tx pgx.Tx, account int64, o
 	case "schedule_pause":
 		err = pauseTx(ctx, tx, &sc, actor, now, details)
 	case "schedule_resume", "undo_pause":
-		err = resumeTx(ctx, tx, &sc, actor, now, nil, details)
+		err = s.resumeTx(ctx, tx, &sc, actor, now, nil, details)
 	default:
 		return nil, "", false, asRefusal(bad("unknown schedule action"))
 	}

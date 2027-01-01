@@ -392,14 +392,6 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 	case IsTargetOperation(r.Operation): // prepareTargetTx validates the payload in the transaction.
 	case IsGroupOperation(r.Operation): // prepareGroupTx validates each item in the transaction.
 		r.Workflows = copyWorkflowChanges(r.Workflows) // as below, for each
-		for _, c := range r.Workflows {
-			if c.Workflow == nil {
-				continue // refused there
-			}
-			if err := e.refuseV1Workflow(c.Workflow.Definition); err != nil {
-				return "", "", ofItem(r.Operation, c.Workflow.Name, err, "nothing was proposed")
-			}
-		}
 	case r.Operation == "delete" || r.Operation == "run":
 		if r.Workflow != nil {
 			return "", "", bad("%s takes no workflow", r.Operation)
@@ -412,9 +404,6 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			r.Workflow = &target
 		}
 		if err := checkProposedWorkflow(r.Workflow); err != nil {
-			return "", "", err
-		}
-		if err := e.refuseV1Workflow(r.Workflow.Definition); err != nil {
 			return "", "", err
 		}
 	}
@@ -486,9 +475,6 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 					r.Workflow = &copy
 					break
 				}
-				if err := e.refuseV1Run(before.Definition); err != nil {
-					return err
-				}
 				if before.Definition.Host == "" {
 					return bad("workflow must name a host before proposing a run")
 				}
@@ -558,6 +544,9 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			}
 			b, _ = json.Marshal(before)
 			p, _ = json.Marshal(r.Workflow)
+		}
+		if err := e.refuseV1ProposalTx(ctx, tx, account, r.Operation, b, p); err != nil {
+			return err
 		}
 		slotsJSON := []byte("[]")
 		if len(r.SecretSlots) > 0 {

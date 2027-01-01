@@ -282,6 +282,9 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 		if err != nil {
 			return err
 		}
+		if err := e.refuseV1Run(d); err != nil {
+			return asPrefillRefusal(err)
+		}
 		v2Host := "" // a V2 proposal's checked host ("" for the workflow's own)
 		if v2 {
 			// As a V2 run proposal is checked when proposed: the repo resolved and kept as its URL,

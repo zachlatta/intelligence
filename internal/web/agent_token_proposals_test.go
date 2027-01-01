@@ -353,10 +353,12 @@ func TestProposalEditRevisionAndApprovalReset(t *testing.T) {
 		t.Fatalf("edited workflow proposal = %d %+v", code, res.Rows)
 	}
 
-	h.(*testServer).srv.wf.HostRuntimeOff = true // V1 off: a V1 workflow is not proposed this way either
-	rec = call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+pUpdate+"/edit", string(editBody), tokenJSON(tok))
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "V1 is off") {
-		t.Errorf("edit with V1 off = %d %s", rec.Code, rec.Body)
+	h.(*testServer).srv.wf.HostRuntimeOff = true // V1 off: no V1 workflow, or run of one, is proposed this way either
+	for id, edit := range map[string]string{pUpdate: string(editBody), pRun: `{"input":"Revised again"}`} {
+		rec = call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/edit", edit, tokenJSON(tok))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "V1 is off") {
+			t.Errorf("edit with V1 off = %d %s", rec.Code, rec.Body)
+		}
 	}
 }
 

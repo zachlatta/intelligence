@@ -980,7 +980,11 @@ runs (`internal/workflow/host_runtime.go`). Unset or `on`, V1 works as ever.
   message to a finished one. So is a CI retry (Fixed actions), which needs a host's own login. An email or a
   voice memo is kept with the reason, and a schedule's slot is recorded as refused.
 - **Nothing that would start one.** A V1 workflow is not saved or proposed any more, an edit or an undo of one
-  included, and neither is a run of one or a schedule for one. Deleting one works.
+  included. A run of one is not proposed, and a proposal of one from before is not edited or reopened. A
+  schedule of one is not saved, changed, approved or resumed, and none of these, or a run of it, is proposed.
+  One that is active stays so, each slot refused, until it is paused, deleted or given a V2 workflow.
+- **The way out stays open.** Deleting a V1 workflow, pausing or deleting a schedule of one, and turning down
+  what waits for approval work, and so does proposing to pause or delete.
 - **Instead.** Each refusal says so: use a V2 workflow, or give this one `"runtime": "v2"` and a repository's
   https URL wherever it names a folder on a host.
 - **Open V1 runs go on to their end.** They leave their host's queue, start again after a failed start, move to

@@ -94,6 +94,9 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 			return conflict("proposal is stale; workflow changed")
 		}
 	}
+	if err := e.refuseV1ProposalTx(ctx, tx, account, operation, before, proposed); err != nil {
+		return err
+	}
 	now := e.Now()
 	// Why it was rejected is kept here: the next rejection writes over it on the proposal.
 	if _, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_reopens(proposal_id,actor,question_id,rejected_at,reopened_at,reject_reason)

@@ -558,10 +558,8 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 	if !ok {
 		return bad("workflow %s is not one of this account's workflows", sc.WorkflowID)
 	}
-	if why, err := s.Engine.WhyNoScheduleTx(ctx, q, account, sc.WorkflowID); err != nil {
+	if err := s.refuseV1(ctx, q, account, *sc); err != nil {
 		return err
-	} else if why != "" {
-		return bad("%s", why)
 	}
 	sc.Host = strings.TrimSpace(sc.Host)
 	if err := checkHost(ctx, q, account, sc.Host); err != nil {
@@ -632,6 +630,16 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 		return bad("expiresAt %s has passed", sc.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	return nil
+}
+
+// refuseV1 refuses to save, approve or resume sc when V1 is off and its workflow is V1, as no slot of it would
+// start a run. To pause or delete it, or turn down a change of it, does not ask here.
+func (s *Service) refuseV1(ctx context.Context, q pgx.Tx, account int64, sc Schedule) error {
+	why, err := s.Engine.WhyNoScheduleTx(ctx, q, account, sc.WorkflowID)
+	if err == nil && why != "" {
+		err = bad("%s", why)
+	}
+	return err
 }
 
 // checkHost refuses a host a schedule of account may not name.
@@ -1010,6 +1018,9 @@ func (s *Service) askHost(ctx context.Context, tx pgx.Tx, account int64, actor A
 	if err := agenttext.Validate(why); err != nil {
 		return bad("why: %v", err)
 	}
+	if err := s.refuseV1(ctx, tx, account, *sc); err != nil {
+		return err
+	}
 	if err := checkHost(ctx, tx, account, host); err != nil {
 		return err
 	}
@@ -1032,7 +1043,10 @@ func (s *Service) auditHost(ctx context.Context, tx pgx.Tx, sc Schedule, action,
 // schedule changed, since is refused (412, Stale).
 func (s *Service) ApproveHost(ctx context.Context, account int64, actor Actor, id, version string) error {
 	return s.decideHost(ctx, account, actor, id, version, func(tx pgx.Tx, sc *Schedule, asked string, now time.Time) error {
-		// Checked again: it may be gone since.
+		// Checked again: it may be gone since, and V1 off.
+		if err := s.refuseV1(ctx, tx, account, *sc); err != nil {
+			return err
+		}
 		if err := checkHost(ctx, tx, account, asked); err != nil {
 			return err
 		}
@@ -1153,16 +1167,19 @@ func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id str
 		return proposeInstead("resume")
 	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		return resumeTx(ctx, tx, sc, actor, now, seen, nil)
+		return s.resumeTx(ctx, tx, sc, actor, now, seen, nil)
 	})
 }
 
-func resumeTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now time.Time, seen *time.Time, details map[string]any) error {
+func (s *Service) resumeTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now time.Time, seen *time.Time, details map[string]any) error {
 	if err := sc.asSeen(actor, seen); err != nil {
 		return err
 	}
 	if sc.Status == StatusActive {
 		return nil
+	}
+	if err := s.refuseV1(ctx, tx, sc.Account, *sc); err != nil {
+		return err
 	}
 	beforeStatus := sc.Status
 	grantedApproval := sc.ApprovedAt == nil
@@ -1309,6 +1326,9 @@ func (s *Service) approveChecked(ctx context.Context, account int64, actor Actor
 	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		if err := check(*sc); err != nil {
+			return err
+		}
+		if err := s.refuseV1(ctx, tx, account, *sc); err != nil {
 			return err
 		}
 		beforeStatus := sc.Status

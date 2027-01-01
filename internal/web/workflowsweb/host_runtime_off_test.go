@@ -34,8 +34,8 @@ func v2Definition() workflow.Definition {
 	return d
 }
 
-// With WORKFLOW_HOST_RUNTIME=off, whoever asks and however, no new run is on V1 and no workflow or
-// schedule that would start one is saved or proposed. Each refusal says what to do instead.
+// With WORKFLOW_HOST_RUNTIME=off, whoever asks and however, no new run is on V1, and no workflow or
+// schedule that would start one is saved, approved or proposed. Each refusal says what to do instead.
 func TestV1OffRefusesEveryNewV1RunAndWorkflow(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -81,9 +81,42 @@ func TestV1OffRefusesEveryNewV1RunAndWorkflow(t *testing.T) {
 	}
 	wasRun := filed(`{"operation":"run","summary":"Look","workflowId":"` + wf + `","input":"Look around"}`)
 	wasCreate := filed(`{"operation":"create","summary":"Another","workflow":` + wfBody(t, "Another", v1Definition("Else.")) + `}`)
+	decide := func(proposal, action string) (int, string) {
+		t.Helper()
+		return post("/api/workflow-proposals/"+proposal+"/"+action, `{}`)
+	}
+	decided := func(proposal, action string) string {
+		t.Helper()
+		if code, out := decide(proposal, action); code != http.StatusOK {
+			t.Fatalf("%s = %d %s", action, code, out)
+		}
+		return proposal
+	}
+	rejected := decided(filed(`{"operation":"run","summary":"Later","workflowId":"`+wf+`","input":"Look later"}`), "reject")
+	schedule := func(header map[string]string, more string) string {
+		t.Helper()
+		code, out, id := createSchedule(t, h, header, `{"workflowId":"`+wf+`","name":"Daily","input":"Look around.","every":"24h"`+more+`}`)
+		if code != http.StatusCreated {
+			t.Fatalf("schedule = %d %s", code, out)
+		}
+		return id
+	}
+	onSchedule := func(operation, id string) string {
+		return `{"operation":"schedule_` + operation + `","summary":"Please","scheduleId":"` + id + `"}`
+	}
+	active, paused, waiting := schedule(sameOriginFetch, ""), schedule(sameOriginFetch, `,"paused":true`), schedule(bearer, "")
+	wasScheduleRun, wasResume := filed(onSchedule("run", active)), filed(onSchedule("resume", paused))
+	stopped := schedule(sameOriginFetch, "")
+	wasPause := decided(filed(onSchedule("pause", stopped)), "approve")
 	runs := countRows(t, d, `SELECT count(*) FROM workflow_runs`)
 	saved := countRows(t, d, `SELECT count(*) FROM workflow_versions`)
-	proposals := countRows(t, d, `SELECT count(*) FROM workflow_proposals`)
+	asked := func() int {
+		return countRows(t, d, `SELECT sum(revision) FROM workflow_proposals WHERE status = 'pending'`)
+	}
+	firing := func() int {
+		return countRows(t, d, `SELECT count(*) FROM workflow_schedules WHERE status = 'active' OR pending_host IS NOT NULL`)
+	}
+	wasAsked, wasFiring := asked(), firing()
 
 	h.(*testServer).App.Workflows().HostRuntimeOff = true
 
@@ -92,10 +125,14 @@ func TestV1OffRefusesEveryNewV1RunAndWorkflow(t *testing.T) {
 		"a retry":   func() (int, string) { return post("/api/workflow-runs/"+failed+"/retry", `{}`) },
 		"a message": func() (int, string) { return post("/api/workflow-runs/"+done+"/follow-up", `{"text":"And now?"}`) },
 		"approval of a run": func() (int, string) {
-			return post("/api/workflow-proposals/"+wasRun+"/approve", `{}`)
+			return decide(wasRun, "approve")
 		},
 		"approval of a workflow": func() (int, string) {
-			return post("/api/workflow-proposals/"+wasCreate+"/approve", `{}`)
+			return decide(wasCreate, "approve")
+		},
+		"the reopening of a run's proposal": func() (int, string) { return decide(rejected, "reopen") },
+		"an edit of a run's proposal": func() (int, string) {
+			return post("/api/workflow-proposals/"+wasRun+"/edit", `{"input":"Look again"}`)
 		},
 		"a new workflow": func() (int, string) {
 			return post("/api/workflows", wfBody(t, "New", v1Definition("New.")))
@@ -120,6 +157,19 @@ func TestV1OffRefusesEveryNewV1RunAndWorkflow(t *testing.T) {
 			code, body, _ := createSchedule(t, h, sameOriginFetch, `{"workflowId":"`+wf+`","name":"Daily","input":"Look around.","every":"24h"}`)
 			return code, body
 		},
+		"another host for a schedule": func() (int, string) {
+			rec := call(t, anon(h), http.MethodPut, "/api/workflow-schedules/"+active, `{"host":"host-1"}`, bearer)
+			return rec.Code, rec.Body.String()
+		},
+		"a resume": func() (int, string) { return post("/api/workflow-schedules/"+paused+"/resume", `{}`) },
+		"approval of a schedule": func() (int, string) {
+			return post("/api/workflow-schedules/"+waiting+"/approve", versionBody(shownVersion(t, h, waiting, "approve")))
+		},
+		"a proposed run of a schedule":    func() (int, string) { return propose(onSchedule("run", paused)) },
+		"a proposed resume":               func() (int, string) { return propose(onSchedule("resume", stopped)) },
+		"approval of a schedule's run":    func() (int, string) { return decide(wasScheduleRun, "approve") },
+		"approval of a schedule's resume": func() (int, string) { return decide(wasResume, "approve") },
+		"the undo of a schedule's pause":  func() (int, string) { return decide(wasPause, "undo") },
 	} {
 		code, body := ask()
 		v1Gone(t, what, code, body)
@@ -130,11 +180,18 @@ func TestV1OffRefusesEveryNewV1RunAndWorkflow(t *testing.T) {
 	if n := countRows(t, d, `SELECT count(*) FROM workflow_versions`); n != saved {
 		t.Errorf("%d versions, want the %d from before", n, saved)
 	}
-	if n := countRows(t, d, `SELECT count(*) FROM workflow_proposals`); n != proposals {
-		t.Errorf("%d proposals, want the %d from before", n, proposals)
+	if n := asked(); n != wasAsked {
+		t.Errorf("%d revisions of pending proposals, want the %d from before", n, wasAsked)
+	}
+	if n := firing(); n != wasFiring {
+		t.Errorf("%d schedules fire or are to move, want the %d from before", n, wasFiring)
 	}
 
-	// The way out works: a V2 workflow is saved and proposed, this one becomes V2, and another V1 one goes.
+	// A schedule can still be paused and deleted, also when that is proposed.
+	decided(filed(onSchedule("pause", active)), "approve")
+	decided(filed(onSchedule("delete", waiting)), "approve")
+
+	// The way out works: a V2 workflow is saved and proposed, this one becomes V2, and its schedules with it.
 	createWorkflow(t, h, v2Definition())
 	filed(`{"operation":"update","summary":"To V2",` + change(v2Definition()) + `}`)
 	if rec := call(t, h, http.MethodPut, "/api/workflows/"+wf, wfBody(t, "Task", v2Definition()), sameOriginFetch); rec.Code != http.StatusOK {
@@ -142,6 +199,9 @@ func TestV1OffRefusesEveryNewV1RunAndWorkflow(t *testing.T) {
 	}
 	if code, body := post("/api/workflow-runs", `{"workflowId":"`+wf+`","input":"More"}`); strings.Contains(body, "WORKFLOW_HOST_RUNTIME") {
 		t.Errorf("a V2 start = %d %s", code, body)
+	}
+	if code, body := post("/api/workflow-schedules/"+paused+"/resume", `{}`); code != http.StatusNoContent {
+		t.Errorf("the resume of a schedule now on V2 = %d %s", code, body)
 	}
 }
 
