@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/zachlatta/intelligence/internal/box"
 	"github.com/zachlatta/intelligence/internal/boxwire"
+	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
@@ -99,11 +101,30 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatalf("guest never reported %s: %s", want, info)
 	}
 	waitActivity("idle")
+
+	// A Codex agent opens its app server without a prompt. Check that the
+	// live process permits an idle warning, then blocks it while work runs.
+	agent := openIdleBoxAgent(t, ctx, filepath.Dir(activity))
+	report, err := json.Marshal(map[string]string{agent.ID: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitActivity(string(report))
+	ownerExec(t, g.d, "UPDATE boxes SET last_activity_at=now()-interval '23 hours 30 minutes' WHERE phase='running'")
+	h.Reconcile(ctx, a)
+	if g.count("SELECT count(*) FROM boxes WHERE phase='running' AND idle_warned_at IS NOT NULL") != 1 {
+		t.Fatal("idle provider prevented idle warning")
+	}
+
 	if _, err := docker(ctx, "exec", "-d", first, "sleep", "8"); err != nil {
 		t.Fatal(err)
 	}
 	waitActivity("busy")
-	waitActivity("idle")
+	h.Reconcile(ctx, a)
+	if g.count("SELECT count(*) FROM boxes WHERE phase='running' AND idle_warned_at IS NULL") != 1 {
+		t.Fatal("work did not clear warning")
+	}
+	waitActivity(string(report))
 	var ticket boxwire.Ticket
 	api("/"+b.ID+"/exec", boxwire.Action{Generation: 1, Args: []string{"bash", "-ec", `test "$PASEO_HOME" = /work/.paseo
  test ! -e /run/intelligence/sock/gateway.json
@@ -194,6 +215,30 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatal("discard retained booking")
 	}
 	removed = true
+}
+
+func openIdleBoxAgent(t *testing.T, ctx context.Context, ioDir string) paseo.Agent {
+	t.Helper()
+	dir, err := os.Open(ioDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	token, err := os.ReadFile(filepath.Join(dir.Name(), runner.PaseoCredName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), runner.PaseoSockName)
+	pc, err := paseo.Dial(ctx, paseo.Target{URL: runner.PaseoSockURL, Socket: socket, ClientID: "test-box", Token: strings.TrimSpace(string(token))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	agent, err := pc.CreateAgent(ctx, paseo.CreateAgent{Cwd: "/work", Provider: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return agent
 }
 
 func workflowBoxOnDocker(t *testing.T, ctx context.Context, g *v2Rig, image string, h *runner.BoxHost, api func(string, any, any)) {

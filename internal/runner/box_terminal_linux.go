@@ -45,7 +45,7 @@ type boxTerminal struct {
 	delivered bool
 }
 
-func (p *terminalPool) busy() bool {
+func (p *terminalPool) activity(proc string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	idle := map[int]bool{1: true, os.Getpid(): true}
@@ -58,70 +58,119 @@ func (p *terminalPool) busy() bool {
 		}
 		t.mu.Unlock()
 		if active {
-			return true
+			return "busy"
 		}
 	}
 	// Only a guest with its own PID namespace can enumerate the entire
 	// box. This also finds jobs reparented to init (tmux, setsid, etc.).
 	if p.daemonHome == "" {
-		return false
+		return "idle"
 	}
 	supervisor, err := paseo.DaemonPID(p.daemonHome)
 	if err != nil {
-		return true
+		return "busy"
 	}
 	data, err := os.ReadFile(filepath.Join(p.daemonHome, "worker-owner-endpoint.json"))
 	var worker struct{ PID, SupervisorPID int }
 	if err != nil || json.Unmarshal(data, &worker) != nil || worker.SupervisorPID != supervisor || worker.PID <= 1 || worker.PID == supervisor {
-		return true
+		return "busy"
 	}
 	idle[supervisor], idle[worker.PID] = true, true
-	entries, err := os.ReadDir("/proc")
+	providers := map[string]string{}
+	entries, err := os.ReadDir(proc)
 	if err != nil {
-		return true
+		return "busy"
 	}
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil {
 			continue
 		}
-		if !idle[pid] && !paseoHelper(e.Name(), worker.PID, p.daemonHome) {
-			return true
+		if !idle[pid] && !paseoProcess(filepath.Join(proc, e.Name()), worker.PID, p.daemonHome, providers) {
+			return "busy"
 		}
 		delete(idle, pid)
 	}
-	return len(idle) != 0
+	if len(idle) != 0 {
+		return "busy"
+	}
+	if len(providers) == 0 {
+		return "idle"
+	}
+	// Only send agent IDs and provider names to the host. It already
+	// samples the daemon for active turns and permissions.
+	report, err := json.Marshal(providers)
+	if err != nil {
+		return "busy"
+	}
+	return string(report)
 }
 
-// The runtime starts a detached terminal service and a child process
-// launcher even with zero agents. Match those helpers only, never their jobs.
-func paseoHelper(pid string, daemon int, home string) bool {
-	dir := filepath.Join("/proc", pid)
-	stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+// Each PID must be accounted for separately. Never exempt a process
+// tree: background commands inherit their agent's environment too.
+func paseoProcess(dir string, daemon int, home string, providers map[string]string) bool {
+	parent, args := boxProcess(dir)
+	if len(args) == 0 {
+		return false
+	}
+	name := filepath.Base(args[0])
+	if parent == "1" && name == "node" && len(args) >= 3 {
+		return strings.HasPrefix(args[1], filepath.Join(home, "terminal-worker")+"/") && filepath.Base(args[1]) == "terminal-worker.mjs" && args[2] == "--paseo-terminal-worker"
+	}
+	worker := strconv.Itoa(daemon)
+	if parent == worker && paseoLauncher(args) {
+		return true
+	}
+	// Paseo can spawn a provider directly or via its process launcher.
+	if parent != worker {
+		pp, cmd := boxProcess(filepath.Join(filepath.Dir(dir), parent))
+		if pp != worker || !paseoLauncher(cmd) {
+			return false
+		}
+	}
+	switch name {
+	case "codex":
+		if len(args) < 2 || args[1] != "app-server" {
+			return false
+		}
+	case "claude":
+	case "agy":
+		name = "antigravity"
+	default:
+		return false
+	}
+	env, err := os.ReadFile(filepath.Join(dir, "environ"))
 	if err != nil {
 		return false
+	}
+	id := envOf(strings.Split(string(env), "\x00"), "PASEO_AGENT_ID")
+	if id == "" || providers[id] != "" {
+		return false
+	}
+	providers[id] = name
+	return true
+}
+
+func paseoLauncher(args []string) bool {
+	return len(args) >= 3 && filepath.Base(args[0]) == "node" && args[1] == "-e" && strings.Contains(args[2], "Process launcher helper is not ready") && strings.Contains(args[2], "pruneDeadDetachedGroups")
+}
+
+func boxProcess(dir string) (string, []string) {
+	stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return "", nil
 	}
 	s := string(stat)
 	i := strings.LastIndexByte(s, ')')
 	fields := strings.Fields(s[i+1:])
 	if i < 0 || len(fields) < 2 {
-		return false
+		return "", nil
 	}
 	cmd, err := os.ReadFile(filepath.Join(dir, "cmdline"))
-	if err != nil {
-		return false
+	if err != nil || len(cmd) == 0 {
+		return "", nil
 	}
-	args := strings.Split(string(cmd), "\x00")
-	if len(args) < 4 || filepath.Base(args[0]) != "node" {
-		return false
-	}
-	switch fields[1] {
-	case "1":
-		return strings.HasPrefix(args[1], filepath.Join(home, "terminal-worker")+"/") && filepath.Base(args[1]) == "terminal-worker.mjs" && args[2] == "--paseo-terminal-worker"
-	case strconv.Itoa(daemon):
-		return args[1] == "-e" && strings.Contains(args[2], "Process launcher helper is not ready") && strings.Contains(args[2], "pruneDeadDetachedGroups")
-	}
-	return false
+	return fields[1], strings.Split(strings.TrimSuffix(string(cmd), "\x00"), "\x00")
 }
 
 // Ignore only sleeping login shells with no children and control of

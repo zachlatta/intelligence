@@ -129,11 +129,7 @@ func runBoxGuest(ctx context.Context, c *Config) error {
 		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
 		for {
-			busy := "idle"
-			if pool.busy() {
-				busy = "busy"
-			}
-			_ = writeFileAtomic(filepath.Join(c.IO, "activity"), []byte(busy), 0600)
+			_ = writeFileAtomic(filepath.Join(c.IO, "activity"), []byte(pool.activity("/proc")), 0600)
 			select {
 			case <-ctx.Done():
 				return

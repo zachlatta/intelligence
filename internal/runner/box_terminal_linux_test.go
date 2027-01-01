@@ -29,7 +29,7 @@ func TestBoxTerminalReconnect(t *testing.T) {
 		}
 		return a
 	}
-	if pool.busy() {
+	if pool.activity("/proc") != "idle" {
 		t.Fatal("no active terminals")
 	}
 	first := attach("a")

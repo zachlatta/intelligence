@@ -138,7 +138,7 @@ func TestBoxDetachedWork(t *testing.T) {
 	}
 	c.Close()
 	<-done
-	if !pool.busy() {
+	if pool.activity("/proc") != "busy" {
 		t.Error("background worker classified as idle")
 	}
 	c, done = connectTerminal(t, &pool, boxwire.Request{ID: "worker", Resume: true})
@@ -151,16 +151,16 @@ func TestBoxDetachedWork(t *testing.T) {
 		}
 		output.Write(p[2:])
 	}
-	if !pool.busy() {
+	if pool.activity("/proc") != "busy" {
 		t.Error("attached shell counted idle")
 	}
 	c.Close()
 	<-done
 	// Wait for bash to finish printing the prompt and block on its next read.
-	for until := time.Now().Add(2 * time.Second); pool.busy() && time.Now().Before(until); {
+	for until := time.Now().Add(2 * time.Second); pool.activity("/proc") != "idle" && time.Now().Before(until); {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if pool.busy() {
+	if pool.activity("/proc") != "idle" {
 		t.Error("idle shell classified as work")
 	}
 	c, _ = connectTerminal(t, &pool, boxwire.Request{ID: "worker", Resume: true})
@@ -171,13 +171,13 @@ func TestBoxDetachedWork(t *testing.T) {
 func TestBoxProcessActivity(t *testing.T) {
 	t.Parallel()
 	pool := terminalPool{ctx: t.Context(), daemonHome: t.TempDir()}
-	if !pool.busy() {
+	if pool.activity("/proc") != "busy" {
 		t.Error("missing daemon identity counted idle")
 	}
 	if err := os.WriteFile(pool.daemonHome+"/paseo.pid", []byte(`{"pid":99999999}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !pool.busy() {
+	if pool.activity("/proc") != "busy" {
 		t.Error("unknown daemon worker counted idle")
 	}
 }

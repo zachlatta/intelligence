@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -313,17 +314,17 @@ func (h *BoxHost) remove(a boxwire.Assignment) (string, error) {
 
 func (p *boxInstance) busy(ctx context.Context) bool {
 	dir := filepath.Join(p.r.dir, "io")
-	busy, err := readGuest(dir, "activity", 16)
-	if err != nil || string(busy) != "idle" {
-		return true
-	}
 	f, err := openGuest(dir, "activity")
 	if err != nil {
 		return true
 	}
+	defer f.Close()
 	st, err := f.Stat()
-	_ = f.Close()
 	if err != nil || time.Since(st.ModTime()) > 10*time.Second {
+		return true
+	}
+	report, err := readBounded(f, "activity", 64<<10)
+	if err != nil || string(report) == "busy" {
 		return true
 	}
 	c, err := dialBoxPaseo(ctx, dir)
@@ -335,12 +336,31 @@ func (p *boxInstance) busy(ctx context.Context) bool {
 	if err != nil {
 		return true
 	}
+	return boxAgentsBusy(string(report), agents)
+}
+
+// A provider can outlive a turn. The guest identifies the processes, but
+// only the daemon can confirm the matching agents have finished their work.
+func boxAgentsBusy(report string, agents []paseo.Agent) bool {
+	var providers map[string]string
+	if report != "idle" && (json.Unmarshal([]byte(report), &providers) != nil || len(providers) == 0) {
+		return true
+	}
 	for _, a := range agents {
-		if a.Status == "running" || a.WaitCount() > 0 || len(a.PendingPermissions) > 0 {
+		if a.WaitCount() > 0 || len(a.PendingPermissions) > 0 {
+			return true
+		}
+		switch a.Status {
+		case "idle":
+			if a.ID != "" && a.Provider != "" && providers[a.ID] == a.Provider {
+				delete(providers, a.ID)
+			}
+		case "closed", "error":
+		default:
 			return true
 		}
 	}
-	return false
+	return len(providers) != 0
 }
 
 func dialBoxPaseo(ctx context.Context, dir string) (*paseo.Client, error) {
