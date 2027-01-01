@@ -62,7 +62,7 @@ func TestV2RestoreOnALaterStepStartsTheOrchestratorThere(t *testing.T) {
 	status, _, step := g.run(run)
 	var gen int
 	var restored string
-	if err := g.d.Owner.QueryRow(ctx, `SELECT generation, restored FROM run_containers WHERE run_id = $1`, run).Scan(&gen, &restored); err != nil {
+	if err := g.d.Owner.QueryRow(ctx, `SELECT generation, restored FROM containers WHERE run_id = $1 AND current`, run).Scan(&gen, &restored); err != nil {
 		t.Fatal(err)
 	}
 	if status != workflow.Running || step != 2 || gen != 1 || restored != head {

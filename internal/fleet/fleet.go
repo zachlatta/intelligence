@@ -117,16 +117,15 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			// Only wake legacy-refused cleanups when ScopedRemove transitions to true on this
 			// stream; periodic host reports must never cancel transient retry backoff.
 			if rep.ScopedRemove && !prevScopedRemove {
-				if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
-					SET status = 'pending',
-						command_id = NULL,
-						attempts = CASE WHEN status = 'failed' THEN 0 ELSE attempts END,
-						next_attempt_at = $2,
-						updated_at = $2,
-						completed_at = NULL
+				if _, err := tx.Exec(ctx, `UPDATE containers
+					SET cleanup_status = 'pending',
+						cleanup_command_id = NULL,
+						cleanup_at = $2,
+						cleanup = cleanup - 'completed_at' || jsonb_build_object('updated_at', $2::timestamptz)
+							|| CASE WHEN cleanup_status = 'failed' THEN '{"attempts": 0}'::jsonb ELSE '{}' END
 					WHERE host = $1
-					  AND last_error ILIKE '%unknown field%'
-					  AND ((status = 'pending' AND next_attempt_at > $2) OR status = 'failed')`,
+					  AND cleanup ->> 'error' ILIKE '%unknown field%'
+					  AND ((cleanup_status = 'pending' AND cleanup_at > $2) OR cleanup_status = 'failed')`,
 					rep.Name, at); err != nil {
 					return err
 				}

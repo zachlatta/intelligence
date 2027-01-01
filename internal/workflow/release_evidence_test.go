@@ -122,7 +122,7 @@ func TestServerEvidenceGates(t *testing.T) {
 	want(v2, sha, "fail")
 	review(sha, "pass")
 	want(v2, sha, "fail") // no checks ran there
-	command := g.one(`INSERT INTO commands(host,kind,args,status,created_at,expires_at) VALUES('builder',$1,jsonb_build_object('runId',$2::text,'sha',$3::text),'sent',now(),now()+interval '1 hour') RETURNING id::text`,
+	command := g.one(`INSERT INTO commands(host,kind,run_id,args,status,created_at,expires_at) VALUES('builder',$1,$2::text::uuid,jsonb_build_object('runId',$2::text,'sha',$3::text),'sent',now(),now()+interval '1 hour') RETURNING id::text`,
 		hostclient.RunContainerGateKind, v2, sha)
 	want(v2, sha, "waiting")
 	g.exec("UPDATE commands SET status='succeeded',finished_at=now() WHERE id=$1", command)

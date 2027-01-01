@@ -305,7 +305,7 @@ func newTakeoverRig(t *testing.T) *takeoverRig {
 	g.run = g.one(`INSERT INTO workflow_runs(account_id,workflow_id,version,host,title,input,status,step,repo,runtime,created_at,updated_at,orchestrator_id)
 		VALUES($1::text::bigint,$2,1,'host-3','A change','in','running',1,$3,'container',now(),now(),'operator') RETURNING id::text`, account, wf, "https://"+queueRepo)
 	heads[g.run] = sha
-	g.exec("INSERT INTO run_containers(run_id,account_id,host,container_id,generation,phase) VALUES($1,$2::text::bigint,'host-3','c',1,'ready')", g.run, account)
+	g.exec("INSERT INTO containers(kind,current,run_id,account_id,host,container_id,generation,status) VALUES('run',true,$1,$2::text::bigint,'host-3','c',1,'ready')", g.run, account)
 	event := g.one(`INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text) VALUES($1,$2::text::bigint,now(),'signoff_approved',0,'') RETURNING id::text`, g.run, account)
 	g.exec(`INSERT INTO signoff_changes(account_id,run_id,step,sha,base,created_at,approved_at,approved_event_id,patch) VALUES($1::text::bigint,$2,0,$3,$4,now(),now(),$5::text::bigint,$6)`,
 		account, g.run, sha, g.base, event, patch)

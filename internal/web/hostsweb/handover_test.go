@@ -35,8 +35,8 @@ func newHandoverRig(t *testing.T) *handoverRig {
 		keyOf(t, r.h, host)
 	}
 	r.onBox(time.Now())
-	r.command = r.str(`WITH c AS (INSERT INTO commands (host, kind, args, created_at, expires_at)
-		VALUES ($1, $2, jsonb_build_object('runId', $3::text, 'workspaceId', 'ws-box', 'branch', $4::text), now(), now() + interval '1 minute') RETURNING id) SELECT id FROM c`,
+	r.command = r.str(`WITH c AS (INSERT INTO commands (host, kind, run_id, args, created_at, expires_at)
+		VALUES ($1, $2, $3::text::uuid, jsonb_build_object('runId', $3::text, 'workspaceId', 'ws-box', 'branch', $4::text), now(), now() + interval '1 minute') RETURNING id) SELECT id FROM c`,
 		moveBox, hostclient.DevboxSaveBranchKind, r.run, moveBranch)
 	return r
 }

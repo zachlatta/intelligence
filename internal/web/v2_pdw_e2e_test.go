@@ -236,7 +236,7 @@ func newPDWRigWith(t *testing.T, host func(*runner.HostConfig), github *secretbr
 func (g *v2Rig) container(run string) string {
 	g.t.Helper()
 	var name string
-	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT container_id FROM run_containers WHERE run_id = $1`, run).Scan(&name); err != nil {
+	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT container_id FROM containers WHERE run_id = $1 AND current`, run).Scan(&name); err != nil {
 		g.t.Fatal(err)
 	}
 	return name

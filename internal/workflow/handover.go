@@ -76,7 +76,7 @@ func SaveDevboxWork(ctx context.Context, tx pgx.Tx, req SaveRequest, now time.Ti
 	var ready bool
 	deadline, first := req.Deadline, now
 	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT 'run_handovers' = ANY (features) FROM hosts WHERE name = $1), false),
-		coalesce((SELECT min(created_at) FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3 AND created_at >= $4), $5)`,
+		coalesce((SELECT min(created_at) FROM commands WHERE host = $1 AND kind = $2 AND run_id = $3::uuid AND created_at >= $4), $5)`,
 		req.Host, hostclient.DevboxSaveBranchKind, req.RunID, req.Since, now).Scan(&ready, &first); err != nil {
 		return SaveState{}, err
 	}
@@ -103,7 +103,7 @@ func SaveDevboxWork(ctx context.Context, tx pgx.Tx, req SaveRequest, now time.Ti
 	var result []byte
 	var attempts int
 	err = tx.QueryRow(ctx, `SELECT id::text, status, error, created_at, expires_at, finished_at, result, count(*) OVER ()
-		FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3 AND (created_at >= $4 OR status IN ('queued', 'sent', 'running'))
+		FROM commands WHERE host = $1 AND kind = $2 AND run_id = $3::uuid AND (created_at >= $4 OR status IN ('queued', 'sent', 'running'))
 		ORDER BY created_at DESC, id LIMIT 1`,
 		req.Host, hostclient.DevboxSaveBranchKind, req.RunID, req.Since).Scan(&id, &status, &cmdErr, &created, &expires, &finished, &result, &attempts)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -126,7 +126,7 @@ func SaveDevboxWork(ctx context.Context, tx pgx.Tx, req SaveRequest, now time.Ti
 		if status != hostclient.CommandFailed { // an earlier attempt may have said more than the one that hung
 			var saidErr string
 			var said []byte
-			err := tx.QueryRow(ctx, `SELECT error, result FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3 AND status = 'failed'
+			err := tx.QueryRow(ctx, `SELECT error, result FROM commands WHERE host = $1 AND kind = $2 AND run_id = $3::uuid AND status = 'failed'
 				AND created_at >= $4 ORDER BY created_at DESC LIMIT 1`, req.Host, hostclient.DevboxSaveBranchKind, req.RunID, req.Since).Scan(&saidErr, &said)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return SaveState{}, err
@@ -244,7 +244,7 @@ func (e *Engine) StoreHandover(ctx context.Context, account int64, runID, host, 
 	var branch string
 	err := e.p.QueryRow(ctx, `SELECT c.args->>'branch' FROM workflow_runs r
 		JOIN hosts h ON h.name = r.host AND h.ephemeral
-		JOIN commands c ON c.id = $4 AND c.host = r.host AND c.kind = $5 AND c.args->>'runId' = r.id::text
+		JOIN commands c ON c.id = $4 AND c.host = r.host AND c.kind = $5 AND c.run_id = r.id
 		WHERE r.id = $1 AND r.account_id = $2 AND r.host = $3 AND r.status NOT IN ('succeeded', 'failed', 'canceled')`,
 		runID, account, host, commandID, hostclient.DevboxSaveBranchKind).Scan(&branch)
 	if errors.Is(err, pgx.ErrNoRows) {

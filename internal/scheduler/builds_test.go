@@ -24,9 +24,9 @@ func (f *fixture) build(run string, services int64) string {
 		if why = noRoom; err != nil || why != "" {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO saved_setup_builds (account_id, host, pool, run_id, repo, commit_sha, fingerprint, mem, started_at, expires_at)
-			SELECT account_id, host, $2, id, repo, repeat('a', 40), repeat('b', 64), $3, $4, $4::timestamptz + interval '1 hour' FROM workflow_runs WHERE id = $1`,
-			run, r.Pool, r.Mem+services, f.now)
+		_, err = tx.Exec(ctx, `INSERT INTO containers (kind, status, account_id, host, run_id, repo, commit_sha, fingerprint, mem, created_at, expires_at)
+			SELECT 'build', 'running', account_id, host, id, repo, repeat('a', 40), repeat('b', 64), $2, $3, $3::timestamptz + interval '1 hour' FROM workflow_runs WHERE id = $1`,
+			run, r.Mem+services, f.now)
 		return err
 	}); err != nil {
 		f.t.Fatal(err)
@@ -36,7 +36,7 @@ func (f *fixture) build(run string, services int64) string {
 
 func (f *fixture) builds() string {
 	f.t.Helper()
-	return f.str(`SELECT coalesce(string_agg(result, ',' ORDER BY started_at, result), '') FROM saved_setup_builds`)
+	return f.str(`SELECT coalesce(string_agg(status, ',' ORDER BY created_at, status), '') FROM containers WHERE kind = 'build'`)
 }
 
 // The making of a saved setup takes only room that is to spare, once: another finds that much less.
@@ -234,17 +234,17 @@ func TestARunFindsTheHostAsWithoutASavedSetup(t *testing.T) {
 					if why := f.build(run, 1*gib); why != "" {
 						t.Fatal(why)
 					}
-					f.exec(`UPDATE saved_setup_builds SET started_at = $1`, f.now.Add(-c.age))
+					f.exec(`UPDATE containers SET created_at = $1`, f.now.Add(-c.age))
 					if c.over != "" {
-						f.exec(`UPDATE saved_setup_builds SET result = $1, finished_at = $2`, c.over, f.now.Add(-max(c.removed, 20*sec)))
+						f.exec(`UPDATE containers SET status = $1, finished_at = $2`, c.over, f.now.Add(-max(c.removed, 20*sec)))
 					}
 					if c.removed > 0 {
-						f.exec(`UPDATE saved_setup_builds SET removed_at = $1`, f.now.Add(-c.removed))
+						f.exec(`UPDATE containers SET removed_at = $1`, f.now.Add(-c.removed))
 					}
 					at := minute
 					if c.gone {
 						at = minute.Add(-time.Minute)
-						f.exec(`UPDATE saved_setup_builds SET removed_at = $1`, minute)
+						f.exec(`UPDATE containers SET removed_at = $1`, minute)
 					}
 					f.uses(at, c.uses*gib/2)
 					if c.later > 0 {
@@ -280,7 +280,7 @@ func TestARunFindsTheHostAsWithoutASavedSetup(t *testing.T) {
 // uses says that the makings there are used mem in minute.
 func (f *fixture) uses(minute time.Time, mem int64) {
 	f.t.Helper()
-	f.exec(`INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem) SELECT id, account_id, $1, $2 FROM saved_setup_builds`, minute, mem)
+	f.exec(`UPDATE containers SET state = jsonb_build_object('mem_minutes', jsonb_build_array(jsonb_build_array($1::timestamptz, $2::bigint)) || coalesce(state -> 'mem_minutes', '[]'))`, minute, mem)
 }
 
 // A making that another transaction has is not waited for.
@@ -305,7 +305,7 @@ func TestYieldingWaitsForNobody(t *testing.T) {
 		}
 	}
 	if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT FROM saved_setup_builds FOR UPDATE`); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT FROM containers FOR UPDATE`); err != nil {
 			return err
 		}
 		yield()
@@ -331,9 +331,9 @@ func TestEndingMakingsWaitsForNobody(t *testing.T) {
 	if why := f.build(run, 0); why != "" {
 		t.Fatal(why)
 	}
-	f.exec(`UPDATE saved_setup_builds SET expires_at = $1`, f.now)
+	f.exec(`UPDATE containers SET expires_at = $1`, f.now)
 	if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT FROM saved_setup_builds FOR UPDATE`); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT FROM containers FOR UPDATE`); err != nil {
 			return err
 		}
 		held, cancel := context.WithTimeout(ctx, 5*time.Second)

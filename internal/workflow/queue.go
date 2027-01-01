@@ -616,8 +616,8 @@ func (e *Engine) admissionCapacity(ctx context.Context, tx pgx.Tx, host, workflo
 	var booked int64
 	var claimable bool
 	err = tx.QueryRow(ctx, `SELECT b.mem,
-		EXISTS (SELECT FROM saved_setup_builds s WHERE s.id = b.id FOR NO KEY UPDATE SKIP LOCKED)
-		FROM saved_setup_builds b WHERE b.host = $1 AND b.finished_at IS NULL AND b.expires_at > $2`,
+		EXISTS (SELECT FROM containers s WHERE s.id = b.id FOR NO KEY UPDATE SKIP LOCKED)
+		FROM containers b WHERE b.kind = 'build' AND b.host = $1 AND b.finished_at IS NULL AND b.expires_at > $2`,
 		host, e.Now()).Scan(&booked, &claimable)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c, nil

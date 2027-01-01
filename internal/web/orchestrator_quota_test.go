@@ -405,8 +405,8 @@ func TestOrchestratorQuotaLateContinuation(t *testing.T) {
 	}
 	// The run moved on before the original follow-up command reported its result.
 	var id string
-	if err := f.h.d.Owner.QueryRow(t.Context(), `INSERT INTO commands(host,kind,args,created_at,expires_at,status,error,finished_at)
- VALUES('host-1','continue_email',jsonb_build_object('agentId','first','runId',$1::text),now()-interval '10 minutes',
+	if err := f.h.d.Owner.QueryRow(t.Context(), `INSERT INTO commands(host,kind,run_id,args,created_at,expires_at,status,error,finished_at)
+ VALUES('host-1','continue_email',$1::text::uuid,jsonb_build_object('agentId','first','runId',$1::text),now()-interval '10 minutes',
  now()-interval '1 minute','failed','Agent not found: first',now()) RETURNING id::text`, f.id).Scan(&id); err != nil {
 		t.Fatal(err)
 	}

@@ -160,7 +160,7 @@ func newSignedRig(t *testing.T, skew time.Duration) *signedRig {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	t.Cleanup(cancel)
 	// The container generation is required for a signed member inspection.
-	g.exec("INSERT INTO run_containers(run_id,account_id,host,container_id,generation,phase) VALUES($1,1,'builder','c',1,'ready')", second)
+	g.exec("INSERT INTO containers(kind,current,run_id,account_id,host,container_id,generation,status) VALUES('run',true,$1,1,'builder','c',1,'ready')", second)
 	serve, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	t.Cleanup(func() { stop(); <-done })

@@ -132,7 +132,7 @@ func (e *Engine) SignTrain(ctx context.Context, c fleet.Command, w *hostclient.C
 		if member {
 			i := arg.Inspect
 			var valid bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_runs r LEFT JOIN run_containers n ON n.run_id=r.id
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_runs r LEFT JOIN containers n ON n.run_id=r.id AND n.current
  WHERE r.account_id=$1 AND r.id=$2 AND r.host=$3 AND r.finished_at IS NULL
  AND ((r.runtime='paseo' AND r.workspace_id=$4 AND $4<>'') OR (r.runtime='container' AND n.generation=$5 AND $5>0)))`,
 				k.account, i.RunID, c.Host, i.Workspace, i.Generation).Scan(&valid); err != nil || !valid {

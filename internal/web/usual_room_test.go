@@ -300,14 +300,14 @@ func TestJudgingUsualRoomLeavesTheMakingOfASavedSetupAlone(t *testing.T) {
 			run := startRun(t, f.h, f.wf, "Fix the login page")
 			f.history(t, "host-b", 5*time.Hour, 3*time.Minute, c.used)
 			ownerExec(t, f.d, `UPDATE host_minutes SET cpu_avg_pct = 5 WHERE host = 'host-b'`)
-			ownerExec(t, f.d, `INSERT INTO saved_setup_builds (account_id, host, pool, repo, commit_sha, fingerprint, mem, started_at, expires_at)
-				SELECT account_id, 'host-b', 'default', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour'
+			ownerExec(t, f.d, `INSERT INTO containers (kind, status, account_id, host, repo, commit_sha, fingerprint, mem, created_at, expires_at)
+				SELECT 'build', 'running', account_id, 'host-b', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour'
 				FROM host_keys WHERE host = 'host-b'`, c.booked*gib, f.clock.Now())
 			if err := f.h.(*testServer).srv.wf.StartQueued(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			var result string
-			if err := f.d.Owner.QueryRow(t.Context(), `SELECT result FROM saved_setup_builds WHERE host = 'host-b'`).Scan(&result); err != nil {
+			if err := f.d.Owner.QueryRow(t.Context(), `SELECT status FROM containers WHERE host = 'host-b'`).Scan(&result); err != nil {
 				t.Fatal(err)
 			}
 			if host, _ := runHost(t, f.h, run); host != c.host || result != c.result {

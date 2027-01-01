@@ -18,8 +18,8 @@ func hostMakingSetup(t *testing.T) *containerTrainRig {
 	g.addHost("worker-b", false, 8, 16<<30, 8, 14<<30)
 	g.exec(`UPDATE hosts SET runtime = 'both'`)
 	g.exec(`UPDATE host_minutes SET load1 = 1`)
-	g.exec(`INSERT INTO saved_setup_builds (account_id, host, pool, repo, commit_sha, fingerprint, mem, started_at, expires_at)
-		VALUES (1, 'worker-a', 'default', 'example.com/team/app', repeat('a', 40), repeat('b', 64), $1, $2, $3)`,
+	g.exec(`INSERT INTO containers (kind, status, account_id, host, repo, commit_sha, fingerprint, mem, created_at, expires_at)
+		VALUES ('build', 'running', 1, 'worker-a', 'example.com/team/app', repeat('a', 40), repeat('b', 64), $1, $2, $3)`,
 		4<<30, g.now.Add(-time.Minute), g.now.Add(time.Hour))
 	return g
 }
@@ -54,7 +54,7 @@ func TestCapacityReadsLeaveSavedSetupRunning(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := g.one("SELECT result FROM saved_setup_builds"); got != "running" {
+			if got := g.one("SELECT status FROM containers"); got != "running" {
 				t.Errorf("build after read = %s", got)
 			}
 		})
@@ -65,8 +65,7 @@ func queuedFinderBesideSetup(t *testing.T, free, used int64) *containerTrainRig 
 	t.Helper()
 	g := hostMakingSetup(t)
 	g.exec(`UPDATE host_minutes SET mem_available_min = $1 WHERE host = 'worker-a'`, free<<30)
-	g.exec(`INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
-		SELECT id, account_id, $1, $2 FROM saved_setup_builds`, g.now.Truncate(time.Minute), used<<30)
+	g.exec(`UPDATE containers SET state = jsonb_build_object('mem_minutes', jsonb_build_array(jsonb_build_array($1::timestamptz, $2::bigint)))`, g.now.Truncate(time.Minute), used<<30)
 	g.exec(`UPDATE hosts SET providers = '[{"name":"claude","models":[{"id":"sonnet"}]}]'`)
 	g.exec(`UPDATE workflow_versions SET definition = '{"host":"worker-a","project":{"mode":"match","provider":"claude","model":"sonnet"},
 		"steps":[{"id":"work","title":"Work","instructions":"go"}]}'`)
@@ -102,8 +101,8 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 				g.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
 					SELECT host, minute - interval '1 minute', samples, cpus, cpu_avg_pct, load1, mem_total, 2::bigint << 30
 					FROM host_minutes WHERE host = 'worker-a'`)
-				g.exec(`INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
-					SELECT build_id, account_id, minute - interval '1 minute', mem FROM saved_setup_build_minutes`)
+				g.exec(`UPDATE containers SET state = jsonb_set(state, '{mem_minutes,1}',
+					jsonb_build_array((state #>> '{mem_minutes,0,0}')::timestamptz - interval '1 minute', state #> '{mem_minutes,0,1}'))`)
 			}
 			if err := g.e.StartQueued(t.Context()); err != nil {
 				t.Fatal(err)
@@ -111,7 +110,7 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 			if got := g.one("SELECT status FROM workflow_runs WHERE title = 'task'"); got != FindingProject {
 				t.Errorf("finder %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs WHERE title = 'task'"))
 			}
-			if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+			if got := g.one("SELECT status FROM containers"); got != tc.build {
 				t.Errorf("build = %s, want %s", got, tc.build)
 			}
 		})
@@ -166,7 +165,7 @@ func TestQueueBypassClaimsOnlyNeededSetupMemory(t *testing.T) {
 				if got := g.one("SELECT count(*)::text FROM commands WHERE status <> 'failed'"); got != "1" {
 					t.Fatalf("sent %s commands, want 1", got)
 				}
-				if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+				if got := g.one("SELECT status FROM containers"); got != tc.build {
 					t.Errorf("build %s, want %s", got, tc.build)
 				}
 			})
@@ -186,7 +185,7 @@ func TestImmediateRetryClaimsSetupBelowReserve(t *testing.T) {
 	if got := g.one("SELECT start_retries::text FROM workflow_runs"); got != "1" {
 		t.Fatalf("sent %s retries, want 1", got)
 	}
-	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+	if got := g.one("SELECT status FROM containers"); got != "yielded" {
 		t.Errorf("build %s despite the retry below the reserve", got)
 	}
 }
@@ -216,7 +215,7 @@ func TestImmediateStartWaitsForNeededSetupLock(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
-				if _, err := tx.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+				if _, err := tx.Exec(ctx, "SELECT FROM containers FOR UPDATE"); err != nil {
 					return err
 				}
 				if err := start(ctx); err != nil {
@@ -235,7 +234,7 @@ func TestImmediateStartWaitsForNeededSetupLock(t *testing.T) {
 			if got := g.one("SELECT count(*)::text FROM commands WHERE status <> 'failed'"); got != "1" {
 				t.Fatalf("sent %s commands after unlock", got)
 			}
-			if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+			if got := g.one("SELECT status FROM containers"); got != tc.build {
 				t.Errorf("after unlock: build %s, want %s", got, tc.build)
 			}
 		})
@@ -258,7 +257,7 @@ func TestResidentResumeClaimsSetupMemoryForReserve(t *testing.T) {
 	if got := g.one("SELECT status FROM workflow_runs"); got != Running {
 		t.Fatalf("resume %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs"))
 	}
-	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+	if got := g.one("SELECT status FROM containers"); got != "yielded" {
 		t.Errorf("build %s with only 1 GiB free below the 2 GiB reserve", got)
 	}
 }
@@ -284,7 +283,7 @@ func TestFinderClaimsSetupMemoryDespiteNewHostReport(t *testing.T) {
 	if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
 		t.Fatalf("finder %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs"))
 	}
-	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+	if got := g.one("SELECT status FROM containers"); got != "yielded" {
 		t.Errorf("build %s after the finder started using its memory", got)
 	}
 }
@@ -295,7 +294,7 @@ func TestFinderRetriesLockedSetupClaim(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+		if _, err := tx.Exec(ctx, "SELECT FROM containers FOR UPDATE"); err != nil {
 			return err
 		}
 		if err := g.e.StartQueued(ctx); err != nil {
@@ -317,7 +316,7 @@ func TestFinderRetriesLockedSetupClaim(t *testing.T) {
 	if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
 		t.Errorf("after unlock: finder %s", got)
 	}
-	if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+	if got := g.one("SELECT status FROM containers"); got != "yielded" {
 		t.Errorf("after unlock: build %s", got)
 	}
 }
@@ -328,7 +327,7 @@ func TestFinderFitsBesideLockedSetup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if err := pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+		if _, err := tx.Exec(ctx, "SELECT FROM containers FOR UPDATE"); err != nil {
 			return err
 		}
 		return g.e.StartQueued(ctx)
@@ -338,7 +337,7 @@ func TestFinderFitsBesideLockedSetup(t *testing.T) {
 	if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
 		t.Errorf("finder %s despite spare room", got)
 	}
-	if got := g.one("SELECT result FROM saved_setup_builds"); got != "running" {
+	if got := g.one("SELECT status FROM containers"); got != "running" {
 		t.Errorf("build = %s", got)
 	}
 }
@@ -364,7 +363,7 @@ func TestV1AdmissionTakesOnlyNeededSetupMemory(t *testing.T) {
 			if got := g.one("SELECT status FROM workflow_runs"); got != tc.status {
 				t.Errorf("status = %s, want %s (%s)", got, tc.status, g.one("SELECT queue_reason || error FROM workflow_runs"))
 			}
-			if got := g.one("SELECT result FROM saved_setup_builds"); got != tc.build {
+			if got := g.one("SELECT status FROM containers"); got != tc.build {
 				t.Errorf("build = %s, want %s", got, tc.build)
 			}
 		})
@@ -391,7 +390,7 @@ func TestPassedOverLeavesSetupClaimable(t *testing.T) {
 			return err
 		}
 		// Use other connections while the look's transaction is still open.
-		if _, err := g.p.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE NOWAIT"); err != nil {
+		if _, err := g.p.Exec(ctx, "SELECT FROM containers FOR UPDATE NOWAIT"); err != nil {
 			t.Errorf("lock the build after a look: %v", err)
 		}
 		if err := g.e.StartQueued(ctx); err != nil {
@@ -400,7 +399,7 @@ func TestPassedOverLeavesSetupClaimable(t *testing.T) {
 		if got := g.one("SELECT status FROM workflow_runs"); got != FindingProject {
 			t.Errorf("finder %s: %s", got, g.one("SELECT queue_reason FROM workflow_runs"))
 		}
-		if got := g.one("SELECT result FROM saved_setup_builds"); got != "yielded" {
+		if got := g.one("SELECT status FROM containers"); got != "yielded" {
 			t.Errorf("build %s after the finder took its memory", got)
 		}
 		return nil
@@ -415,7 +414,7 @@ func TestPassedOverNamesHostWithLockedSetup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if err := pgx.BeginFunc(ctx, g.p, func(locked pgx.Tx) error {
-		if _, err := locked.Exec(ctx, "SELECT FROM saved_setup_builds FOR UPDATE"); err != nil {
+		if _, err := locked.Exec(ctx, "SELECT FROM containers FOR UPDATE"); err != nil {
 			return err
 		}
 		return pgx.BeginFunc(ctx, g.p, func(tx pgx.Tx) error { return passedOverWorkerA(ctx, tx, g) })

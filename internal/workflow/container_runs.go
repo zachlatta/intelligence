@@ -439,7 +439,7 @@ func (e *Engine) LaunchContainer(ctx context.Context, tx pgx.Tx, p scheduler.Pla
 // the run asked for before it.
 func pendingRemoval(ctx context.Context, tx pgx.Tx, r run) (*string, error) {
 	var id string
-	err := tx.QueryRow(ctx, `SELECT id::text FROM commands WHERE kind = $1 AND host = $2 AND args->>'runId' = $3 AND NOT args ? 'containerId'
+	err := tx.QueryRow(ctx, `SELECT id::text FROM commands WHERE kind = $1 AND host = $2 AND run_id = $3::uuid AND NOT args ? 'containerId'
 		AND status IN ('queued', 'sent', 'running') ORDER BY created_at DESC LIMIT 1`, hostclient.RunContainerRemoveKind, r.Host, r.ID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -470,8 +470,8 @@ func (e *Engine) createContainerAfter(ctx context.Context, tx pgx.Tx, r run, cpu
 	// container of an older one.
 	var gen int
 	if err := tx.QueryRow(ctx, `SELECT GREATEST(
-		coalesce((SELECT max((args->>'generation')::int) FROM commands WHERE kind = $2 AND args->>'runId' = $1::text), -1),
-		coalesce((SELECT generation FROM run_containers WHERE run_id = $1::uuid), -1)) + 1`, r.ID, hostclient.RunContainerCreateKind).Scan(&gen); err != nil {
+		coalesce((SELECT max((args->>'generation')::int) FROM commands WHERE kind = $2 AND run_id = $1::uuid), -1),
+		coalesce((SELECT generation FROM containers WHERE run_id = $1::uuid AND current), -1)) + 1`, r.ID, hostclient.RunContainerCreateKind).Scan(&gen); err != nil {
 		return err
 	}
 	_, branch := runNames(r.ID, r.Name, r.Title)

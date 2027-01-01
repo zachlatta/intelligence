@@ -8,88 +8,133 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 )
 
+// activityRun is a V2 run of account 1, with no container yet.
+func activityRun(t *testing.T, d dbtest.DB) (run string) {
+	t.Helper()
+	if err := d.Owner.QueryRow(t.Context(), `WITH w AS (INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'activity', 1, now(), now()) RETURNING id),
+		v AS (INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) SELECT id, 1, 1, '{"steps":[]}', now() FROM w)
+		INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		SELECT 1, id, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container' FROM w RETURNING id::text`).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
 // The tracker counts each run's requests in flight and when it last started or finished one, and
-// a flush writes the runs that changed or still have requests open; a session's or host token's
-// requests (no run) are not tracked.
+// a flush writes the runs that changed or still have requests open to the containers they have; a
+// session's or host token's requests (no run) are not tracked.
 func TestRunActivityTracksAndFlushes(t *testing.T) {
 	t.Parallel()
 	f := newDBFixture(t)
 	ctx := context.Background()
-	var wf, run, gone string
-	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at)
-		VALUES (1, 'activity', 1, now(), now()) RETURNING id::text`).Scan(&wf); err != nil {
+	run := activityRun(t, f.d)
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO containers (kind, current, run_id, account_id, host, container_id, generation, status) VALUES
+		('run', false, $1, 1, 'host-a', 'c0', 0, 'ready'), ('run', true, $1, 1, 'host-a', 'c1', 1, 'ready')`, run); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
-		VALUES ($1, 1, 1, '{"steps":[]}'::jsonb, now())`, wf); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
-		VALUES (1, $1, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, wf).Scan(&run); err != nil {
-		t.Fatal(err)
-	}
-	gone = "00000000-0000-4000-8000-000000000000" // a run the database does not have: skipped
 	a := &RunActivity{Now: f.clk.now}
 	start := f.clk.now()
 	end1 := a.Begin(1, run)
 	end2 := a.Begin(1, run)
 	a.Begin(1, "")() // no run: nothing
-	a.Begin(1, gone)()
 	db := f.pool(t)
-	row := func() (inFlight int, last, updated time.Time) {
+	flush := func() {
 		t.Helper()
-		if err := f.d.Owner.QueryRow(ctx, `SELECT in_flight, last_request_at, updated_at FROM gateway_run_activity WHERE run_id = $1 AND instance = 'gw-1'`, run).
-			Scan(&inFlight, &last, &updated); err != nil {
+		if err := a.Flush(ctx, db); err != nil {
 			t.Fatal(err)
 		}
-		return
 	}
-	if err := a.Flush(ctx, db, "gw-1"); err != nil {
-		t.Fatal(err)
+	wrote := func(what string, wantOpen, wantCalled time.Time) {
+		t.Helper()
+		var open, called time.Time
+		if err := f.d.Owner.QueryRow(ctx, `SELECT gateway_open_at, gateway_called_at FROM containers WHERE run_id = $1 AND current`, run).Scan(&open, &called); err != nil {
+			t.Fatal(err)
+		}
+		if !open.Equal(wantOpen) || !called.Equal(wantCalled) {
+			t.Fatalf("%s: open %v and called %v, want %v and %v", what, open, called, wantOpen, wantCalled)
+		}
 	}
-	if n, last, updated := row(); n != 2 || !last.Equal(start) || !updated.Equal(start) {
-		t.Fatalf("two open: %d %v %v", n, last, updated)
-	}
-	// Open requests are written every flush, so their row stays fresh.
+	flush()
+	wrote("two open", start, start)
+	// Open requests are written every flush, so the watchdog sees them go on.
 	f.clk.add(30 * time.Second)
-	if err := a.Flush(ctx, db, "gw-1"); err != nil {
-		t.Fatal(err)
-	}
-	if n, last, updated := row(); n != 2 || !last.Equal(start) || !updated.Equal(f.clk.now()) {
-		t.Fatalf("refresh: %d %v %v", n, last, updated)
-	}
+	flush()
+	open := f.clk.now()
+	wrote("refresh", open, start)
 	f.clk.add(time.Minute)
 	end1()
 	end2()
-	ended := f.clk.now()
 	f.clk.add(time.Minute)
 	// A tunnel's bytes are activity too (a tool polling GitHub through the CONNECT proxy).
 	a.Touch(1, run)
 	touched := f.clk.now()
-	if err := a.Flush(ctx, db, "gw-1"); err != nil {
-		t.Fatal(err)
-	}
-	if n, last, _ := row(); n != 0 || !last.Equal(touched) {
-		t.Fatalf("closed and touched (ended %v): %d %v", ended, n, last)
-	}
+	flush()
+	wrote("closed and touched", open, touched)
 	// Nothing changed and nothing open: the run is forgotten and its row left alone.
-	f.clk.add(30 * time.Second)
-	if err := a.Flush(ctx, db, "gw-1"); err != nil {
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE containers SET gateway_called_at = $1 WHERE current`, start); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, updated := row(); !updated.Equal(touched) {
-		t.Fatalf("idle run rewritten at %v", updated)
-	}
+	f.clk.add(30 * time.Second)
+	flush()
+	wrote("idle", open, start)
 	if got := a.Len(); got != 0 {
 		t.Fatalf("tracker kept %d idle runs", got)
 	}
 	var others int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM gateway_run_activity WHERE run_id <> $1`, run).Scan(&others); err != nil || others != 0 {
-		t.Fatalf("rows for other runs: %d %v", others, err)
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM containers WHERE NOT current AND (gateway_open_at IS NOT NULL OR gateway_called_at IS NOT NULL)`).Scan(&others); err != nil || others != 0 {
+		t.Fatalf("%d containers the run had before were written (%v)", others, err)
 	}
+}
+
+// A flush waits for no other transaction. What it has to say of a run whose container one holds goes with the next
+// flush, and is let go after a few when the run has no container at all.
+func TestRunActivityLeavesATakenContainerForTheNextFlush(t *testing.T) {
+	t.Parallel()
+	f := newDBFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	run := activityRun(t, f.d)
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO containers (kind, current, run_id, account_id, host, container_id, status) VALUES ('run', true, $1, 1, 'host-a', 'c0', 'ready')`, run); err != nil {
+		t.Fatal(err)
+	}
+	a := &RunActivity{Now: f.clk.now}
+	a.Begin(1, run)()
+	a.Begin(1, "00000000-0000-4000-8000-000000000000")() // a run the database does not have
+	called := f.clk.now()
+	db := f.pool(t)
+	flush := func(left int) {
+		t.Helper()
+		f.clk.add(30 * time.Second)
+		if err := a.Flush(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		if got := a.Len(); got != left {
+			t.Fatalf("%d runs are left for the next flush, want %d", got, left)
+		}
+	}
+	tx, err := f.d.Owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM containers FOR NO KEY UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	flush(2)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	flush(1)
+	var got time.Time
+	if err := f.d.Owner.QueryRow(ctx, `SELECT gateway_called_at FROM containers`).Scan(&got); err != nil || !got.Equal(called) {
+		t.Fatalf("called at %v (%v), want %v", got, err, called)
+	}
+	flush(1)
+	flush(0)
 }
 
 // A failed flush keeps what it could not write for the next one.

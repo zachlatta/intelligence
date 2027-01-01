@@ -617,7 +617,7 @@ func (b setupBooking) token() GatewayToken {
 	return GatewayToken{Token: b.Token, ExpiresAt: b.ExpiresAt}
 }
 
-// setupOutcome is what the host tells the server of a making that is over, for saved_setup_builds.
+// setupOutcome is what the host tells the server of a making that is over, for its containers row.
 type setupOutcome struct {
 	Result string     `json:"result"`
 	Error  string     `json:"error"`

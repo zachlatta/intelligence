@@ -8,9 +8,9 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-// frozenTables are the tables that settings, audit, notices, images and the columns of hosts took the place of. They
-// are there, as a copy to look back at, until a later release drops them. Those from images on are called old_<name>, and
-// nothing may use the name that they had either.
+// frozenTables are the tables that settings, audit, notices, images, the columns of hosts and containers took the place
+// of. They are there, as a copy to look back at, until a later release drops them. Those from images on are called
+// old_<name>, and nothing may use the name that they had either.
 var frozenTables = []string{
 	// settings
 	"bot_comms_settings", "devbox_allowed_work", "devbox_quote_defaults", "devbox_spend_limit_server", "devbox_spend_limits",
@@ -25,10 +25,12 @@ var frozenTables = []string{
 	"old_devbox_images", "old_runtime_images",
 	// hosts
 	"old_host_admission_overrides", "old_host_filesystems", "old_host_gpus", "old_host_probes", "old_host_provider_refusals",
+	// containers
+	"old_run_containers", "old_run_container_cleanups", "old_run_environment_tries", "old_saved_setup_builds", "old_saved_setup_build_minutes",
 }
 
 // Nothing in the database reads, writes or points at a frozen table, and no comment sends anyone to one. Left out: what is a
-// frozen table's own (a key between two of them, its triggers), and a name that is only a text, as a source in audit_log.
+// frozen table's own (a key between two of them, the triggers of two trails), and a name that is only a text, as a source in audit_log.
 func TestNothingUsesAFrozenTable(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -48,6 +50,8 @@ func TestNothingUsesAFrozenTable(t *testing.T) {
 			SELECT 'view ' || viewname AS name FROM pg_views WHERE schemaname = 'public' AND regexp_replace(definition, '''[^'']*''', '', 'g') ~ $1
 			UNION ALL SELECT 'function ' || proname FROM pg_proc p WHERE pronamespace = 'public'::regnamespace AND pg_get_functiondef(p.oid) ~ $1
 				AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgfoid = p.oid AND tgrelid IN (SELECT oid FROM frozen))
+			UNION ALL SELECT 'trigger ' || tgname || ' on ' || tgrelid::regclass FROM pg_trigger WHERE NOT tgisinternal
+				AND tgrelid IN (SELECT oid FROM frozen) AND tgrelid::regclass::text NOT IN ('audit_events', 'secret_events')
 			UNION ALL SELECT 'foreign key ' || conname FROM pg_constraint WHERE contype = 'f'
 				AND confrelid IN (SELECT oid FROM frozen) AND conrelid NOT IN (SELECT oid FROM frozen)
 			UNION ALL SELECT 'policy ' || policyname || ' on ' || tablename FROM pg_policies WHERE concat(qual, with_check) ~ $1 AND NOT tablename = ANY($2)

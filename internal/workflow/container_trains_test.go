@@ -177,8 +177,8 @@ func (r *containerTrainRig) addV2Run(host string, patch []string, soloWhy string
 	runID = r.one(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, runtime, repo, repo_url, title, input, status, step, orchestrator_id, created_at, updated_at)
 		VALUES (1, $1, 1, $2, 'container', $3, $4, $5, 'do task', 'running', 2, 'orch-1', $6, $6) RETURNING id::text`,
 		r.wf, host, repoURL, repoURLColumn(repoURL), fmt.Sprintf("Change %d", r.seq), at)
-	r.exec(`INSERT INTO run_containers (run_id, account_id, host, container_id, generation, image, phase, updated_at)
-		VALUES ($1::uuid, 1, $2, $3, 1, $4, 'ready', $5)`, runID, host, "run-"+runID[:8], r.image, at)
+	r.exec(`INSERT INTO containers (kind, current, run_id, account_id, host, container_id, generation, image, status, updated_at)
+		VALUES ('run', true, $1::uuid, 1, $2, $3, 1, $4, 'ready', $5)`, runID, host, "run-"+runID[:8], r.image, at)
 	var askID, appID int64
 	if err := r.p.QueryRow(r.t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, step, kind, at, text)
 		VALUES (1, $1, 1, 'ask', $2, 'sign off') RETURNING id`, runID, at).Scan(&askID); err != nil {
@@ -1742,8 +1742,8 @@ func TestContainerTrainWaitsForLatestGate(t *testing.T) {
 	r.exec(`INSERT INTO gate_attestations(account_id,run_id,step,sha,kind,check_name,result,agent_id)
 		VALUES(1,$1,0,$2,'review','review','pass','checker')`, id, sha)
 	start := func(at time.Time) string {
-		return r.one(`INSERT INTO commands(host,kind,args,status,created_at,expires_at)
-			VALUES('worker-a',$1,jsonb_build_object('runId',$2::text,'sha',$3::text),'sent',$4,$5) RETURNING id::text`,
+		return r.one(`INSERT INTO commands(host,kind,run_id,args,status,created_at,expires_at)
+			VALUES('worker-a',$1,$2::text::uuid,jsonb_build_object('runId',$2::text,'sha',$3::text),'sent',$4,$5) RETURNING id::text`,
 			hostclient.RunContainerGateKind, id, sha, at, at.Add(time.Hour))
 	}
 	pass := func(cmd string) {

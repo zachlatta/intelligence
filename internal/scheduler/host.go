@@ -120,8 +120,8 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	}
 	// The environment tries running there, booked as runs still starting are: whatever their run waits
 	// for, and not yet in what the host measured.
-	tries, err := tx.Query(ctx, `SELECT host, sum(mem)::bigint FROM run_environment_tries
-		WHERE host = ANY($1) AND finished_at IS NULL AND expires_at > $2 GROUP BY host`, names, now)
+	tries, err := tx.Query(ctx, `SELECT host, sum(mem)::bigint FROM containers
+		WHERE kind IN ('try', 'gate', 'land') AND host = ANY($1) AND finished_at IS NULL AND expires_at > $2 GROUP BY host`, names, now)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +136,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	}); err != nil {
 		return nil, err
 	}
-	builds, err := tx.Query(ctx, `SELECT host, mem FROM saved_setup_builds WHERE host = ANY($1) AND finished_at IS NULL AND expires_at > $2`, names, now)
+	builds, err := tx.Query(ctx, `SELECT host, mem FROM containers WHERE kind = 'build' AND host = ANY($1) AND finished_at IS NULL AND expires_at > $2`, names, now)
 	if err != nil {
 		return nil, err
 	}

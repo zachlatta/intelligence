@@ -268,7 +268,7 @@ The hierarchy is hosts > workspaces > agents:
   which Postgres cannot store, become U+FFFD.
 - `workspace_diffs`: each git workspace's diff (below): its files, each with its hunks of lines, as
   `files` (a jsonb array), its totals, and why the daemon could not read it (`error`).
-- `commands`: what the server asked a host to do (below): its kind, args, status, result or error,
+- `commands`: what the server asked a host to do (below): its kind, args, the run they name (`run_id`), status, result or error,
   and when it was created, sent, started, finished and when it expires.
 - `hosts.engine_schedules`: the schedules each host's own Paseo daemon has
   ([Schedules on a host](workflows.md#schedules-on-a-host)). `hosts.schedules_at` and `schedules_error` say
@@ -615,9 +615,8 @@ The hierarchy is hosts > workspaces > agents:
   ended), `gateway_heartbeats` (each gateway process's version, start and last beat, every 30
   seconds, the same for every account), `notices` of kind `gateway_down` (each time the newest heartbeat
   went stale while the account held live gateway tokens: the last beat and how many tokens in `data`, when the
-  server noticed and, in `cleared_at`, when the gateway beat again), `gateway_run_activity` (each gateway process's
-  requests in flight for each V2 run and when the run last started or finished one or moved tunnel
-  bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
+  server noticed and, in `cleared_at`, when the gateway beat again), `gateway_run_activity` (what a gateway from before
+  `containers.gateway_open_at` says of each V2 run's requests; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
   account; migrations fill it, and a new model or a changed price is a new row in a new migration,
   with its `effective_from` and the official pricing page as `source`). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
   (`requested`, `workflow_median` or `default`; empty with no cap) and `cap_exceeded_at`, and a

@@ -223,7 +223,7 @@ func (e *Engine) ReconcileAgentStops(ctx context.Context) error {
 	at := e.Now()
 	rows, err := e.p.Query(ctx, `SELECT c.id::text FROM hosts h JOIN commands c ON c.host = h.name AND c.created_at > $1::timestamptz - interval '3 hours'
 		WHERE c.kind = $2 AND (c.finished_at IS NOT NULL OR c.expires_at <= $1)
-		  AND NOT EXISTS (SELECT 1 FROM workflow_run_events e WHERE e.run_id = (c.args->>'runId')::uuid AND e.kind = $3
+		  AND NOT EXISTS (SELECT 1 FROM workflow_run_events e WHERE e.run_id = c.run_id AND e.kind = $3
 		    AND e.at >= coalesce(c.finished_at, c.expires_at))
 		ORDER BY c.created_at LIMIT 100`, at, hostclient.StopRunAgentsKind, agentsStopped)
 	if err != nil {

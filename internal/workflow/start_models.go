@@ -309,7 +309,7 @@ func (e *Engine) startInContainer(ctx context.Context, tx pgx.Tx, r run) error {
 func (e *Engine) startWaitingContainers(ctx context.Context) error {
 	const waits = `r.runtime='container' AND r.status IN ('finding_project','starting') AND r.pending_command IS NULL
 		AND EXISTS (SELECT 1 FROM workflow_model_waits w WHERE w.run_id=r.id AND w.role<>'' AND w.resolved_at IS NULL)
-		AND EXISTS (SELECT 1 FROM run_containers rc WHERE rc.run_id=r.id AND rc.host=r.host AND rc.phase='ready')`
+		AND EXISTS (SELECT 1 FROM containers rc WHERE rc.run_id=r.id AND rc.current AND rc.host=r.host AND rc.status='ready')`
 	rows, err := e.p.Query(ctx, "SELECT r.id::text FROM workflow_runs r WHERE "+waits+" ORDER BY r.created_at, r.id LIMIT 100")
 	if err != nil {
 		return err

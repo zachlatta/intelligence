@@ -44,6 +44,13 @@ func TestEnqueueChecksTheHostKindAndArgs(t *testing.T) {
 	if _, err := r.Enqueue(ctx, "host-1", hostclient.SendMessageKind, json.RawMessage(`{"agentId":"a1"}`), time.Minute, t1); !errors.As(err, &bad) {
 		t.Errorf("message without text: %v", err)
 	}
+	// A command whose args name a run is found by it. This one names a run that is not there.
+	const run = "11111111-2222-4333-8444-555555555555"
+	remove := enqueue(t, r, hostclient.RunContainerRemoveKind, `{"runId":"`+run+`"}`, t1)
+	var of string
+	if err := r.p.QueryRow(ctx, `SELECT string_agg(id::text, ',') FROM commands WHERE run_id = $1`, run).Scan(&of); err != nil || of != remove.ID {
+		t.Errorf("the run's commands are %s (%v), want %s", of, err, remove.ID)
+	}
 }
 
 func TestClaimSendsEachQueuedCommandOnceInOrder(t *testing.T) {

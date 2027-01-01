@@ -505,17 +505,14 @@ func TestASavedSetupDelaysNoV1Run(t *testing.T) {
 			wf := fixedWorkflow(t, h)
 			minute := clock.Now().Truncate(time.Minute).Add(-time.Minute)
 			var id string
-			if err := d.Owner.QueryRow(t.Context(), `INSERT INTO saved_setup_builds (account_id, host, pool, repo, commit_sha, fingerprint, mem, started_at, expires_at)
-				SELECT account_id, 'host-1', 'default', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour'
-				FROM host_keys WHERE host = 'host-1' RETURNING id::text`, c.booked*gib, minute.Add(-3*time.Minute)).Scan(&id); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := d.Owner.Exec(t.Context(), `INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
-				SELECT id, account_id, $1, $2 FROM saved_setup_builds`, minute, c.uses*gib); err != nil {
+			if err := d.Owner.QueryRow(t.Context(), `INSERT INTO containers (kind, status, account_id, host, repo, commit_sha, fingerprint, mem, created_at, expires_at, state)
+				SELECT 'build', 'running', account_id, 'host-1', 'github.com/acme/app', repeat('a', 40), repeat('b', 64), $1, $2, $2::timestamptz + interval '1 hour',
+					jsonb_build_object('mem_minutes', jsonb_build_array(jsonb_build_array($3::timestamptz, $4::bigint)))
+				FROM host_keys WHERE host = 'host-1' RETURNING id::text`, c.booked*gib, minute.Add(-3*time.Minute), minute, c.uses*gib).Scan(&id); err != nil {
 				t.Fatal(err)
 			}
 			if c.gone > 0 {
-				if _, err := d.Owner.Exec(t.Context(), `UPDATE saved_setup_builds SET result = 'saved', finished_at = $1, removed_at = $1`, clock.Now().Add(-c.gone)); err != nil {
+				if _, err := d.Owner.Exec(t.Context(), `UPDATE containers SET status = 'saved', finished_at = $1, removed_at = $1`, clock.Now().Add(-c.gone)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -525,7 +522,7 @@ func TestASavedSetupDelaysNoV1Run(t *testing.T) {
 				t.Errorf("the run is %v, want %s: %v", got, c.status, runField(t, h, run, "queue_reason"))
 			}
 			var got string
-			if err := d.Owner.QueryRow(t.Context(), `SELECT result FROM saved_setup_builds WHERE id = $1`, id).Scan(&got); err != nil || got != c.build {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM containers WHERE id = $1`, id).Scan(&got); err != nil || got != c.build {
 				t.Errorf("the making is %s (%v), want %s", got, err, c.build)
 			}
 		})

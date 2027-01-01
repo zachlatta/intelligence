@@ -71,8 +71,9 @@ func transcriptNote(ctx context.Context, p *pgxpool.Pool, run runRow, agents []a
 	var omitted int
 	err := p.QueryRow(ctx, `SELECT h.run_transcripts_since IS NOT NULL AND (r.finished_at IS NULL OR r.finished_at >= h.run_transcripts_since),
 			coalesce((SELECT hs.online FROM host_status hs WHERE hs.name = r.host), false),
-			coalesce(rc.phase, ''), coalesce(rc.daemon_gone, false), rc.transcripts_unread_since, coalesce(rc.transcripts_omitted, 0)
-		FROM workflow_runs r LEFT JOIN hosts h ON h.name = r.host LEFT JOIN run_containers rc ON rc.run_id = r.id AND rc.host = r.host
+			coalesce(rc.status, ''), coalesce((rc.state ->> 'daemon_gone')::boolean, false), (rc.state ->> 'transcripts_unread_since')::timestamptz,
+			coalesce((rc.state ->> 'transcripts_omitted')::int, 0)
+		FROM workflow_runs r LEFT JOIN hosts h ON h.name = r.host LEFT JOIN containers rc ON rc.run_id = r.id AND rc.current AND rc.host = r.host
 		WHERE r.id = $1::uuid AND r.runtime = 'container'`, run.ID).Scan(&can, &online, &phase, &gone, &unread, &omitted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil // a V1 run

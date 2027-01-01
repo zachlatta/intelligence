@@ -12,7 +12,7 @@ import (
 // TryRoom is what an environment try of container run runID takes on the run's host: a container
 // of the tried commit's size, with services memory beside it. noRoom is why the host cannot take both
 // now, "" when it can. The caller books the try in the same transaction, which holds the pool's lock
-// from here on, with its run_environment_tries row (loadHosts counts the running ones).
+// from here on, with its containers row (loadHosts counts the running ones).
 func TryRoom(ctx context.Context, tx pgx.Tx, runID string, size Request, services int64, at time.Time) (cpus float64, own int64, noRoom string, err error) {
 	if services < 0 || size.Mem <= 0 || size.CPUs <= 0 {
 		return 0, 0, "", ErrBadRequest
@@ -53,10 +53,10 @@ func TryRoom(ctx context.Context, tx pgx.Tx, runID string, size Request, service
 // endTries ends the environment tries nobody will report on: past their time, or of a run that
 // ended or whose container is no longer the one that asked. It frees what they booked.
 func (s *Scheduler) endTries(ctx context.Context) error {
-	_, err := s.DB.Exec(ctx, `UPDATE run_environment_tries t SET result = 'interrupted', finished_at = $1,
-			error = CASE WHEN t.expires_at <= $1 THEN 'its host did not say how it ended in time' ELSE 'the run ended, or its container was replaced, first' END
-		FROM workflow_runs r LEFT JOIN run_containers c ON c.run_id = r.id
-		WHERE r.id = t.run_id AND t.finished_at IS NULL
+	_, err := s.DB.Exec(ctx, `UPDATE containers t SET status = 'interrupted', finished_at = $1, updated_at = $1,
+			detail = CASE WHEN t.expires_at <= $1 THEN 'its host did not say how it ended in time' ELSE 'the run ended, or its container was replaced, first' END
+		FROM workflow_runs r LEFT JOIN containers c ON c.run_id = r.id AND c.current
+		WHERE r.id = t.run_id AND t.kind IN ('try', 'gate', 'land') AND t.finished_at IS NULL
 		  AND (t.expires_at <= $1 OR r.status IN ('failed', 'canceled', 'succeeded') OR r.host <> t.host
 		       OR c.container_id <> t.container_id OR c.removed_at IS NOT NULL)`, s.now())
 	return err

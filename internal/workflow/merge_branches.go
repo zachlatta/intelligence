@@ -308,7 +308,7 @@ const switchedOff = "Merging is switched off."
 
 // LandingHeld says whether the run in container on host lands with the land service while merging is switched off.
 func (e *Engine) LandingHeld(ctx context.Context, host, container string) (held bool, err error) {
-	err = e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_containers c JOIN repo_land_requests q ON q.run_id = c.run_id AND q.status = 'landing' AND q.handover IS NULL
+	err = e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM containers c JOIN repo_land_requests q ON q.run_id = c.run_id AND c.current AND q.status = 'landing' AND q.handover IS NULL
 		JOIN merge_switch w ON w.account_id = c.account_id AND w.stopped WHERE c.host = $1 AND c.container_id = $2)`, host, container).Scan(&held)
 	return held, err
 }

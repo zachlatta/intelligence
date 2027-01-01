@@ -476,7 +476,7 @@ func TestCallsRefusedOverTheCapAreNotLife(t *testing.T) {
 	runID, tok, _ := rig.run(t, runcreds.GatewaySpec{Providers: []string{"claude"}, CapTokens: 10})
 	last := func() time.Time {
 		t.Helper()
-		if err := rig.act.Flush(t.Context(), o, "gw-1"); err != nil {
+		if err := rig.act.Flush(t.Context(), o); err != nil {
 			t.Fatal(err)
 		}
 		var at time.Time

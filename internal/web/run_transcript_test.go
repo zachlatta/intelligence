@@ -293,7 +293,7 @@ type transcriptPoster struct {
 
 func (g *v2Rig) poster(run string) *transcriptPoster {
 	g.t.Helper()
-	box := needsValue[string](g.t, g.d, "SELECT container_id FROM run_containers WHERE run_id = $1", run)
+	box := needsValue[string](g.t, g.d, "SELECT container_id FROM containers WHERE run_id = $1 AND current", run)
 	var st struct {
 		Root string `json:"root"`
 	}
@@ -425,7 +425,7 @@ func TestRunTranscriptBinding(t *testing.T) {
 		t.Errorf("the guest reached the route: %d", code)
 	}
 	// A newer container has replaced it.
-	ownerExec(t, g.d, `UPDATE run_containers SET generation = 1, container_id = container_id || 'x' WHERE run_id = $1`, run)
+	ownerExec(t, g.d, `UPDATE containers SET generation = 1, container_id = container_id || 'x' WHERE run_id = $1`, run)
 	p.post(409, transcriptJSON("mine-1", 1, "old"))
 	p.post(409, `"agents":[{"id":"mine-3","status":"idle"}]`)
 	if got := entryTexts(t, g.d, "host-a", "mine-1"); !strings.HasPrefix(got, "assistant_message:one|") {
@@ -456,7 +456,7 @@ func TestRunTranscriptLocksTheRunFirst(t *testing.T) {
 	eventually(t, "the report to wait for the run", func() bool {
 		return needsValue[bool](t, g.d, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`)
 	})
-	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM run_containers WHERE run_id = $1 FOR UPDATE NOWAIT`, run); err != nil {
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM containers WHERE run_id = $1 FOR UPDATE NOWAIT`, run); err != nil {
 		t.Errorf("the report holds the container while it waits for the run: %v", err)
 	}
 	if err := tx.Rollback(t.Context()); err != nil {
@@ -572,9 +572,9 @@ func TestRunPageWithoutTranscripts(t *testing.T) {
 	p := g.poster(run)
 	p.post(200, `"unreadable":true`)
 	check("the container cannot be read", "cannot be read from the run&#39;s container just now")
-	since := needsValue[time.Time](t, g.d, "SELECT transcripts_unread_since FROM run_containers WHERE run_id = $1", run)
+	since := needsValue[time.Time](t, g.d, "SELECT (state ->> 'transcripts_unread_since')::timestamptz FROM containers WHERE run_id = $1", run)
 	p.post(200, `"unreadable":true`)
-	if again := needsValue[time.Time](t, g.d, "SELECT transcripts_unread_since FROM run_containers WHERE run_id = $1", run); !again.Equal(since) {
+	if again := needsValue[time.Time](t, g.d, "SELECT (state ->> 'transcripts_unread_since')::timestamptz FROM containers WHERE run_id = $1", run); !again.Equal(since) {
 		t.Error("since when it cannot be read moved")
 	}
 	p.post(200, `"omitted":0`)
@@ -584,7 +584,7 @@ func TestRunPageWithoutTranscripts(t *testing.T) {
 	g.daemon.SetAgents()
 	g.deliver()
 	check("ended with nothing saved", "no messages of its agents were saved")
-	ownerExec(t, g.d, "UPDATE run_containers SET transcripts_unread_since = now() WHERE run_id = $1", run)
+	ownerExec(t, g.d, "UPDATE containers SET state = state || jsonb_build_object('transcripts_unread_since', now()) WHERE run_id = $1", run)
 	check("ended while it could not be read", "could not be read from the run&#39;s container before it was removed")
 	ownerExec(t, g.d, "UPDATE hosts SET run_transcripts_since = now() + interval '1 minute'")
 	check("ended before the host could", "this run ended before host-a sent Intelligence the messages")
@@ -602,7 +602,7 @@ func TestRunContainerThatCannotBeRead(t *testing.T) {
 	g.daemon.FailRequest("fetch_agents_request", "not now")
 	watchTranscripts(t, g.w)
 	unread := func() bool {
-		return needsValue[bool](t, g.d, "SELECT transcripts_unread_since IS NOT NULL FROM run_containers WHERE run_id = $1", run)
+		return needsValue[bool](t, g.d, "SELECT state ? 'transcripts_unread_since' FROM containers WHERE run_id = $1", run)
 	}
 	for deadline := time.Now().Add(40 * time.Second); !unread(); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {

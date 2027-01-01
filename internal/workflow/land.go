@@ -695,7 +695,7 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 		// is another runs nothing.
 		var gen *int
 		var g int
-		if err := tx.QueryRow(ctx, `SELECT generation FROM run_containers WHERE run_id = $1`, q.RunID).Scan(&g); err == nil {
+		if err := tx.QueryRow(ctx, `SELECT generation FROM containers WHERE run_id = $1 AND current`, q.RunID).Scan(&g); err == nil {
 			gen = &g
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err

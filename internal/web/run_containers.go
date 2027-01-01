@@ -111,9 +111,18 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
 				return err
 			}
+			// The run first, then its container: whoever locks both does (scheduler, cleanup). A run with no container
+			// yet has no row to lock, so two first reports wait for each other here.
+			if _, err := tx.Exec(r.Context(), `SELECT 1 FROM workflow_runs WHERE id = $1 FOR KEY SHARE`, runID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock(hashtextextended('run container ' || $1, 0))`, runID); err != nil {
+				return err
+			}
+			var had *string
 			var gen int
 			var phase string
-			err := tx.QueryRow(r.Context(), `SELECT generation, phase FROM run_containers WHERE run_id = $1 FOR UPDATE`, runID).Scan(&gen, &phase)
+			err := tx.QueryRow(r.Context(), `SELECT id::text, generation, status FROM containers WHERE run_id = $1 AND current FOR UPDATE`, runID).Scan(&had, &gen, &phase)
 			if err == nil && in.Generation < gen {
 				return runcreds.ErrStaleGeneration
 			}
@@ -125,28 +134,26 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
-			if _, err := tx.Exec(r.Context(), `INSERT INTO run_containers
-				(run_id, account_id, host, container_id, generation, image, phase, detail, head, restored, created_at, updated_at, ready_at, removed_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7::text, $8, $9, $10, $11::timestamptz, $11::timestamptz,
-					CASE WHEN $7::text = 'ready' THEN $11::timestamptz END, CASE WHEN $7::text = 'removed' THEN $11::timestamptz END)
-				ON CONFLICT (run_id) DO UPDATE SET host = EXCLUDED.host, container_id = EXCLUDED.container_id,
-					generation = EXCLUDED.generation, image = CASE WHEN EXCLUDED.image <> '' THEN EXCLUDED.image ELSE run_containers.image END,
-					phase = EXCLUDED.phase, detail = EXCLUDED.detail,
-					head = CASE WHEN EXCLUDED.head <> '' THEN EXCLUDED.head ELSE run_containers.head END,
-					restored = CASE WHEN run_containers.generation = EXCLUDED.generation AND EXCLUDED.restored = '' THEN run_containers.restored ELSE EXCLUDED.restored END,
-					updated_at = EXCLUDED.updated_at,
-					ready_at = CASE WHEN EXCLUDED.phase = 'ready' THEN EXCLUDED.updated_at
-						WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.ready_at END,
-					removed_at = CASE WHEN EXCLUDED.phase = 'removed' THEN EXCLUDED.updated_at END,
-					cpu_usage_usec = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_usage_usec END,
-					cpu_sampled_at = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_sampled_at END,
-					cpu_rate = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_rate END,
-					running = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.running END,
-					daemon_restarts = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.daemon_restarts ELSE 0 END,
-					daemon_gone = run_containers.generation = EXCLUDED.generation AND run_containers.daemon_gone,
-					transcripts_unread_since = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.transcripts_unread_since END,
-					transcripts_omitted = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.transcripts_omitted ELSE 0 END`,
-				runID, acct.ID, host, in.ContainerID, in.Generation, in.Image, in.Phase, in.Detail, in.Head, in.Restored, a.now()); err != nil {
+			if _, err := tx.Exec(r.Context(), `UPDATE containers SET current = false
+				WHERE id = $1::uuid AND (host, container_id, generation) <> ($2, $3, $4)`, had, host, in.ContainerID, in.Generation); err != nil {
+				return err
+			}
+			// p is what the run had until now, this one's own row or the one it replaces. What is the run's goes
+			// on from it, and what is its generation's only for the same one.
+			if _, err := tx.Exec(r.Context(), `INSERT INTO containers
+				(kind, current, run_id, account_id, host, container_id, generation, image, status, detail, commit_sha, restored, created_at, updated_at,
+				 ready_at, removed_at, running, cpu_rate, cpu_sampled_at, cpu_busy_at, gateway_open_at, gateway_called_at, state)
+				SELECT 'run', true, $1::uuid, $2::bigint, $3::text, $4::text, $5::int, coalesce(nullif($6, ''), p.image, ''), $7::text, $8::text,
+					coalesce(nullif($9, ''), p.commit_sha, ''), coalesce(nullif($10, ''), g.restored, ''), $11::timestamptz, $11::timestamptz,
+					CASE WHEN $7::text = 'ready' THEN $11::timestamptz ELSE g.ready_at END, CASE WHEN $7::text = 'removed' THEN $11::timestamptz END,
+					g.running, g.cpu_rate, g.cpu_sampled_at, p.cpu_busy_at, p.gateway_open_at, p.gateway_called_at, coalesce(g.state, '{}')
+				FROM (SELECT) one LEFT JOIN containers p ON p.id = $12::uuid LEFT JOIN containers g ON g.id = p.id AND g.generation = $5::int
+				ON CONFLICT (run_id, host, container_id, generation) WHERE kind = 'run' DO UPDATE SET current = true, image = EXCLUDED.image,
+					status = EXCLUDED.status, detail = EXCLUDED.detail, commit_sha = EXCLUDED.commit_sha, restored = EXCLUDED.restored,
+					updated_at = EXCLUDED.updated_at, ready_at = EXCLUDED.ready_at, removed_at = EXCLUDED.removed_at, running = EXCLUDED.running,
+					cpu_rate = EXCLUDED.cpu_rate, cpu_sampled_at = EXCLUDED.cpu_sampled_at, cpu_busy_at = EXCLUDED.cpu_busy_at,
+					gateway_open_at = EXCLUDED.gateway_open_at, gateway_called_at = EXCLUDED.gateway_called_at, state = EXCLUDED.state`,
+				runID, acct.ID, host, in.ContainerID, in.Generation, in.Image, in.Phase, in.Detail, in.Head, in.Restored, a.now(), had); err != nil {
 				return err
 			}
 			if _, err = tx.Exec(r.Context(), `INSERT INTO run_container_events (run_id, account_id, at, host, container_id, generation, phase, detail)
@@ -233,12 +240,12 @@ func activeRemoval(ctx context.Context, tx pgx.Tx, acct int64, runID, host, cont
 	var id string
 	err := tx.QueryRow(ctx, `SELECT c.id::text FROM workflow_runs r
 		JOIN commands c ON c.id = r.archive_command
-		JOIN run_containers rc ON rc.run_id = r.id
+		JOIN containers rc ON rc.run_id = r.id AND rc.current
 		WHERE r.id = $1::uuid AND r.account_id = $2 AND r.runtime = 'container' AND r.host = $3
 			AND r.status IN ('succeeded', 'failed', 'canceled')
-			AND c.kind = 'run_container_remove' AND c.host = $3 AND c.args->>'runId' = r.id::text
+			AND c.kind = 'run_container_remove' AND c.host = $3 AND c.run_id = r.id
 			AND c.status IN ('sent', 'running') AND c.expires_at > $5
-			AND rc.host = $3 AND rc.container_id = $4 AND rc.phase = 'collecting'`, runID, acct, host, container, now).Scan(&id)
+			AND rc.host = $3 AND rc.container_id = $4 AND rc.status = 'collecting'`, runID, acct, host, container, now).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
@@ -391,7 +398,7 @@ func (a *app) createCollectCheckpoint(w http.ResponseWriter, r *http.Request, ac
 		var taken bool
 		if err := tx.QueryRow(r.Context(), `SELECT rc.generation, EXISTS (SELECT 1 FROM run_artifacts a
 			WHERE a.run_id = rc.run_id AND a.container_id = rc.container_id AND a.reason = 'collect')
-			FROM run_containers rc WHERE rc.run_id = $1`, runID).Scan(&gen, &taken); err != nil {
+			FROM containers rc WHERE rc.run_id = $1 AND rc.current`, runID).Scan(&gen, &taken); err != nil {
 			return err
 		}
 		if taken {

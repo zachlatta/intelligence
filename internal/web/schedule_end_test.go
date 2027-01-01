@@ -381,7 +381,7 @@ func TestV2ScheduleEndNeedsTheActiveGeneration(t *testing.T) {
 
 	// The server has the run's next container (its first host was lost, or it restarted): the first
 	// one, still alive on its host, no longer speaks for the run.
-	if _, err := g.d.Owner.Exec(ctx, `UPDATE run_containers SET generation = generation + 1, container_id = container_id || 'x' WHERE run_id = $1`, run); err != nil {
+	if _, err := g.d.Owner.Exec(ctx, `UPDATE containers SET generation = generation + 1, container_id = container_id || 'x' WHERE run_id = $1`, run); err != nil {
 		t.Fatal(err)
 	}
 	if c, out := g.cli(run, "schedule", "end", id); c == 0 {

@@ -236,8 +236,8 @@ func enqueueByTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.Ra
 	if !known {
 		return Command{}, ErrUnknownHost
 	}
-	c, err := scanCommand(tx.QueryRow(ctx, `INSERT INTO commands (host, kind, args, created_at, expires_at, deliver_by)
-		VALUES ($1, $2, $3, $4, $5, $6) RETURNING `+commandColumns, host, kind, []byte(args), at, at.Add(ttl), by))
+	c, err := scanCommand(tx.QueryRow(ctx, `INSERT INTO commands (host, kind, args, created_at, expires_at, deliver_by, run_id)
+		VALUES ($1, $2, $3, $4, $5, $6, substring($3::jsonb ->> 'runId' FROM '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')::uuid) RETURNING `+commandColumns, host, kind, []byte(args), at, at.Add(ttl), by))
 	if err != nil {
 		return Command{}, err
 	}
@@ -359,8 +359,8 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 					  AND t.host=commands.host AND t.agent_id=commands.args->>'agentId' AND t.status='running'
 					  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome='' FOR SHARE OF t))
 				AND (prior.status='succeeded' OR ((commands.kind='continue_email' OR prior.kind='park_agents' OR prior.kind='run_container_remove') AND prior.status IN ('failed','expired')))))
-			AND (kind<>'continue_email' OR args->>'runId' IS NULL OR EXISTS (
-				SELECT 1 FROM workflow_runs r WHERE r.id::text=commands.args->>'runId' AND r.pending_command=commands.id
+			AND (kind<>'continue_email' OR run_id IS NULL OR EXISTS (
+				SELECT 1 FROM workflow_runs r WHERE r.id=commands.run_id AND r.pending_command=commands.id
 				AND r.status IN ('running','waiting','stalled')))
 			-- A follow-up run goes on with an ended run's orchestrator: not while the host may still be
 			-- stopping that agent (or be sent the stop again), or it would stop the follow-up.

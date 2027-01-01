@@ -422,7 +422,7 @@ its run credentials revoked (`host_lost`), a `host_lost` event, and waits in its
 of the others, to go on from its current step on another host: once. That placement is a
 `reschedule` in `workflow_run_host_moves`. A run that loses a second host fails. An intermittent
 host that is away keeps its runs. What a lost host still runs of a run that moved or ended is
-cleaned up when the host is back (`run_container_cleanups`; Run containers, Host commands).
+cleaned up when the host is back (`containers.cleanup_status`; Run containers, Host commands).
 
 
 ### The eBPF probe

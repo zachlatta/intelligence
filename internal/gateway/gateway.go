@@ -305,7 +305,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
 	budgets := &Budgets{DB: pool}
-	// Each run's requests in flight and its last one, for the stall watchdog (gateway_run_activity).
+	// Each run's requests in flight and its last one, for the stall watchdog (containers.gateway_open_at).
 	activity := &RunActivity{}
 	proxy := &Proxy{
 		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil), Google(nil)},
@@ -404,7 +404,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		// The server alerts when this beat goes stale (gatewayhealth.Watcher).
 		func(c context.Context) { gatewayhealth.RunHeartbeat(c, pool, instanceName(), version, nil) },
 		// The stall watchdog reads each run's streams in flight and last call (run_liveness_at).
-		func(c context.Context) { activity.Run(c, pool, instanceName(), nil) },
+		func(c context.Context) { activity.Run(c, pool, nil) },
 		// A revoked SSH grant (or its run's end, or its target's removal) ends its open sessions.
 		func(c context.Context) { sshGrants.Run(c, func(g string) { sshRoute.Revoke(g) }) },
 	} {

@@ -24,7 +24,7 @@ import (
 // for a try and cannot say how one went.
 
 const (
-	tryPurpose = "try" // run_environment_tries.purpose of an agent's own try
+	tryPurpose = "try" // containers.kind of an agent's own try
 	// tryReportMargin is how much longer than its limit a try stays booked, for its host to remove it
 	// and say how it ended.
 	tryReportMargin = 5 * time.Minute
@@ -101,15 +101,15 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 			}
 			fingerprint := runner.EnvironmentFingerprint(in.Source)
 			if in.Purpose != tryPurpose {
-				if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM run_environment_tries
-					WHERE run_id = $1 AND commit_sha = $2 AND fingerprint = $3 AND purpose = 'try' AND result = 'passed')`,
+				if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM containers
+					WHERE run_id = $1 AND commit_sha = $2 AND fingerprint = $3 AND kind = 'try' AND status = 'passed')`,
 					runID, in.Commit, fingerprint).Scan(&tried); err != nil || !tried {
 					return err
 				}
 			}
 			now := a.now()
-			if _, err := tx.Exec(r.Context(), `UPDATE run_environment_tries SET result = 'interrupted', finished_at = $2, error = 'the host started another'
-				WHERE run_id = $1 AND finished_at IS NULL`, runID, now); err != nil {
+			if _, err := tx.Exec(r.Context(), `UPDATE containers SET status = 'interrupted', finished_at = $2, updated_at = $2, detail = 'the host started another'
+				WHERE run_id = $1 AND kind IN ('try', 'gate', 'land') AND finished_at IS NULL`, runID, now); err != nil {
 				return err
 			}
 			size, err := setupRequest(r.Context(), tx, runID, env)
@@ -124,8 +124,8 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 			}
 			limit := runner.TryLimit(env) + checks
 			var id string
-			if err := tx.QueryRow(r.Context(), `INSERT INTO run_environment_tries (run_id, account_id, host, container_id, generation, commit_sha,
-				fingerprint, mem, started_at, expires_at, source, purpose) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id::text`,
+			if err := tx.QueryRow(r.Context(), `INSERT INTO containers (run_id, account_id, host, container_id, generation, commit_sha,
+				fingerprint, mem, created_at, updated_at, expires_at, source, kind, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, 'running') RETURNING id::text`,
 				runID, acct.ID, host, in.ContainerID, in.Generation, in.Commit, fingerprint, own+services,
 				now, now.Add(limit+tryReportMargin), in.Source, in.Purpose).Scan(&id); err != nil {
 				return err
@@ -193,8 +193,8 @@ func (a *app) finishEnvironmentTry(_ accounts.Account, host string) http.Handler
 		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
 			return
 		}
-		done, err := a.cfg.DB.Exec(r.Context(), `UPDATE run_environment_tries SET result = $4, error = $5, phases = $6, finished_at = $7
-			WHERE id = $1 AND run_id = $2 AND container_id = $3 AND finished_at IS NULL`, try, runID, in.ContainerID, in.Result, in.Error, phases, a.now())
+		done, err := a.cfg.DB.Exec(r.Context(), `UPDATE containers SET status = $4, detail = $5, phases = $6, finished_at = $7, updated_at = $7
+			WHERE id = $1 AND run_id = $2 AND container_id = $3 AND kind IN ('try', 'gate', 'land') AND finished_at IS NULL`, try, runID, in.ContainerID, in.Result, in.Error, phases, a.now())
 		if err != nil {
 			runCredentialError(w, err)
 			return
@@ -240,8 +240,8 @@ func (a *app) passedEnvironmentTry(_ accounts.Account, host string) http.Handler
 				To     string `json:"to"`
 			} `json:"signoff"`
 		}
-		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT coalesce((SELECT fingerprint FROM run_environment_tries
-				WHERE run_id = $1 AND commit_sha = $2 AND purpose = 'try' AND result = 'passed' ORDER BY started_at DESC LIMIT 1), ''),
+		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT coalesce((SELECT fingerprint FROM containers
+				WHERE run_id = $1 AND commit_sha = $2 AND kind = 'try' AND status = 'passed' ORDER BY created_at DESC LIMIT 1), ''),
 			EXISTS (SELECT 1 FROM repo_land_requests WHERE id = $3 AND run_id = $1 AND sha = $2 AND kind = 'revert')`,
 			runID, in.Commit, in.LandRequest).Scan(&out.Fingerprint, &out.Revert); err != nil {
 			runCredentialError(w, err)
@@ -294,9 +294,9 @@ func (a *app) startEnvironmentChecks(acct accounts.Account, host string) http.Ha
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
 				return err
 			}
-			err := tx.QueryRow(r.Context(), `SELECT t.source FROM run_environment_tries t JOIN workflow_runs r ON r.id = t.run_id
-				WHERE t.run_id = $1 AND t.commit_sha = $2 AND t.purpose = 'try' AND t.result = 'passed' AND r.without_environment
-				ORDER BY t.started_at DESC LIMIT 1`, runID, in.Commit).Scan(&out.Source)
+			err := tx.QueryRow(r.Context(), `SELECT t.source FROM containers t JOIN workflow_runs r ON r.id = t.run_id
+				WHERE t.run_id = $1 AND t.commit_sha = $2 AND t.kind = 'try' AND t.status = 'passed' AND r.without_environment
+				ORDER BY t.created_at DESC LIMIT 1`, runID, in.Commit).Scan(&out.Source)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -371,9 +371,9 @@ func (t environmentTry) Badge() string {
 }
 
 func readEnvironmentTries(ctx context.Context, p *pgxpool.Pool, run string) ([]environmentTry, error) {
-	rows, err := p.Query(ctx, `SELECT commit_sha, fingerprint, result, error, phases, started_at, CASE purpose WHEN 'try' THEN '' ELSE purpose END,
-			coalesce(extract(epoch FROM finished_at - started_at), 0)::float8
-		FROM run_environment_tries WHERE run_id = $1::uuid ORDER BY started_at DESC, id LIMIT 5`, run)
+	rows, err := p.Query(ctx, `SELECT commit_sha, fingerprint, status, detail, phases, created_at, CASE kind WHEN 'try' THEN '' ELSE kind END,
+			coalesce(extract(epoch FROM finished_at - created_at), 0)::float8
+		FROM containers WHERE run_id = $1::uuid AND kind IN ('try', 'gate', 'land') ORDER BY created_at DESC, id LIMIT 5`, run)
 	if err != nil {
 		return nil, err
 	}
@@ -437,7 +437,7 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 		var room scheduler.BuildRoom
 		err = pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) (bookingErr error) {
 			// The reason and the booking become visible together, including refusals
-			// that do not create a saved_setup_builds row.
+			// that book nothing.
 			defer func() {
 				if bookingErr == nil {
 					bookingErr = recordSetupAsk(r.Context(), tx, runID, id, noRoom)
@@ -459,27 +459,27 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 			}
 			now := a.now()
 			var busy bool
-			if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM saved_setup_builds
-				WHERE host = $1 AND finished_at IS NULL AND expires_at > $2)`, host, now).Scan(&busy); err != nil {
+			if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM containers
+				WHERE kind = 'build' AND host = $1 AND finished_at IS NULL AND expires_at > $2)`, host, now).Scan(&busy); err != nil {
 				return err
 			}
 			if busy {
 				noRoom = setupBusy
 				return nil
 			}
-			if _, err := tx.Exec(r.Context(), `UPDATE saved_setup_builds SET removed_at = $2, finished_at = coalesce(finished_at, $2),
-					result = CASE WHEN finished_at IS NULL THEN 'interrupted' ELSE result END,
-					error = CASE WHEN finished_at IS NULL THEN 'the host started another' ELSE error END
-				WHERE host = $1 AND removed_at IS NULL`, host, now); err != nil {
+			if _, err := tx.Exec(r.Context(), `UPDATE containers SET removed_at = $2, updated_at = $2, finished_at = coalesce(finished_at, $2),
+					status = CASE WHEN finished_at IS NULL THEN 'interrupted' ELSE status END,
+					detail = CASE WHEN finished_at IS NULL THEN 'the host started another' ELSE detail END
+				WHERE kind = 'build' AND host = $1 AND removed_at IS NULL`, host, now); err != nil {
 				return err
 			}
 			services := int64(env.ServicesMemoryMB()) << 20
 			if room, noRoom, err = scheduler.SetupBuildRoom(r.Context(), tx, runID, size, services, now); err != nil || noRoom != "" {
 				return err
 			}
-			return tx.QueryRow(r.Context(), `INSERT INTO saved_setup_builds (account_id, host, pool, run_id, repo, commit_sha, fingerprint, mem, started_at, expires_at)
-				SELECT account_id, host, $2, id, repo, $3, $4, $5, $6, $7 FROM workflow_runs WHERE id = $1::uuid RETURNING id::text`,
-				runID, room.Pool, in.Commit, runner.EnvironmentFingerprint(in.Source), room.Mem+services, now, now.Add(limit+tryReportMargin)).Scan(&id)
+			return tx.QueryRow(r.Context(), `INSERT INTO containers (kind, status, account_id, host, run_id, repo, commit_sha, fingerprint, mem, created_at, updated_at, expires_at)
+				SELECT 'build', 'running', account_id, host, id, repo, $2, $3, $4, $5, $5, $6 FROM workflow_runs WHERE id = $1::uuid RETURNING id::text`,
+				runID, in.Commit, runner.EnvironmentFingerprint(in.Source), room.Mem+services, now, now.Add(limit+tryReportMargin)).Scan(&id)
 		})
 		if err != nil {
 			runCredentialError(w, err)
@@ -491,10 +491,10 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 		}
 		tok, g, err := a.runCreds.MintHostGateway(r.Context(), acct.ID, host, runcreds.GatewaySpec{Routes: []string{runner.SetupRoute}, TTL: limit + tryReportMargin})
 		if err == nil {
-			_, err = a.cfg.DB.Exec(r.Context(), `UPDATE saved_setup_builds SET credential_id = $2::uuid WHERE id = $1::uuid`, id, g.ID)
+			_, err = a.cfg.DB.Exec(r.Context(), `UPDATE containers SET credential_id = $2::uuid WHERE id = $1::uuid`, id, g.ID)
 		}
 		if err != nil {
-			_, _ = a.cfg.DB.Exec(r.Context(), `UPDATE saved_setup_builds SET result = 'error', finished_at = $2, error = 'it got no gateway token'
+			_, _ = a.cfg.DB.Exec(r.Context(), `UPDATE containers SET status = 'error', finished_at = $2, updated_at = $2, detail = 'it got no gateway token'
 				WHERE id = $1::uuid AND finished_at IS NULL`, id, a.now())
 			runCredentialError(w, err)
 			return
@@ -522,13 +522,17 @@ func (a *app) setupBuildAlive(acct accounts.Account, host string) http.HandlerFu
 		id, over, now := r.PathValue("build"), false, a.now()
 		err := pgx.ErrNoRows
 		if uuidPattern.MatchString(id) {
-			err = a.cfg.DB.QueryRow(r.Context(), `SELECT finished_at IS NOT NULL OR expires_at <= $4 FROM saved_setup_builds
-				WHERE id = $1::uuid AND account_id = $2 AND host = $3`, id, acct.ID, host, now).Scan(&over)
+			err = a.cfg.DB.QueryRow(r.Context(), `SELECT finished_at IS NOT NULL OR expires_at <= $4 FROM containers
+				WHERE kind = 'build' AND id = $1::uuid AND account_id = $2 AND host = $3`, id, acct.ID, host, now).Scan(&over)
 		}
 		if err == nil && in.Memory != nil {
-			_, err = a.cfg.DB.Exec(r.Context(), `INSERT INTO saved_setup_build_minutes (build_id, account_id, minute, mem)
-				VALUES ($1::uuid, $2, date_trunc('minute', $3::timestamptz), $4)
-				ON CONFLICT (build_id, minute) DO UPDATE SET mem = greatest(saved_setup_build_minutes.mem, EXCLUDED.mem)`, id, acct.ID, now, *in.Memory)
+			_, err = a.cfg.DB.Exec(r.Context(), `UPDATE containers SET state = state || jsonb_build_object('mem_minutes', (
+					SELECT jsonb_agg(jsonb_build_array(minute, mem) ORDER BY minute DESC) FROM (
+						SELECT minute, max(mem) AS mem FROM (
+							SELECT (x ->> 0)::timestamptz AS minute, (x ->> 1)::bigint AS mem FROM jsonb_array_elements(state -> 'mem_minutes') x
+							UNION ALL SELECT date_trunc('minute', $2::timestamptz), $3::bigint) said
+						GROUP BY minute) most))
+				WHERE id = $1::uuid`, id, now, *in.Memory)
 		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = runcreds.ErrNotFound
@@ -566,13 +570,13 @@ func (a *app) finishSetupBuild(acct accounts.Account, host string) http.HandlerF
 			return
 		}
 		var credential string
-		err := a.cfg.DB.QueryRow(r.Context(), `UPDATE saved_setup_builds SET bytes = $4, phases = $5,
-				result = CASE WHEN finished_at IS NULL THEN $6 ELSE result END,
-				error = CASE WHEN finished_at IS NULL THEN $7 ELSE error END,
+		err := a.cfg.DB.QueryRow(r.Context(), `UPDATE containers SET bytes = $4, phases = $5, updated_at = $8,
+				status = CASE WHEN finished_at IS NULL THEN $6 ELSE status END,
+				detail = CASE WHEN finished_at IS NULL THEN $7 ELSE detail END,
 				finished_at = coalesce(finished_at, $8),
 				removed_at = coalesce(removed_at, CASE WHEN $9 THEN $8::timestamptz END)
-			WHERE id = $1::uuid AND account_id = $2 AND host = $3
-			RETURNING coalesce(credential_id::text, ''), result`, id, acct.ID, host, in.Bytes, phases, in.Result, in.Error, a.now(), in.Removed).Scan(&credential, &in.Result)
+			WHERE kind = 'build' AND id = $1::uuid AND account_id = $2 AND host = $3
+			RETURNING coalesce(credential_id::text, ''), status`, id, acct.ID, host, in.Bytes, phases, in.Result, in.Error, a.now(), in.Removed).Scan(&credential, &in.Result)
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = runcreds.ErrNotFound
 		}

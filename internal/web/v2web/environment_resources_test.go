@@ -234,8 +234,8 @@ func TestSeparateSetupsStartAtTheWorkflowSize(t *testing.T) {
 	if tried["cpus"] != 2.0 || tried["memory_mb"] != 6144.0 || saved["cpus"] != 8.0 || saved["memory_mb"] != 5120.0 {
 		t.Errorf("want try 2/6144, saved 8/5120, got try %v/%v, saved %v/%v", tried["cpus"], tried["memory_mb"], saved["cpus"], saved["memory_mb"])
 	}
-	if g.count(`SELECT count(*) FROM run_environment_tries WHERE run_id = $1 AND mem >> 20 = 6656`, run) != 1 ||
-		g.count(`SELECT count(*) FROM saved_setup_builds WHERE run_id = $1 AND mem >> 20 = 5632`, run) != 1 {
+	if g.count(`SELECT count(*) FROM containers WHERE kind = 'try' AND run_id = $1 AND mem >> 20 = 6656`, run) != 1 ||
+		g.count(`SELECT count(*) FROM containers WHERE kind = 'build' AND run_id = $1 AND mem >> 20 = 5632`, run) != 1 {
 		t.Fatal("wrong memory booking")
 	}
 }

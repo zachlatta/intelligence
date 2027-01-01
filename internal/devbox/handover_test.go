@@ -29,7 +29,7 @@ func (f *fixture) str(sql string, args ...any) (v string) {
 // saveCommand is the last devbox_save_branch queued for run, which must have one.
 func (f *fixture) saveCommand(run string) string {
 	f.t.Helper()
-	id := f.str(`SELECT id FROM commands WHERE kind = $1 AND args->>'runId' = $2 ORDER BY created_at DESC LIMIT 1`, hostclient.DevboxSaveBranchKind, run)
+	id := f.str(`SELECT id FROM commands WHERE kind = $1 AND run_id = $2 ORDER BY created_at DESC LIMIT 1`, hostclient.DevboxSaveBranchKind, run)
 	if id == "" {
 		f.t.Fatal("no devbox_save_branch is queued")
 	}
@@ -37,7 +37,7 @@ func (f *fixture) saveCommand(run string) string {
 }
 
 func (f *fixture) saves(run string) string {
-	return f.str(`SELECT count(*) FROM commands WHERE kind = $1 AND args->>'runId' = $2`, hostclient.DevboxSaveBranchKind, run)
+	return f.str(`SELECT count(*) FROM commands WHERE kind = $1 AND run_id = $2`, hostclient.DevboxSaveBranchKind, run)
 }
 
 // saved has the box answer command with run's work, as a store request leaves it.
@@ -371,8 +371,8 @@ func TestASaveHasItsWholeTimeFromTheFirstRequest(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := newLeavingRig(t, m)
-			r.exec(`INSERT INTO commands (host, kind, args, status, error, created_at, expires_at, finished_at)
-				VALUES ($1, $2, jsonb_build_object('runId', $3::text), 'failed', 'an earlier stay', $4, $4, $4)`,
+			r.exec(`INSERT INTO commands (host, kind, run_id, args, status, error, created_at, expires_at, finished_at)
+				VALUES ($1, $2, $3::text::uuid, jsonb_build_object('runId', $3::text), 'failed', 'an earlier stay', $4, $4, $4)`,
 				loginsBox, hostclient.DevboxSaveBranchKind, r.run, r.now.Add(-time.Hour))
 			for range 30 {
 				r.after(time.Minute)

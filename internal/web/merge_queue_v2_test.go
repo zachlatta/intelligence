@@ -395,8 +395,8 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 			acctID, wfID, host, repoURL, repo, "Change "+itoa(seq), at).Scan(&runID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO run_containers (run_id, account_id, host, container_id, generation, image, phase, updated_at)
-			VALUES ($1::uuid, $2, $3, $4, 1, $5, 'ready', $6)`, runID, acctID, host, "run-"+runID[:8], imageRef, at); err != nil {
+		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO containers (kind, current, run_id, account_id, host, container_id, generation, image, status, updated_at)
+			VALUES ('run', true, $1::uuid, $2, $3, $4, 1, $5, 'ready', $6)`, runID, acctID, host, "run-"+runID[:8], imageRef, at); err != nil {
 			t.Fatal(err)
 		}
 		var askID, appID int64
