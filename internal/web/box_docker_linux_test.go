@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,8 +28,19 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	t.Parallel()
 	image, fence := requireGateDocker(t)
 	bin, _ := botDockerTools(t, fence)
+	toolDone := make(chan struct{}, 1)
 	g, ch := newPDWRigWith(t, func(cfg *runner.HostConfig) {
 		cfg.Engine, cfg.Network, cfg.Binary = runner.Docker{}, fence, bin
+		upstream, err := url.Parse(cfg.GatewayURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/", httputil.NewSingleHostReverseProxy(upstream))
+		mux.HandleFunc("/openai/backend-api/codex/responses", boxToolTurn(t, toolDone))
+		model := httptest.NewServer(mux)
+		t.Cleanup(model.Close)
+		cfg.GatewayURL = model.URL
 	}, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
@@ -102,14 +117,30 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	}
 	waitActivity("idle")
 
-	// A Codex agent opens its app server without a prompt. Check that the
-	// live process permits an idle warning, then blocks it while work runs.
-	agent := openIdleBoxAgent(t, ctx, filepath.Dir(activity))
+	// Codex keeps its code mode helper after exec. Only the job started
+	// by that turn should prevent the idle warning.
+	agent := openIdleBoxAgent(t, ctx, filepath.Dir(activity), toolDone)
+	if out, err := docker(ctx, "exec", first, "sh", "-ec", `pid=$(cat /work/job.pid); test "$(cat /proc/$pid/comm)" = sleep`); err != nil {
+		t.Fatalf("agent job missing: %s %v", out, err)
+	}
+	waitActivity("busy")
+	ownerExec(t, g.d, "UPDATE boxes SET last_activity_at=now()-interval '25 hours' WHERE phase='running'")
+	h.Reconcile(ctx, a)
+	if g.count("SELECT count(*) FROM boxes WHERE phase='running' AND last_activity_at>now()-interval '1 hour'") != 1 {
+		t.Fatal("agent job did not keep box active")
+	}
+	if _, err := docker(ctx, "exec", first, "sh", "-ec", `kill "$(cat /work/job.pid)"`); err != nil {
+		t.Fatal(err)
+	}
+
 	report, err := json.Marshal(map[string]string{agent.ID: "codex"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitActivity(string(report))
+	if out, err := docker(ctx, "exec", first, "ps", "-eo", "args"); err != nil || !strings.Contains(out, "/codex-code-mode-host --listen grpc+stdio://") {
+		t.Fatalf("missing code mode helper: %v", err)
+	}
 	ownerExec(t, g.d, "UPDATE boxes SET last_activity_at=now()-interval '23 hours 30 minutes' WHERE phase='running'")
 	h.Reconcile(ctx, a)
 	if g.count("SELECT count(*) FROM boxes WHERE phase='running' AND idle_warned_at IS NOT NULL") != 1 {
@@ -125,6 +156,7 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatal("work did not clear warning")
 	}
 	waitActivity(string(report))
+	ownerExec(t, g.d, "UPDATE hosts SET last_seen=now() WHERE name='host-a'")
 	var ticket boxwire.Ticket
 	api("/"+b.ID+"/exec", boxwire.Action{Generation: 1, Args: []string{"bash", "-ec", `test "$PASEO_HOME" = /work/.paseo
  test ! -e /run/intelligence/sock/gateway.json
@@ -217,7 +249,48 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	removed = true
 }
 
-func openIdleBoxAgent(t *testing.T, ctx context.Context, ioDir string) paseo.Agent {
+func boxToolTurn(t *testing.T, done chan<- struct{}) http.HandlerFunc {
+	// Only the first response should launch a job, even if the daemon
+	// asks the model for metadata after the turn.
+	var once sync.Once
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []struct {
+				Type string
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("model input: %v", err)
+			http.Error(w, "bad request", 400)
+			return
+		}
+		type object = map[string]any
+		item := object{"type": "message", "role": "assistant", "id": "answer", "content": []object{{"type": "output_text", "text": "done"}}}
+		once.Do(func() {
+			item = object{"type": "custom_tool_call", "name": "exec", "call_id": "job", "id": "task", "input": `text(await tools.exec_command({cmd:"setsid -f sh -c 'echo $$ >/work/job.pid; exec sleep 120' </dev/null >/dev/null 2>&1"}))`}
+		})
+		for _, in := range req.Input {
+			if in.Type == "custom_tool_call_output" {
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		id := uuid.NewString()
+		for _, event := range []object{
+			{"type": "response.created", "response": object{"id": id}},
+			{"type": "response.output_item.done", "output_index": 0, "item": item},
+			{"type": "response.completed", "response": object{"id": id, "usage": object{"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}},
+		} {
+			data, _ := json.Marshal(event)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event["type"], data)
+		}
+	}
+}
+
+func openIdleBoxAgent(t *testing.T, ctx context.Context, ioDir string, done <-chan struct{}) paseo.Agent {
 	t.Helper()
 	dir, err := os.Open(ioDir)
 	if err != nil {
@@ -234,10 +307,35 @@ func openIdleBoxAgent(t *testing.T, ctx context.Context, ioDir string) paseo.Age
 		t.Fatal(err)
 	}
 	defer pc.Close()
-	agent, err := pc.CreateAgent(ctx, paseo.CreateAgent{Cwd: "/work", Provider: "codex"})
+	agent, err := pc.CreateAgent(ctx, paseo.CreateAgent{Cwd: "/work", Provider: "codex", Mode: paseo.UnattendedMode("codex"), Title: "Job", Prompt: "Start a background job"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	timeout := time.After(45 * time.Second)
+	for done != nil {
+		select {
+		case <-pc.Events():
+		case <-pc.Done():
+			t.Fatalf("Paseo disconnected before tool result: %v", pc.Err())
+		case <-done:
+			done = nil
+		case <-timeout:
+			t.Fatal("no tool result")
+		}
+	}
+	for until := time.Now().Add(15 * time.Second); time.Now().Before(until); {
+		agents, err := pc.Agents(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range agents {
+			if a.ID == agent.ID && a.Status == "idle" {
+				return a
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("agent never became idle")
 	return agent
 }
 

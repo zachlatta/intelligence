@@ -76,7 +76,7 @@ func (p *terminalPool) activity(proc string) string {
 		return "busy"
 	}
 	idle[supervisor], idle[worker.PID] = true, true
-	providers := map[string]string{}
+	providers := boxProviders{agents: make(map[string]string), codex: make(map[string]bool)}
 	entries, err := os.ReadDir(proc)
 	if err != nil {
 		return "busy"
@@ -86,7 +86,7 @@ func (p *terminalPool) activity(proc string) string {
 		if err != nil {
 			continue
 		}
-		if !idle[pid] && !paseoProcess(filepath.Join(proc, e.Name()), worker.PID, p.daemonHome, providers) {
+		if !idle[pid] && !providers.paseoProcess(filepath.Join(proc, e.Name()), worker.PID, p.daemonHome) {
 			return "busy"
 		}
 		delete(idle, pid)
@@ -94,26 +94,55 @@ func (p *terminalPool) activity(proc string) string {
 	if len(idle) != 0 {
 		return "busy"
 	}
-	if len(providers) == 0 {
+	// /proc is sorted by name, so a helper can precede its parent.
+	for _, parent := range providers.helperParents {
+		if !providers.codex[parent] {
+			return "busy"
+		}
+	}
+	if len(providers.agents) == 0 {
 		return "idle"
 	}
 	// Only send agent IDs and provider names to the host. It already
 	// samples the daemon for active turns and permissions.
-	report, err := json.Marshal(providers)
+	report, err := json.Marshal(providers.agents)
 	if err != nil {
 		return "busy"
 	}
 	return string(report)
 }
 
+type boxProviders struct {
+	agents        map[string]string // agent ID to provider, checked against live Paseo state by the host
+	codex         map[string]bool   // matched app-server PIDs
+	helperParents []string
+}
+
 // Each PID must be accounted for separately. Never exempt a process
 // tree: background commands inherit their agent's environment too.
-func paseoProcess(dir string, daemon int, home string, providers map[string]string) bool {
+func (p *boxProviders) paseoProcess(dir string, daemon int, home string) bool {
 	parent, args := boxProcess(dir)
 	if len(args) == 0 {
 		return false
 	}
 	name := filepath.Base(args[0])
+	if name == "codex-code-mode-host" {
+		// Codex starts this sibling binary on the first exec call and keeps
+		// it between turns. Check both executable links, not just argv[0].
+		if len(args) != 3 || args[1] != "--listen" || args[2] != "grpc+stdio://" {
+			return false
+		}
+		server, err := os.Readlink(filepath.Join(filepath.Dir(dir), parent, "exe"))
+		if err != nil || filepath.Base(server) != "codex" {
+			return false
+		}
+		helper, err := os.Readlink(filepath.Join(dir, "exe"))
+		if err != nil || helper != filepath.Join(filepath.Dir(server), name) || args[0] != helper {
+			return false
+		}
+		p.helperParents = append(p.helperParents, parent)
+		return true
+	}
 	if parent == "1" && name == "node" && len(args) >= 3 {
 		return strings.HasPrefix(args[1], filepath.Join(home, "terminal-worker")+"/") && filepath.Base(args[1]) == "terminal-worker.mjs" && args[2] == "--paseo-terminal-worker"
 	}
@@ -144,10 +173,13 @@ func paseoProcess(dir string, daemon int, home string, providers map[string]stri
 		return false
 	}
 	id := envOf(strings.Split(string(env), "\x00"), "PASEO_AGENT_ID")
-	if id == "" || providers[id] != "" {
+	if id == "" || p.agents[id] != "" {
 		return false
 	}
-	providers[id] = name
+	p.agents[id] = name
+	if name == "codex" {
+		p.codex[filepath.Base(dir)] = true
+	}
 	return true
 }
 

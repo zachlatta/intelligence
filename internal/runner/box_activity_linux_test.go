@@ -76,6 +76,50 @@ func TestBoxProviderActivity(t *testing.T) {
 	claude := paseo.Agent{ID: "two", Provider: "claude", Status: "idle"}
 	child("21", "12", "claude\x00--input-format\x00stream-json", "two")
 	check("two idle providers", false, codex, claude)
+	failed := claude
+	failed.Status = "error"
+	check("failed turn", false, codex, failed)
+	blocked := failed
+	blocked.PendingPermissions = []paseo.Permission{{}}
+	check("error with permission", true, codex, blocked)
+	blocked = failed
+	blocked.BackgroundWork.Count = 1
+	check("error with wait", true, codex, blocked)
+	check("error with running peer", true, codex, failed, paseo.Agent{ID: "three", Status: "running"})
+	child("22", "21", "sleep\x0060", "two")
+	check("error with job", true, codex, failed)
+	// A helper can sort before its parent in /proc.
+	const helper = "/bin/codex-code-mode-host\x00--listen\x00grpc+stdio://"
+	link := func(pid, name string) {
+		if err := os.Symlink("/bin/"+name, filepath.Join(proc, pid, "exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("20", "codex")
+	child("100", "20", helper, "one")
+	link("100", "codex-code-mode-host")
+	if err := os.Rename(filepath.Join(proc, "22"), filepath.Join(home, "ended")); err != nil {
+		t.Fatal(err)
+	}
+	check("idle with helper", false, codex, claude)
+	check("helper without matching agent", true, claude)
+	running := codex
+	running.Status = "running"
+	check("helper during turn", true, running, claude)
+	child("100", "21", helper, "two")
+	check("helper under claude", true, codex, claude)
+	child("100", "1", helper, "one")
+	check("orphan helper", true, codex, claude)
+	child("100", "20", helper+"\x00extra", "one")
+	check("extra helper argument", true, codex, claude)
+	child("100", "20", "/bin/codex-code-mode-host\x00--listen\x00other", "one")
+	check("other transport", true, codex, claude)
+	child("100", "20", helper, "one")
+	child("22", "100", "sleep\x0060", "one")
+	check("helper job", true, codex, claude)
+	child("22", "20", helper, "one")
+	link("22", "sleep")
+	check("different binary", true, codex, claude)
 	child("22", "12", "codex\x00app-server", "one")
 	check("duplicate provider", true, codex, claude)
 	child("22", "20", "sleep\x0060", "one")

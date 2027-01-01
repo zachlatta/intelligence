@@ -351,11 +351,11 @@ func boxAgentsBusy(report string, agents []paseo.Agent) bool {
 			return true
 		}
 		switch a.Status {
-		case "idle":
+		case "idle", "error":
 			if a.ID != "" && a.Provider != "" && providers[a.ID] == a.Provider {
 				delete(providers, a.ID)
 			}
-		case "closed", "error":
+		case "closed":
 		default:
 			return true
 		}
