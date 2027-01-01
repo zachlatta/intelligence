@@ -46,6 +46,12 @@ type shellHost func(ctx context.Context, spec runner.ShellSpec) (int, error)
 
 // runShell is `intelligence shell`. It returns the exit code.
 func runShell(ctx context.Context, args []string, getenv func(string) string, stdin, stdout, stderr *os.File, open shellHost) int {
+	if open == nil {
+		if len(args) == 0 || args[0] != "--local" {
+			return remoteShell(ctx, args, getenv, stdin, stdout, stderr)
+		}
+		args = args[1:]
+	}
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	repo := fs.String("repo", "", "")

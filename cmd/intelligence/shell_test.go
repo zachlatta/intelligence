@@ -69,7 +69,7 @@ func TestShellCommand(t *testing.T) {
 	if code, _, errs := shellCommand(t, map[string]string{runner.EnvAgentSock: "/x"}, nil); code != 1 || !strings.Contains(errs, "already a V2 container") {
 		t.Errorf("in a container = %d %q", code, errs)
 	}
-	if code, _, errs := shellCommand(t, map[string]string{"HOME": t.TempDir()}, nil); code != 1 || !strings.Contains(errs, "HOST_RUNNER") {
+	if code, _, errs := shellCommand(t, map[string]string{"HOME": t.TempDir()}, nil); code != 1 || !strings.Contains(errs, "HOST_SERVER") {
 		t.Errorf("on a host with no runner = %d %q", code, errs)
 	}
 }
