@@ -268,7 +268,6 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/devboxes/{id}/end":                               {Trail: "audit"},
 	"POST /api/devbox/quote-defaults":                           {Trail: "audit"},
 	"PUT /api/devbox/spend-limits/{limit}":                      {Trail: "audit"},
-	"PUT /api/gate-reviews":                                     {Trail: "audit"},
 	"PUT /api/devbox/max-active":                                {Trail: "audit"},
 	"POST /api/devbox/allowed-work":                             {Trail: "audit"},
 	"DELETE /api/devbox/allowed-work/{workflow}/{owner}/{name}": {Trail: "audit"},

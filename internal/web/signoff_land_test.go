@@ -130,10 +130,6 @@ func newSignoffRigOf(t *testing.T, name string, rep hostclient.Report, mod ...fu
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", mod...)
 	sendReport(t, h, rep)
-	// These runs are about their sign-off and land steps: gate_verdicts_test.go has the gates' verdicts.
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO gate_review_settings (account_id, enforced) SELECT id, false FROM accounts`); err != nil {
-		t.Fatal(err)
-	}
 	handing, serve := new(atomic.Int64), anon(h)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/change-bundle") {
@@ -206,6 +202,10 @@ func (g *signoffRig) startAs(launch func() string, files map[string]string) *v1L
 	g.runsSoFar++
 	r := &v1Land{g: g, orch: fmt.Sprintf("orch-%d", g.runsSoFar), work: filepath.Join(filepath.Dir(g.seed), fmt.Sprintf("work-%d", g.runsSoFar))}
 	r.id = launch()
+	// These runs are about their sign-off and land steps: gate_verdicts_test.go has the gates' verdicts.
+	if _, err := g.d.Owner.Exec(g.t.Context(), `UPDATE workflow_runs SET gate_reviews = false WHERE id = $1`, r.id); err != nil {
+		g.t.Fatal(err)
+	}
 	for ws := g.b.command(); ; ws = g.b.command() {
 		if ws.Kind == hostclient.CreateWorkspaceKind { // past what earlier runs were sent
 			succeed(g.t, g.b, ws, `{"workspaceId":"w-`+r.orch+`","agentId":"`+r.orch+`"}`)

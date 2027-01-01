@@ -1365,8 +1365,7 @@ Both are unique indexes. The comments on the table's columns list the keys.
 
 Settings (`/settings`, in the page menu, and linked from the budget line of `/hosts`' Devboxes) holds
 an account's own choices over the server's. It links PDW settings (`/settings/pdw`) and has the
-account's three burst devbox limits, with this month's spend, how many are active and the latest changes.
-**Gate verdicts** there turns the verdict V1 gates need off and on ([Gate verdicts (V1)](workflows.md#gate-verdicts-v1)). The limits:
+account's three burst devbox limits, with this month's spend, how many are active and the latest changes:
 
 - **Monthly limit**: at it, no new devbox is proposed, approved or ordered until the next UTC month.
   Unset, `DEVBOXES_MONTHLY_BUDGET_USD` applies (default $50).

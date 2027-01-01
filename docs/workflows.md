@@ -1497,17 +1497,13 @@ runner. `internal/workflow/gate_reviews.go` drives it; `internal/cli/gate_work_c
 - **What a gate was left on** is a `gate_passes` row: the verdict (`attestation_id`), or why none was
   asked for (`unchecked`). A run's page lists both under **Gate verdicts**: who gave each verdict, on
   which commit or report, and when the run left the gate on it.
-- **Safe start.** Only runs created by a server that has this rule, while the setting is on, are held
+- **Safe start.** Only runs created by a server that has this rule are held
   to it (`workflow_runs.gate_reviews`, set as the run is created). Runs under way when it goes live, and
   runs an older server creates after a rollback, have it false and go on as before. A host whose client is
   too old to read the work moves its runs on unchecked, and says so in `gate_passes`; hosts update
   within a minute of a deploy. A run that moves to another machine keeps its verdicts, as they are on the
   commit, and gets new ones from the agents there. A repeated `review` or `back` changes nothing, and a
   repeated `next` stops at the next gate.
-- **Turning it off.** **Gate verdicts** on `/settings` (`PUT /api/gate-reviews`, table
-  `gate_review_settings`, on by default) needs no deploy. Off applies from the next move, also to runs
-  under way; runs created while it is off are never held to it. On again holds the runs created while it
-  was on. Only the owner can change it, in a browser, and each change is in `audit_log`.
 
 The review a V1 land asks to run again (Approved changes and holds, below) is a rule of its own and
 is unchanged.

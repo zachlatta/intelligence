@@ -44,7 +44,7 @@ func (e *Engine) runVars(ctx context.Context, tx pgx.Tx, r run) (Vars, error) {
 		return v, err
 	}
 	v.ReplyThread = rt
-	_, v.GateReviews, err = gateReviews(ctx, tx, r)
+	v.GateReviews, err = heldToGateReviews(ctx, tx, r)
 	return v, err
 }
 

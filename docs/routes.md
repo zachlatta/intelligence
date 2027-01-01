@@ -122,9 +122,6 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   another host's run, 409 for a commit the run asked no sign-off for, 503 without object storage.
 - `POST /api/queue/plans/{command}/bundles/{bundle}` `{}` with the key of the host that plan was asked
   of: 200 `{"url"}`, to read a bundle the plan names while it is made; 404 for any other.
-- `PUT /api/gate-reviews` `{"enforced": true}`: whether the account's V1 runs' gates need a recorded
-  verdict ([Gate verdicts (V1)](workflows.md#gate-verdicts-v1)). From the owner's browser only, as the devbox limits: 200 with what
-  was saved, 400 without `enforced`, 403 for another site or with an `Authorization` header.
 - `PUT /api/devbox/max-active` `{"count": 3, "confirm"?: true}`: saves how many of the account's
   devboxes may be active at once, 1 to 50; `"count": null` brings the server's value back. The same
   caller, answer (`maxActive`, `savedMaxActive`, `serverMaxActive`) and errors as the spend limits

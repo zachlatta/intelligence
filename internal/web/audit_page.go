@@ -162,7 +162,6 @@ var auditWords = map[string][2]string{
 	"merge_queue.put_back":                  {"put a change back in the merge queue of %s", "put a change back in the merge queue of %s"},
 	"merge_queue.put_first":                 {"put a change first in the merge queue of %s", "put a change first in the merge queue of %s"},
 	"merge_queue.resolve_lease":             {"released a held push in the merge queue of %s, after checking that nothing was still sending", "release a held push in the merge queue of %s"},
-	"gate_reviews.update":                   {"changed whether V1 gates need a recorded verdict", "change whether V1 gates need a recorded verdict"},
 	"merge_queue.land_settled":              {"settled a landing with an unknown result for the merge queue of %s, by what the branch holds", "settle a landing for the merge queue of %s"},
 	"comms_channel.create":                  {"created channel %s", "create a channel"},
 	"bot_file.write":                        {"wrote bot file %s", "write bot file %s"},
