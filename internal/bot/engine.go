@@ -1591,11 +1591,15 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	defer e.Kick()
 	switch c.kind {
 	case hostclient.BotTurnStartKind:
-		return e.turnStarted(ctx, commandID, c)
+		err = e.turnStarted(ctx, commandID, c)
 	case hostclient.BotWorkspaceCollectKind:
 		return e.collected(ctx, commandID, c)
+	default:
+		err = e.gated(ctx, commandID, c) // scheduler.go
 	}
-	return errors.Join(e.gated(ctx, commandID, c), e.dropGateFiles(ctx, commandID)) // scheduler.go
+	// last, and apart: what came of the command stands when its files cannot be dropped
+	_, dropErr := e.dropFiles(ctx, commandID)
+	return errors.Join(err, dropErr)
 }
 
 // steered follows the send_message that steered a follow-up into its running turn (Store.PostMessage):

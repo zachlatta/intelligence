@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -36,7 +37,8 @@ func (e *Engine) Kick() {
 
 // Run runs a pass every interval (Tick when 0), on each Kick, as soon as a pass asked for
 // (wakeIn: a turn settling), and, with Changes, when a host its turns run on reports its agents or a
-// post closes with its request, until ctx ends.
+// post closes with its request, until ctx ends. Beside them it cleans the old commands once
+// (dropOldFiles).
 func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = Tick
@@ -46,6 +48,13 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	var walk sync.WaitGroup
+	defer walk.Wait() // it ends with ctx, as Run does
+	walk.Go(func() {
+		if err := e.dropOldFiles(ctx, dropRest); err != nil && ctx.Err() == nil {
+			e.logf("bots: dropping the files of finished commands: %v", err)
+		}
+	})
 	follows := map[string]func(){}
 	if e.Changes != nil {
 		defer e.kickOn(ctx, fleet.BotPostsTopic())()

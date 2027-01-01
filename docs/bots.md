@@ -1073,7 +1073,10 @@ turn settling asks for the next as soon as it is due:
   loading `AGENTS.md`); it writes the turn's id to `.turn`, and to `.turns/<agent id>` for the agent
   that serves it. A start (and a gate's refresh) carries at most 2,000 files and 12 MiB, attachments included:
   companion files are left out first, and named (`keepFiles`) so the host keeps its copies
-  (`hosts.bot_keep_files`). A folder syncs at most 1,000 companion files; the rest stay on the host.
+  (`hosts.bot_keep_files`). Once one is finished, its row in `commands` keeps all its `args` but the `files`: the
+  server drops those after it has followed the result, and looks once after it starts for rows that still have them
+  (`internal/bot/sent_files.go`).
+  A folder syncs at most 1,000 companion files; the rest stay on the host.
   A skill's script (`#!`) is written executable. What the bot keeps in its main folder that is not a
   bot file (data, a skill's binary) is linked into a lane's folder at the same path, and the main folder itself at `shared`.
   Each folder is a Paseo

@@ -371,10 +371,3 @@ func addGateFiles(ctx context.Context, tx pgx.Tx, botID string, args *hostclient
 	}
 	return nil
 }
-
-// dropGateFiles takes the bot's files out of a finished bot_gate_run: a gate runs often, and the
-// queue keeps its commands.
-func (e *Engine) dropGateFiles(ctx context.Context, commandID string) error {
-	_, err := e.Store.DB.Exec(ctx, `UPDATE commands SET args = args - 'files' WHERE id = $1 AND kind = $2 AND args ? 'files'`, commandID, hostclient.BotGateRunKind)
-	return err
-}
