@@ -172,7 +172,8 @@ type principals struct {
 	createdAt  time.Time
 	// shell: a shell session's, whose repository is known only as GitHub's canonical name. repos are in lower
 	// case, a grant names the repository in any, and the strictest of several under its names decides.
-	shell bool
+	shell    bool
+	personal bool // a live, server-bound personal box epoch
 }
 
 func (b *Broker) principals(ctx context.Context, q querier, account int64, o Owner) (principals, error) {
@@ -241,6 +242,12 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 		return r, err
 	}
 	r.ProxyRule = rule
+	// Personal access is an account policy for proxy delivery only. Do
+	// not manufacture a workflow grant or change a catalog entry's scope.
+	if p.personal && r.DeliveryDefault == "proxy" && (r.Engine == "static" || r.Engine == "pdw") {
+		r.delivery, r.approval = "proxy", "none"
+		return r, nil
+	}
 	return b.resolveGrant(ctx, q, p, req, r.entry)
 }
 

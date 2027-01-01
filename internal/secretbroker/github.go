@@ -343,6 +343,15 @@ func (b *Broker) GitHubCredential(ctx context.Context, req GitHubCredentialReque
 	if rt.Host != req.Host || rt.ContainerID != req.ContainerID {
 		return GitHubToken{}, ErrUnauthorized
 	}
+	if rt.Owner.ShellID != "" {
+		p, err := b.shellPrincipals(ctx, b.DB, rt.AccountID, rt.Owner.ShellID)
+		if err != nil {
+			return GitHubToken{}, err
+		}
+		if p.personal {
+			return GitHubToken{}, errShellRoot
+		}
+	}
 	return b.githubToken(ctx, rt, repo, "read", "credential_helper")
 }
 

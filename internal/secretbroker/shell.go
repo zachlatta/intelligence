@@ -19,8 +19,8 @@ var errShellRoot = &DeniedError{Reason: "a shell session reaches secrets only th
 func (b *Broker) shellPrincipals(ctx context.Context, q querier, account int64, id string) (principals, error) {
 	p := principals{shell: true}
 	var repo string
-	err := q.QueryRow(ctx, `SELECT repo_url, created_at FROM shell_sessions WHERE id = $1::uuid AND account_id = $2 AND ended_at IS NULL`,
-		id, account).Scan(&repo, &p.createdAt)
+	err := q.QueryRow(ctx, `SELECT repo_url, created_at, box_id IS NOT NULL FROM shell_sessions WHERE id = $1::uuid AND account_id = $2 AND ended_at IS NULL`,
+		id, account).Scan(&repo, &p.createdAt, &p.personal)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -51,12 +51,13 @@ func (b *Broker) shellGrant(ctx context.Context, q querier, rt root, name string
 // shellGitHub is whether rt's shell may read repo.
 func (b *Broker) shellGitHub(ctx context.Context, q querier, rt root, repo string) error {
 	var own string
-	err := q.QueryRow(ctx, `SELECT repo_url FROM shell_sessions WHERE id = $1::uuid AND account_id = $2 AND ended_at IS NULL`,
-		rt.Owner.ShellID, rt.AccountID).Scan(&own)
+	var personal bool
+	err := q.QueryRow(ctx, `SELECT repo_url, box_id IS NOT NULL FROM shell_sessions WHERE id = $1::uuid AND account_id = $2 AND ended_at IS NULL`,
+		rt.Owner.ShellID, rt.AccountID).Scan(&own, &personal)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
-	if err != nil || own == repo {
+	if err != nil || personal || own == repo {
 		return err
 	}
 	r, err := b.shellGrant(ctx, q, rt, repo)
