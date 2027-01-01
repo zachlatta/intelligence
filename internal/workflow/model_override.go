@@ -581,12 +581,11 @@ func checkOverrideAvailability(ctx context.Context, tx pgx.Tx, account int64, ho
 			SELECT 1
 			FROM usage_active a
 			JOIN usage_current c ON c.provider = a.provider AND c.account = a.account
+            LEFT JOIN plan_fees f ON f.account_id=$3 AND f.provider=a.provider AND f.login=a.account
 			WHERE a.host = $1 AND a.provider = $2
-			  AND NOT coalesce(c.stale, false)
-			  AND NOT coalesce(c.elapsed, false)
-			  AND c.remaining_pct IS NOT NULL
-			  AND c.remaining_pct <= 5
-		)`, host, cand.Provider).Scan(&exhausted)
+              AND f.limit_pct IS NULL -- hostModelReason checked custom limits on the model's active logins
+              AND NOT c.stale AND c.remaining_pct <= model_group_reserve_pct()
+		)`, host, cand.Provider, account).Scan(&exhausted)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return "", "", err
 		}

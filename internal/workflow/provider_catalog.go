@@ -104,11 +104,14 @@ func hostModelReason(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (
 	who := roleWords(n.Who)
 	var refusal *string
 	var listed, catalog bool
+	var limitedAccount int64
 	err = tx.QueryRow(ctx, `SELECT
 		(SELECT f->>'error' FROM hosts h, LATERAL (SELECT h.state->'provider_refusals'->$2::text) r(f)
 			WHERE h.name = $1 AND f IS NOT NULL AND `+refusalStands+`),
 		EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1 AND p.provider = $2 AND ($3 = '' OR p.id = $3)),
-		EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1)`, host, n.Provider, n.Model).Scan(&refusal, &listed, &catalog)
+		EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1),
+        coalesce((SELECT k.account_id FROM host_keys k WHERE k.host=$1 AND EXISTS (
+            SELECT FROM plan_fees f WHERE f.account_id=k.account_id AND f.provider=$2 AND f.limit_pct IS NOT NULL)),0)`, host, n.Provider, n.Model).Scan(&refusal, &listed, &catalog, &limitedAccount)
 	if err != nil {
 		return "", err
 	}
@@ -124,6 +127,11 @@ func hostModelReason(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (
 	}
 	if !listed {
 		return fmt.Sprintf("%s does not report %s, which this run's %s uses: waiting for a host that has it", host, what, who), nil
+	}
+	// Group candidates already check each login's windows. A capped
+	// active login must not rule out the same model on a standby slot.
+	if limitedAccount != 0 && n.Group == "" {
+		return loginRefusal(ctx, tx, limitedAccount, host, n.Provider, n.Model, false, true)
 	}
 	return "", nil
 }

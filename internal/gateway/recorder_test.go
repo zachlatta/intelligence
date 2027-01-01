@@ -199,3 +199,59 @@ func TestReplayDropsRowsTheDatabaseRefuses(t *testing.T) {
 		t.Errorf("dropping a refused row was not logged: %q", logs.String())
 	}
 }
+
+func TestPlanLimitBatchedHeaders(t *testing.T) {
+	t.Parallel()
+	f := newDBFixture(t)
+	login := f.enrollClaude(t, "a@example.com", "access-a-0", f.clk.now().Add(time.Hour))
+	first := rec(login.ID, 1)
+	next := first
+	next.StartedAt = first.StartedAt.Add(time.Minute)
+	next.Quota = nil
+	store := &DBStore{DB: f.pool(t)}
+	if _, err := store.Write(t.Context(), []Record{first, next}); err != nil {
+		t.Fatal(err)
+	}
+	var used string
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT last_headers->>'anthropic-ratelimit-unified-7d-utilization' FROM gateway_login_state WHERE login_id=$1`, login.ID).Scan(&used); err != nil || used != "0.79" {
+		t.Fatalf("header lost: %q %v", used, err)
+	}
+}
+
+func TestPlanLimitReplayedHeader(t *testing.T) {
+	t.Parallel()
+	f := newDBFixture(t)
+	login := f.enrollClaude(t, "a@example.com", "access-a-0", f.clk.now().Add(time.Hour))
+	write := func(age time.Duration, headers string) {
+		t.Helper()
+		if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, login.ID, f.acct, 200, headers, f.clk.now().Add(-age), f.clk.now().Add(-age), "{}"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(0, "{}")
+	write(time.Minute, `{"anthropic-ratelimit-unified-5h-utilization":"0.30"}`)
+	write(2*time.Minute, `{"anthropic-ratelimit-unified-5h-utilization":"0.20"}`)
+	var got string
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT last_headers->>'anthropic-ratelimit-unified-5h-utilization' FROM gateway_login_state WHERE login_id=$1`, login.ID).Scan(&got); err != nil || got != "0.30" {
+		t.Errorf("newest quota header: %q %v", got, err)
+	}
+}
+
+func TestPlanLimitOnlyShortHeader(t *testing.T) {
+	t.Parallel()
+	f := newDBFixture(t)
+	login := f.enrollClaude(t, "a@example.com", "access-a-0", f.clk.now().Add(time.Hour))
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES($1,'claude','a@example.com','USD',30)`, f.acct); err != nil {
+		t.Fatal(err)
+	}
+	r := rec(login.ID, 1)
+	r.Quota = map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.30"}
+	store := &DBStore{DB: f.pool(t)}
+	if _, err := store.Write(t.Context(), []Record{r}); err != nil {
+		t.Fatal(err)
+	}
+	var used float64
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT used_pct FROM plan_windows($1) WHERE window_id='5h'`, f.acct).Scan(&used); err != nil || used != 30 {
+		t.Fatalf("plan without a week: %v %v", used, err)
+	}
+}

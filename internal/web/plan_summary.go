@@ -75,10 +75,10 @@ func summarize(now time.Time, list []subscription, cards []planCard, hist []flee
 	s := planSummary{Subscriptions: list, Used: "Unknown", Usable: forecast.Usable}
 	s.Amount, s.Missing = monthlyTotal(list)
 	type key struct{ provider, login string }
-	windows := map[key][]fleet.PlanWindow{}
+	plans := map[key]fleet.Plan{}
 	for _, c := range cards {
 		if len(c.Windows) > 0 {
-			windows[key{c.Provider, c.Account}] = c.Windows
+			plans[key{c.Provider, c.Account}] = c.Plan
 		}
 	}
 	history := map[key][]forecast.Reading{}
@@ -95,7 +95,12 @@ func summarize(now time.Time, list []subscription, cards []planCard, hist []flee
 		byProvider[sub.Provider] = append(byProvider[sub.Provider], sub)
 		k := key{sub.Provider, sub.Login}
 		var main, group bool
-		for _, w := range windows[k] {
+		plan := plans[k]
+		warnAt := 90.0
+		if plan.LimitPct != nil {
+			warnAt = float64(*plan.LimitPct) * 0.9
+		}
+		for _, w := range plan.Windows {
 			if w.ID == "7d" {
 				main = true
 			}
@@ -113,9 +118,13 @@ func summarize(now time.Time, list []subscription, cards []planCard, hist []flee
 				}
 				sum += w.UsedPct
 				s.Read++
-				meters = append(meters, forecast.Meter{Provider: sub.Provider, Supply: forecast.Supply{Used: w.UsedPct, Reset: w.ResetsAt}, History: history[k]})
-			case strings.HasSuffix(w.ID, "/7d") && w.UsedPct >= 90:
-				s.Warnings = append(s.Warnings, fmt.Sprintf("%s · %s on %s has %s left this week.", providerName(sub.Provider), strings.TrimSuffix(w.ID, "/7d"), sub.Login, pct(*w.RemainingPct)))
+				meters = append(meters, forecast.Meter{Provider: sub.Provider, Supply: forecast.Supply{Used: w.UsedPct, Reset: w.ResetsAt, LimitPct: plan.LimitPct}, History: history[k]})
+			case strings.HasSuffix(w.ID, "/7d") && w.UsedPct >= warnAt:
+				msg := fmt.Sprintf("%s left this week", pct(*w.RemainingPct))
+				if plan.LimitPct != nil {
+					msg = fmt.Sprintf("%s used against a %d%% limit", pct(w.UsedPct), *plan.LimitPct)
+				}
+				s.Warnings = append(s.Warnings, fmt.Sprintf("%s · %s on %s has %s.", providerName(sub.Provider), strings.TrimSuffix(w.ID, "/7d"), sub.Login, msg))
 			}
 		}
 		if !main && group {

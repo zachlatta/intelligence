@@ -947,7 +947,8 @@ turn settling asks for the next as soon as it is due:
   1% left of a window that covers it, until that window resets. A session's model that came from the
   group stops sooner, at the reserve the group keeps for other work (5%, `model_group_reserve_pct()`,
   which `model_group_candidates` reads too): the group is then asked once, and the session stays on
-  what it gives. A login or quota nothing is known of can run. A retry after a
+  what it gives. A custom limit on Plans replaces those cutoffs for the login, including
+  for fixed models. A login without a reading can run unless its limit is zero. A retry after a
   provider's error skips the model that failed at every step but the last. `bot_turns.backup_for` is
   the preferred `provider/model` a turn stood in for (for a group-first bot on its fixed model, the
   group's name), empty otherwise. The group is asked, on each host in turn up to the first that has an

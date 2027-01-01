@@ -3,6 +3,7 @@
   <span class="name">{{.Label}}</span>
   <span class="badge">{{.Provider}}{{if and .Slot (not .Hosts)}} #{{.Slot}}{{end}}</span>
   {{if .Plan}}<span class="badge blue">{{.Plan}}</span>{{end}}
+  {{with .LimitPct}}<span class="badge">{{.}}% limit</span>{{end}}
   <span class="meta grow">{{if and .ActiveOn (not .Hosts)}}active on {{join .ActiveOn ", "}}{{end}}</span>
 </div>
 {{if .Hosts}}
@@ -13,11 +14,12 @@
 {{if and (not $shownErr) .Error}}<p class="plan-err">{{.Error}}</p>{{end}}
 {{if .Note}}<p class="meta plan-note">{{.Note}}</p>{{end}}
 {{range .Windows}}
-{{$m := planMeter .}}
+{{$m := planMeter . $.Login.LimitPct}}
 <div class="win {{$m.Class}}"{{if $m.Used}} title="{{$m.Used}} used{{if .Stale}}, last read {{ago $.Now .LastObserved}}{{end}}"{{end}}>
   <span class="wid">{{.ID}}</span>
   <span class="meter" aria-hidden="true"{{if $m.TimeLeft}} title="The bar shows quota left. The line marks time left."{{end}}>
     <span style="width: {{$m.Width}}%"></span>
+    {{with $.Login.LimitPct}}<i class="plan-reserve" style="width: {{reserve .}}%" title="Reserved at a {{.}}% usage limit"></i>{{end}}
     {{with $m.TimeLeft}}<i class="time-left" style="left: {{.}}%"></i>{{end}}
   </span>
   <span class="left">{{$m.Left}}</span>

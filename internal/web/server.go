@@ -750,6 +750,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.agentTokenRoutes(mux)
 	a.botRoutes(mux)
 	a.botContainerRoutes(mux)
+	mux.HandleFunc("PUT /api/usage/limit", a.browserWrite(a.savePlanLimit))
 	mux.HandleFunc("PUT /api/usage/fees", a.browserWrite(a.savePlanFees))
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)

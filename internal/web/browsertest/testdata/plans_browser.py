@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright, expect
 base, name, value, mode = sys.argv[1:5]
 
 
-CAVEATS = ["share of work per provider", "same size as the current ones", "real need can be higher"]
+CAVEATS = ["share of work per provider", "same size as a default plan", "real need can be higher"]
 
 
 def check_outlook(browser, width, scheme):
@@ -116,6 +116,36 @@ def check(browser, width, scheme):
     expect(local.locator(".repairs")).not_to_contain_text("user@example.com")
     for item in ["login broken", "81.5% left", "Provider unavailable", "How to fix"]:
         expect(card).to_contain_text(item)
+    editor = card.locator(".plan-limit")
+    expect(editor).to_contain_text("Default limit · 95%")
+    editor.locator("summary").click()
+    limit = editor.get_by_role("spinbutton")
+    for bad in ["-1", "101", "1.5", ""]:
+        limit.fill(bad)
+        assert not limit.evaluate("el => el.checkValidity()")
+    limit.fill("18")
+    assert editor.evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert limit.evaluate("el => el.offsetWidth < 110")
+    page.route("**/api/usage/limit", lambda r: r.fulfill(status=500), times=1)
+    editor.get_by_text("Save limit").click()
+    expect(editor).to_contain_text("Could not save")
+    expect(limit).to_have_value("18")
+    with page.expect_event("load"):
+        editor.get_by_text("Save limit").click()
+    page.reload()
+    expect(editor).to_contain_text("Custom limit · 18%")
+    expect(card).to_contain_text("Plan limit reached")
+    expect(local).to_contain_text("Default limit · 95%")
+    editor.locator("summary").click()
+    limit.fill("25")
+    with page.expect_event("load"):
+        editor.get_by_text("Save limit").click()
+    expect(editor).to_contain_text("Custom limit · 25%")
+    expect(card).not_to_contain_text("Plan limit reached")
+    editor.locator("summary").click()
+    with page.expect_event("load"):
+        editor.get_by_text("Use default").click()
+    expect(editor).to_contain_text("Default limit · 95%")
     page.locator('[data-act=reenroll]').click()
     box = page.locator("#enroll-claude")
     expect(box.locator("[name=login]")).to_have_value("user@example.com")

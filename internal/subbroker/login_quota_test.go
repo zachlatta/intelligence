@@ -56,6 +56,18 @@ func TestLoginQuotas(t *testing.T) {
 		t.Errorf("another account's: %+v, %v", other, err)
 	}
 
+	exec(`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+ VALUES ('claude','cooling@example.com','5h',18000,10,$1,$2,$2)`, reset, now.Add(-time.Minute))
+	all, err = LoginQuotas(t.Context(), d.Owner, 1, "claude", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range all {
+		if l.Login == "cooling@example.com" && (len(l.Windows) != 2 || l.Windows[1].UsedPct != 25) {
+			t.Errorf("newer five-hour header ignored: %+v", l)
+		}
+	}
+
 	// 15 minutes with no response from the provider: the headers are old, and a window that has reset says nothing
 	all, err = LoginQuotas(t.Context(), d.Owner, 1, "claude", now.Add(4*time.Hour))
 	if err != nil {

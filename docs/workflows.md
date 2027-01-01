@@ -4326,10 +4326,19 @@ forward before it arrives, the score uses the remaining quota percentage. Each s
 charges the pool 2 points of a 5-hour window, or the same work as a share of a longer window but
 at least half a point (a weekly Claude meter moved about 0.15 points per suggestion under a busy
 fleet). The charge lasts until the pool's next meter reading, at most 2 hours: by then the
-reading shows much of the work already spent, and the 5% reserve covers the rest. Fable counts
+reading shows much of the work already spent, and the reserve covers the rest. Fable counts
 from the older of its two weekly readings. Suggestions require fresh meters (read in the last 15
 minutes; the fallback below is the one exception) and a 5%
-reserve, including in shorter windows of the selected pool. Fable must clear both its own weekly
+reserve by default, including in shorter windows of the selected pool. A custom limit on
+Plans changes the reserve to 100 minus the limit for that login alone. The login must
+stay strictly above its reserve in every window of the selected pool. For a custom
+limit, every window also counts the charges since its own last reading, even when fresh.
+Fixed models and manual overrides respect the last known local login’s custom limit
+even if the host’s report is late. A standby slot becomes active only after a switch.
+The active login’s limit leaves eligible standby slots available to the switch process.
+When the gateway refuses an orchestrator for lack of quota, a fresh reading at its
+custom limit counts as exhaustion for the existing recovery checks.
+Fable must clear both its own weekly
 cap and the shared Claude cap, and its ranking uses the lower of the two remaining percentages.
 Claude's recent suggestions count toward the shared weekly reserve. A login a host is not using
 is not suggested. For Claude, a login cswap holds on the host (listed in its last usage read, with

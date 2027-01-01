@@ -3,6 +3,7 @@ package subbroker
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"maps"
 	"math"
 	"slices"
@@ -30,11 +31,20 @@ const ReservePct = 5
 //
 // Left is the lowest percent left over the same windows. It only gates (Spent): pace ranks. A
 // window that has reset is full, and a login nothing has read is not held back.
-type Quota struct{ Left, Pace float64 }
+type Quota struct {
+	Left, Pace float64
+	LimitPct   *int
+	RetryAt    time.Time // last reset among windows at the explicit limit
+}
 
-// Spent says the login is at or below the reserve. Such a login is a last resort, never refused:
-// it still serves when no other can.
-func (q Quota) Spent() bool { return q.Left <= ReservePct }
+// Spent puts the default reserve last. Callers exclude an explicit limit
+// entirely, even if no other login can serve.
+func (q Quota) Spent() bool {
+	if q.LimitPct != nil {
+		return q.Left <= float64(100-*q.LimitPct)
+	}
+	return q.Left <= ReservePct
+}
 
 // Compare is positive when q's login is the better choice: one over the reserve before one that is
 // not, then the higher pace, then the most left. Between two at the reserve, the most left first.
@@ -50,15 +60,37 @@ func (q Quota) Compare(o Quota) int {
 	return cmp.Or(cmp.Compare(q.Pace, o.Pace), cmp.Compare(q.Left, o.Left))
 }
 
-// QuotaHeaders are a login's newest quota headers (gateway_login_state.last_headers) and when they
-// were seen.
+// QuotaHeaders holds a login's per-window observations and the most recent raw headers.
 type QuotaHeaders struct {
-	Headers map[string]string
-	SeenAt  time.Time
+	Headers   map[string]string
+	Windows   map[string]WindowObservation
+	SeenAt    time.Time
+	LimitPct  *int
+	Group     string // model-specific window prefix, if any
+	AllGroups bool   // an implicit default or an unclassified generation
+}
+
+// WindowObservation keeps the usage and reset from the same observation.
+// Reset is Unix seconds, or zero if the response gave no reset.
+type WindowObservation struct {
+	Used  float64   `json:"used"`
+	Reset int64     `json:"reset"`
+	At    time.Time `json:"at"`
+}
+
+// Read decodes the independent observations and the last raw header set
+// (the fallback for logins recorded before the per-window timestamps).
+func (h *QuotaHeaders) Read(raw, windows []byte, seen *time.Time) {
+	if seen != nil {
+		h.SeenAt = *seen
+	}
+	_ = json.Unmarshal(raw, &h.Headers)
+	_ = json.Unmarshal(windows, &h.Windows)
 }
 
 // quotaWindow is what is known of one window. paced: it has a pace. passed: its reset has passed.
 type quotaWindow struct {
+	seen          time.Time
 	left, pace    float64
 	paced, passed bool
 	resetsAt      time.Time // as the headers say (LoginQuotas); zero: they do not
@@ -76,42 +108,64 @@ func quotaOf(windows map[string]quotaWindow) Quota {
 	return q
 }
 
-// HeaderQuota is a login's quota by its headers alone.
-func HeaderQuota(provider string, headers map[string]string, now time.Time) Quota {
-	return quotaOf(headerWindows(provider, headers, now))
+// HeaderQuota checks the default reserve from headers alone. Logins with
+// explicit limits need the meter comparison in Quotas.
+func (h QuotaHeaders) HeaderQuota(provider string, now time.Time) Quota {
+	return quotaOf(h.windows(provider, now))
 }
 
-// headerWindows reads the 5h and 7d windows quota headers report.
-//
-// Claude: anthropic-ratelimit-unified-{5h,7d}-utilization (a fraction) and -reset (Unix seconds).
-// Codex: x-codex-{primary,secondary}-used-percent, -window-minutes (300 or 10080; an unused one is
-// 0) and -reset-at (Unix seconds).
-func headerWindows(provider string, h map[string]string, now time.Time) map[string]quotaWindow {
-	out := map[string]quotaWindow{}
-	number := func(name string) (float64, bool) {
-		v, err := strconv.ParseFloat(strings.TrimSpace(h[name]), 64)
-		return v, err == nil && v >= 0 && !math.IsInf(v, 0) // NaN is not >= 0
+var quotaLengths = map[string]time.Duration{"5h": 5 * time.Hour, "7d": 7 * 24 * time.Hour}
+
+func (h QuotaHeaders) windows(provider string, now time.Time) map[string]quotaWindow {
+	observations := ObserveWindows(provider, h.Headers, h.SeenAt)
+	for id, o := range h.Windows {
+		if _, ok := quotaLengths[id]; ok && !o.At.Before(observations[id].At) {
+			observations[id] = o
+		}
 	}
-	take := func(id string, length time.Duration, used float64, reset string) {
-		w := quotaWindow{left: max(100-used, 0)}
-		if sec, err := strconv.ParseInt(strings.TrimSpace(reset), 10, 64); err == nil && sec > 0 {
-			w.resetsAt = time.Unix(sec, 0)
+	out := map[string]quotaWindow{}
+	for id, o := range observations {
+		w := quotaWindow{left: max(100-o.Used, 0), seen: o.At}
+		if o.Reset > 0 {
+			w.resetsAt = time.Unix(o.Reset, 0)
 			if left := w.resetsAt.Sub(now); left > 0 {
-				w.pace, w.paced = w.left-100*left.Seconds()/length.Seconds(), true
+				w.pace, w.paced = w.left-100*left.Seconds()/quotaLengths[id].Seconds(), true
 			} else {
 				w.left, w.passed = 100, true
 			}
 		}
 		out[id] = w
 	}
-	lengths := map[string]time.Duration{"5h": 5 * time.Hour, "7d": 7 * 24 * time.Hour}
+	return out
+}
+
+// ObserveWindows reads the 5h and 7d windows quota headers report.
+//
+// Claude: anthropic-ratelimit-unified-{5h,7d}-utilization (a fraction) and -reset (Unix seconds).
+// Codex: x-codex-{primary,secondary}-used-percent, -window-minutes (300 or 10080; an unused one is
+// 0) and -reset-at (Unix seconds).
+func ObserveWindows(provider string, h map[string]string, at time.Time) map[string]WindowObservation {
+	out := map[string]WindowObservation{}
+	number := func(name string) (float64, bool) {
+		v, err := strconv.ParseFloat(strings.TrimSpace(h[name]), 64)
+		return v, err == nil && v >= 0 && !math.IsInf(v, 0) // NaN is not >= 0
+	}
+	take := func(id string, used float64, reset string) {
+		sec, err := strconv.ParseInt(strings.TrimSpace(reset), 10, 64)
+		if err != nil || sec < 0 || sec > 253402300799 { // last second of year 9999
+			sec = 0
+		}
+		if !math.IsInf(used, 0) {
+			out[id] = WindowObservation{Used: used, Reset: sec, At: at}
+		}
+	}
 	switch provider {
 	case Claude:
-		for id, length := range lengths {
+		for id := range quotaLengths {
 			pre := "anthropic-ratelimit-unified-" + id + "-"
 			if u, ok := number(pre + "utilization"); ok {
 				// to the hundredth of a percent, so 0.95 leaves 5, not 5.000000000000004
-				take(id, length, math.Round(u*10000)/100, h[pre+"reset"])
+				take(id, math.Round(u*10000)/100, h[pre+"reset"])
 			}
 		}
 	case Codex:
@@ -122,9 +176,9 @@ func headerWindows(provider string, h map[string]string, now time.Time) map[stri
 			if !ok || err != nil {
 				continue
 			}
-			for id, length := range lengths {
-				if time.Duration(minutes)*time.Minute == length {
-					take(id, length, used, h[pre+"reset-at"])
+			for id, length := range quotaLengths {
+				if minutes == int(length/time.Minute) {
+					take(id, used, h[pre+"reset-at"])
 				}
 			}
 		}
@@ -147,8 +201,8 @@ func AntigravityGroup(model string) string {
 
 // DefaultQuotaWait is the longest a choice of login waits for usage_pace. The read normally takes
 // tens of milliseconds, so this leaves a busy database several times that, and yet is a delay
-// nobody notices in front of a model's answer. It only refines what the headers say, so past it the
-// headers do.
+// nobody notices in front of a model's answer. Past it, only logins without a custom
+// limit can serve from headers alone.
 const DefaultQuotaWait = 300 * time.Millisecond
 
 // Quotas reads the quota of provider's logins, by login name, window by window: from the login's
@@ -156,31 +210,61 @@ const DefaultQuotaWait = 300 * time.Millisecond
 // window, where its reset has passed, or where the reading is newer. Newer headers that lack only
 // the reset keep what they say is left, and take from usage_pace how much of the window is to run.
 //
-// The quotas are good whatever happens: an error only says usage_pace could not be read within wait
-// (zero: DefaultQuotaWait), so they are by the headers alone. It takes the pool, never a caller's
-// transaction, which a failed or cancelled read would end.
+// If the meter read fails or exceeds wait (zero uses DefaultQuotaWait), Quotas returns
+// header readings and the error. Callers must exclude logins with custom limits on error.
+// Use the pool because a failed or cancelled read would end the caller's transaction.
 func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[string]QuotaHeaders, now time.Time, wait time.Duration) (map[string]Quota, error) {
 	windows := make(map[string]map[string]quotaWindow, len(logins)) // by login, then window id
+	var limited []string
 	for name, h := range logins {
-		windows[name] = headerWindows(provider, h.Headers, now)
+		windows[name] = h.windows(provider, now)
+		if h.LimitPct != nil {
+			limited = append(limited, name)
+		}
 	}
-	readings, err := usagePace(ctx, db, provider, slices.Collect(maps.Keys(logins)), cmp.Or(wait, DefaultQuotaWait))
+	readings, err := usagePace(ctx, db, provider, slices.Collect(maps.Keys(logins)), limited, cmp.Or(wait, DefaultQuotaWait))
 	for _, r := range readings {
 		ws, asked := windows[r.login]
 		if !asked {
 			continue
 		}
+		login := logins[r.login]
+		if group, _, scoped := strings.Cut(r.window, "/"); scoped && !login.AllGroups && group != login.Group {
+			continue
+		}
 		h, ok := ws[r.window]
 		switch {
-		case !ok || h.passed || r.seen.After(logins[r.login].SeenAt):
-			ws[r.window] = quotaWindow{left: r.left, pace: r.left - r.toRun, paced: true}
-		case !h.paced || r.toRun == 0: // 0: the reset keeps moving, so the view compares what is left to nothing
-			ws[r.window] = quotaWindow{left: h.left, pace: h.left - r.toRun, paced: true}
+		case !ok || h.passed || r.seen.After(h.seen):
+			w := quotaWindow{left: r.left}
+			if r.reset != nil {
+				w.resetsAt = *r.reset
+			}
+			if r.toRun != nil {
+				w.pace, w.paced = r.left-*r.toRun, true
+			}
+			ws[r.window] = w
+		case r.toRun == nil:
+			continue
+		case !h.paced || *r.toRun == 0: // 0: the reset keeps moving, so the view compares what is left to nothing
+			h.pace, h.paced = h.left-*r.toRun, true
+			if h.resetsAt.IsZero() && r.reset != nil {
+				h.resetsAt = *r.reset
+			}
+			ws[r.window] = h
 		}
 	}
 	out := make(map[string]Quota, len(logins))
 	for name, ws := range windows {
-		out[name] = quotaOf(ws)
+		q := quotaOf(ws)
+		q.LimitPct = logins[name].LimitPct
+		if q.LimitPct != nil && *q.LimitPct > 0 {
+			for _, w := range ws {
+				if w.left <= float64(100-*q.LimitPct) && w.resetsAt.After(q.RetryAt) {
+					q.RetryAt = w.resetsAt
+				}
+			}
+		}
+		out[name] = q
 	}
 	return out, err
 }
@@ -188,21 +272,28 @@ func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[s
 // paceReading is a usage_pace row: percent left, and percent of the window still to run.
 type paceReading struct {
 	login, window string
-	left, toRun   float64
+	left          float64
+	toRun         *float64
 	seen          time.Time
+	reset         *time.Time
 }
 
-// usagePace reads the logins' 5h and 7d rows of usage_pace: all of them within wait, or none.
-func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins []string, wait time.Duration) ([]paceReading, error) {
+// usagePace reads the usual 5h and 7d meters plus all current windows for
+// explicitly limited logins. The caller selects the applicable model pools.
+func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins, limited []string, wait time.Duration) ([]paceReading, error) {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	rows, err := db.Query(ctx, `SELECT account, window_id, remaining_pct::double precision, window_left_pct::double precision, last_observed
-		FROM usage_pace WHERE provider = $1 AND account = ANY($2) AND window_id IN ('5h', '7d') AND remaining_pct IS NOT NULL`, provider, logins)
+	// A configured ceiling still applies when a reading is too old to
+	// establish pace, up to its reset. Keep unconfigured routing unchanged.
+	rows, err := db.Query(ctx, `SELECT c.account,c.window_id,c.remaining_pct,p.window_left_pct::double precision,c.last_observed,c.resets_at
+ FROM usage_current c LEFT JOIN usage_pace p USING(provider,account,window_id)
+ WHERE c.provider=$1 AND c.account=ANY($2) AND c.remaining_pct IS NOT NULL
+ AND (c.account=ANY($3) OR (c.window_id IN ('5h','7d') AND p.remaining_pct IS NOT NULL))`, provider, logins, limited)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (paceReading, error) {
 		var r paceReading
-		return r, row.Scan(&r.login, &r.window, &r.left, &r.toRun, &r.seen)
+		return r, row.Scan(&r.login, &r.window, &r.left, &r.toRun, &r.seen, &r.reset)
 	})
 }

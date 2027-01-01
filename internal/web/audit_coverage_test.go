@@ -167,6 +167,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-prefills/{id}/dismiss":                     {ExemptReason: "ephemeral UI suggestion dismissal state"},
 
 	// --- Subscription broker & lease hosts ---
+	"PUT /api/usage/limit":                 {Trail: "audit"},
 	"PUT /api/usage/fees":                  {Trail: "audit"},
 	"POST /api/broker/logins":              {Trail: "audit"},
 	"POST /api/broker/leases/sync":         {ExemptReason: "high-frequency per-minute host credential sync poll (~1600/day)"},

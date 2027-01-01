@@ -563,3 +563,95 @@ func TestOrchestratorQuotaWait(t *testing.T) {
 		})
 	}
 }
+func TestPlanLimitRecovery(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	f.pass()
+	f.phase("waiting")
+	f.exec(`INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES(1,'antigravity','one','USD',25)`)
+	f.meter(25)
+	f.pass()
+	f.phase("waiting")
+	f.noWake()
+	f.meter(24)
+	f.pass()
+	f.phase("resumed")
+}
+
+func TestPlanLimitRecoveryEntry(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	f.exec(`INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES(1,'antigravity','one','USD',30)`)
+	f.meter(29)
+	f.pass()
+	if got := oneRow(t, f.h, "SELECT orchestrator_recovery->>'phase' FROM workflow_runs")[0]; got != nil {
+		t.Fatalf("unexpected recovery: %v", got)
+	}
+	f.meter(30)
+	f.pass()
+	f.phase("waiting")
+	f.meter(29)
+	f.pass()
+	f.phase("resumed")
+}
+
+func TestPlanLimitSwitch(t *testing.T) {
+	t.Parallel()
+	for _, pct := range []string{"NULL", "30"} {
+		t.Run(pct, func(t *testing.T) {
+			h, d, _, e, _, _, token := setupModelQuotaFixture(t)
+			if _, err := d.Owner.Exec(t.Context(), `
+ UPDATE usage_accounts SET slot=1 WHERE account='one';
+ INSERT INTO usage_accounts(provider,account,slot,first_seen,last_seen) VALUES ('claude','two',2,now(),now());
+ INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES('host-1','claude','two',true,now());
+ INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+ VALUES ('claude','two','7d',604800,10,now()+interval '1 day',now(),now());
+ INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
+ SELECT account_id,id,3,'claude','claude-opus-5-5','high','two','7d' FROM model_groups;
+ INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES(1,'claude','one','USD',`+pct+`)`); err != nil {
+				t.Fatal(err)
+			}
+			if pct != "NULL" {
+				setGroupQuota(t, d, 30)
+			}
+			if got := oneRow(t, h, "SELECT needs_switch FROM model_group_candidates WHERE login='two'")[0]; got != true {
+				t.Fatal(got)
+			}
+			startRun(t, h, createWorkflow(t, h, groupDefinition(token, false)), "Fix the widget")
+			if err := e.StartQueued(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := oneRow(t, h, "SELECT count(*) FROM commands WHERE kind='switch_login'")[0]; got != float64(1) {
+				t.Fatalf("switch commands %v, queue %v", got, oneRow(t, h, "select queue_reason from workflow_runs"))
+			}
+		})
+	}
+}
+
+func TestPlanLimitRecoveryLease(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, false)
+	f.pass()
+	f.clock.Add(2 * time.Minute)
+	f.pass()
+	c := f.b.command()
+	if c.Kind != "archive_agent" {
+		t.Fatal(c.Kind)
+	}
+	succeed(t, f.b, c, "{}")
+	f.rep.Paseo.Agents = f.rep.Paseo.Agents[1:]
+	f.clock.Add(time.Second)
+	setGroupQuota(t, f.h.d, 50) // The alternate lease has better pace but cannot run Opus.
+	f.exec(`UPDATE usage_sources SET auth_source='broker' WHERE provider='claude';
+ INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES('claude','alternate',now(),now());
+ INSERT INTO usage_sources(host,provider,account,ok,received_at,auth_source) VALUES('host-1','claude','alternate',true,now(),'broker');
+ INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES(1,'claude','alternate','USD',30);
+ INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+ VALUES ('claude','alternate','opus/7d',604800,30,now()+interval '1 hour',now(),now())`)
+	f.pass()
+	create := f.b.command()
+	var a hostclient.CreateAgentArgs
+	if create.Kind != "create_agent" || json.Unmarshal(create.Args, &a) != nil || a.Login != "one" {
+		t.Fatalf("replacement %s on %q for %s", create.Kind, a.Login, a.Model)
+	}
+}

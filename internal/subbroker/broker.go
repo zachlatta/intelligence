@@ -384,8 +384,9 @@ type Lease struct {
 	Login           string    `json:"login"`
 	Plan            string    `json:"plan,omitempty"`
 	Slot            int       `json:"slot,omitempty"`
-	Active          bool      `json:"active,omitempty"` // Claude and Codex: the login the devbox starts on; Codex's is listed first
-	ExpiresAt       time.Time `json:"expiresAt"`        // the lease's end
+	Active          bool      `json:"active,omitempty"`    // the login the devbox starts on
+	NoDefault       bool      `json:"noDefault,omitempty"` // an explicit limit rules out the unscoped file
+	ExpiresAt       time.Time `json:"expiresAt"`           // the lease's end
 	AccessExpiresAt time.Time `json:"accessExpiresAt"`
 	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
 	File            []byte    `json:"file,omitempty"`
@@ -433,8 +434,9 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 		}
 		rows, err := tx.Query(ctx, `SELECT l.id::text, l.provider, l.login,
 				l.access_expires_at > $3 AND (st.cooling_until IS NULL OR st.cooling_until <= $3) AS ready,
-				coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at
+				coalesce(st.last_headers, '{}'::jsonb), coalesce(st.headers_at, st.last_seen_at), st.quota_windows, f.limit_pct
 			FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
+            LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
 			WHERE l.account_id = $1 AND l.status <> 'needs_enroll' AND l.enabled AND ($2::text[] IS NULL OR l.provider = ANY($2))
 			ORDER BY array_position(ARRAY['claude','codex','antigravity'], l.provider), l.login`, account, providers, now)
 		if err != nil {
@@ -447,15 +449,12 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 		}
 		cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (cand, error) {
 			var c cand
-			var headers []byte
+			var headers, windows []byte
 			var seen *time.Time
-			if err := r.Scan(&c.id, &c.provider, &c.login, &c.ready, &headers, &seen); err != nil {
+			if err := r.Scan(&c.id, &c.provider, &c.login, &c.ready, &headers, &seen, &windows, &c.headers.LimitPct); err != nil {
 				return c, err
 			}
-			if seen != nil {
-				c.headers.SeenAt = *seen
-			}
-			_ = json.Unmarshal(headers, &c.headers.Headers) // quota headers are strings; anything else is ignored
+			c.headers.Read(headers, windows, seen)
 			return c, nil
 		})
 		if err != nil {
@@ -489,14 +488,18 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 			return err
 		}
 		best := map[string]int{} // the index in cands of the login to start on, for each provider new to the host
-		for _, provider := range []string{Claude, Codex} {
+		for _, provider := range []string{Claude, Codex, Antigravity} {
 			logins := map[string]QuotaHeaders{}
+			limited := false
 			for _, c := range cands {
 				if c.provider == provider {
-					logins[c.login] = c.headers
+					h := c.headers
+					limited = limited || h.LimitPct != nil
+					h.AllGroups = true // the first file has no model yet
+					logins[c.login] = h
 				}
 			}
-			if len(logins) == 0 || started[provider] {
+			if len(logins) == 0 || started[provider] || (provider == Antigravity && !limited) {
 				continue
 			}
 			// On the pool, not in tx: a failed statement would end the transaction, and the leases
@@ -509,7 +512,7 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 				b.logf("broker: read usage_pace, choosing %s's starting %s login by quota headers alone: %v", host, provider, err)
 			}
 			for i, c := range cands {
-				if c.provider != provider {
+				if c.provider != provider || c.headers.LimitPct != nil && (err != nil || quotas[c.login].Spent()) {
 					continue
 				}
 				j, ok := best[provider]
@@ -520,6 +523,11 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 		}
 		for i, c := range cands {
 			j, picked := best[c.provider]
+			// Without an initial choice the devbox uses the first file.
+			// Don't give it a capped fallback. Existing leases keep metering.
+			if !started[c.provider] && !picked && c.headers.LimitPct != nil {
+				continue
+			}
 			start := picked && i == j
 			var s *int
 			if c.provider == Claude {
@@ -547,25 +555,67 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 			  AND (NOT l.enabled OR ($4::text[] IS NOT NULL AND NOT d.provider = ANY($4)))`, account, host, now, providers); err != nil {
 			return err
 		}
-		out, err = leases(ctx, tx, account, host, now)
+		out, err = b.leases(ctx, tx, account, host, now)
 		return err
 	}()
 	return out, err
 }
 
-func leases(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) ([]Lease, error) {
+func (b *Broker) leases(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) ([]Lease, error) {
 	rows, err := tx.Query(ctx, `SELECT d.id::text, d.provider, d.login, l.plan, coalesce(d.slot, 0), d.initially_active, d.expires_at,
-			l.access_expires_at, l.login_expires_at
+			l.access_expires_at, l.login_expires_at, f.limit_pct, st.last_headers, coalesce(st.headers_at,st.last_seen_at), st.quota_windows
 		FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
+        LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
+        LEFT JOIN gateway_login_state st ON st.login_id=l.id
 		WHERE d.account_id = $1 AND d.host = $2 AND d.revoked_at IS NULL AND d.expires_at > $3 AND l.enabled
 		ORDER BY array_position(ARRAY['claude','codex','antigravity'], d.provider), d.slot, d.initially_active DESC, d.login`, account, host, now)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Lease, error) {
+	// Limits can change after issue. Keep the per-login leases for
+	// metering, but never promote a capped one to the implicit default.
+	limited := map[string]map[string]QuotaHeaders{}
+	ls, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Lease, error) {
 		var l Lease
-		return l, r.Scan(&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Slot, &l.Active, &l.ExpiresAt, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt))
+		var raw, windows []byte
+		var seen *time.Time
+		h := QuotaHeaders{AllGroups: true}
+		err := r.Scan(&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Slot, &l.Active, &l.ExpiresAt, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt), &h.LimitPct, &raw, &seen, &windows)
+		if h.LimitPct != nil {
+			h.Read(raw, windows, seen)
+			if limited[l.Provider] == nil {
+				limited[l.Provider] = map[string]QuotaHeaders{}
+			}
+			limited[l.Provider][l.Login] = h
+		}
+		return l, err
 	})
+	if err != nil {
+		return nil, err
+	}
+	for provider, logins := range limited {
+		quotas, err := Quotas(ctx, b.DB, provider, logins, now, b.QuotaWait)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		for i, l := range ls {
+			if l.Provider == provider && logins[l.Login].LimitPct != nil && (err != nil || quotas[l.Login].Spent()) {
+				ls[i].Active = false
+				ls[i].NoDefault = true
+			}
+		}
+	}
+	// Older clients use the first file for Codex and Antigravity.
+	slices.SortStableFunc(ls, func(a, b Lease) int {
+		if a.NoDefault == b.NoDefault {
+			return 0
+		}
+		if a.NoDefault {
+			return 1
+		}
+		return -1
+	})
+	return ls, nil
 }
 
 // Sync is what host may hold now: each live lease with its access-token-only file. It never
@@ -582,7 +632,7 @@ func (b *Broker) Sync(ctx context.Context, account int64, host string) ([]Lease,
 		if err := b.renewHostTx(ctx, tx, account, host, now); err != nil {
 			return err
 		}
-		ls, err := leases(ctx, tx, account, host, now)
+		ls, err := b.leases(ctx, tx, account, host, now)
 		if err != nil {
 			return err
 		}

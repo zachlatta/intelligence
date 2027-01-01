@@ -32,7 +32,7 @@ import (
 
 // unknownModel stands for the model of a generation the gateway cannot place: one whose body is past
 // the replay buffer, encoded or not plain JSON, or that names a model of neither group. Such
-// requests go upstream whatever else is held, and a 429 to one holds only them, for
+// requests ignore named holds but check every pool for explicit plan limits. A 429 holds only them for
 // defaultCooling429 at most, as it may be about any model. No model of a group has this name.
 const unknownModel = "unknown"
 

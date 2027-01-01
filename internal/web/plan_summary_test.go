@@ -212,7 +212,7 @@ func TestPlansSummaryPage(t *testing.T) {
 			t.Errorf("missing %q", want)
 		}
 	}
-	if _, err := d.Owner.Exec(t.Context(), "DROP TABLE plan_fees"); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), "ALTER TABLE plan_fees DROP COLUMN monthly"); err != nil {
 		t.Fatal(err)
 	}
 	page = get(t, h, "/usage", nil).Body.String()

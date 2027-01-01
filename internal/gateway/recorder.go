@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
 // Record is one request through the gateway, as gateway_requests stores it: counts and timings,
@@ -49,7 +52,8 @@ type Record struct {
 	TTFB      *int      `json:"ttfb_ms,omitempty"`     // milliseconds to the response's headers
 	Duration  *int      `json:"duration_ms,omitempty"` // milliseconds to the end
 	// Quota is the login's quota headers from the response, which become gateway_login_state.
-	Quota map[string]string `json:"quota,omitempty"`
+	Quota   map[string]string `json:"quota,omitempty"`
+	QuotaAt time.Time         `json:"quota_at,omitzero"` // HTTP headers or the WebSocket quota frame, including when cached
 	// FailoverFrom is the attempt this request retried on another login after a rate limit: it is
 	// written first, and this row's failover_from names it.
 	FailoverFrom *Record `json:"failover_from,omitempty"`
@@ -397,13 +401,30 @@ func attempts(recs []Record) []Record {
 }
 
 // upsertLoginState keeps the newest state: a replayed older record never overwrites it, and a
-// response with no quota headers keeps the last ones.
-const upsertLoginState = `INSERT INTO gateway_login_state (login_id, account_id, last_status, last_headers, last_seen_at, updated_at)
-	VALUES ($1::uuid, $2, $3, $4, $5, now())
-	ON CONFLICT (login_id) DO UPDATE SET last_status = EXCLUDED.last_status,
-		last_headers = CASE WHEN EXCLUDED.last_headers = '{}'::jsonb THEN gateway_login_state.last_headers ELSE EXCLUDED.last_headers END,
-		last_seen_at = EXCLUDED.last_seen_at, updated_at = now()
-	WHERE gateway_login_state.last_seen_at IS NULL OR gateway_login_state.last_seen_at <= EXCLUDED.last_seen_at`
+// response with no quota headers keeps the last ones. Merge windows under
+// the row lock so a partial write cannot erase a concurrent observation.
+const upsertLoginState = `INSERT INTO gateway_login_state AS old (login_id, account_id, last_status, last_headers, last_seen_at, headers_at, quota_windows, updated_at)
+ VALUES ($1::uuid,$2,$3,$4,$5,CASE WHEN $4::jsonb <> '{}' THEN $6::timestamptz END,$7,now())
+ ON CONFLICT (login_id) DO UPDATE SET
+ last_status = CASE WHEN old.last_seen_at > EXCLUDED.last_seen_at THEN old.last_status ELSE EXCLUDED.last_status END,
+ last_seen_at = greatest(old.last_seen_at,EXCLUDED.last_seen_at),
+ last_headers = CASE WHEN EXCLUDED.headers_at IS NULL OR
+    (old.last_headers <> '{}' AND coalesce(old.headers_at,old.last_seen_at) > EXCLUDED.headers_at) THEN old.last_headers ELSE EXCLUDED.last_headers END,
+ headers_at = greatest(EXCLUDED.headers_at,old.headers_at,
+    CASE WHEN old.last_headers <> '{}' AND old.headers_at IS NULL THEN old.last_seen_at END),
+ quota_windows = (
+    SELECT coalesce(jsonb_object_agg(id, reading), '{}'::jsonb)
+    FROM (
+       SELECT DISTINCT ON (id) id, reading
+       FROM (
+          SELECT * FROM jsonb_each(gateway_quota_windows(old))
+          UNION ALL
+          SELECT * FROM jsonb_each(EXCLUDED.quota_windows)
+       ) observations(id, reading)
+       ORDER BY id, (reading->>'at')::timestamptz DESC, (reading->>'used')::double precision DESC
+    ) newest
+ ),
+ updated_at = now()`
 
 // ensureUsageAccount makes the plan login a reading needs (usage_readings' foreign key), named as
 // hosts name it (the broker login is the email usage names it by). A login hosts already read is
@@ -443,7 +464,8 @@ type statement struct {
 func loginStatements(rec Record) []statement {
 	out := []statement{{upsertLoginState, loginStateArgs(rec)}}
 	windows := quotaWindows(rec.Provider, rec.Quota)
-	if len(windows) == 0 {
+	// A five-hour header alone also needs a plan identity for plan_windows.
+	if len(windows) == 0 && (rec.Provider != "claude" || rec.Quota["anthropic-ratelimit-unified-5h-utilization"] == "") {
 		return out
 	}
 	seen := observedAt(rec)
@@ -521,21 +543,53 @@ func sessionID(rec Record) string {
 	return ""
 }
 
-// latestPerLogin is each login's newest answered record in recs.
+// Keep the latest status, raw headers and observation of each window.
+// They can all come from different requests. Write newer observations
+// first so recordReading also ignores older values in overlapping sets.
 func latestPerLogin(recs []Record) []Record {
-	latest := map[string]Record{}
-	for _, rec := range recs {
+	type key struct{ login, field string }
+	latest := map[key]int{}
+	for i, rec := range recs {
 		if rec.LoginID == "" || rec.Status == 0 {
 			continue
 		}
-		if cur, ok := latest[rec.LoginID]; !ok || !rec.StartedAt.Before(cur.StartedAt) {
-			latest[rec.LoginID] = rec
+		keep := func(field string, stamp func(Record) time.Time) {
+			k := key{rec.LoginID, field}
+			if j, ok := latest[k]; !ok || !stamp(rec).Before(stamp(recs[j])) {
+				latest[k] = i
+			}
+		}
+		keep("status", endedAt)
+		if len(rec.Quota) > 0 {
+			keep("headers", observedAt)
+			if rec.Provider == subbroker.Claude {
+				// Include the header-only short window, skipping malformed values.
+				for id := range subbroker.ObserveWindows(rec.Provider, rec.Quota, observedAt(rec)) {
+					keep(id, observedAt)
+				}
+			} else {
+				for _, w := range quotaWindows(rec.Provider, rec.Quota) {
+					keep(w.ID, observedAt)
+				}
+			}
 		}
 	}
-	out := make([]Record, 0, len(latest))
-	for _, rec := range latest {
-		out = append(out, rec)
+	selected := make([]bool, len(recs))
+	for _, i := range latest {
+		selected[i] = true
 	}
+	out := make([]Record, 0, len(latest))
+	for i, keep := range selected {
+		if keep {
+			out = append(out, recs[i])
+		}
+	}
+	slices.SortStableFunc(out, func(a, b Record) int {
+		if a.LoginID != b.LoginID {
+			return strings.Compare(a.LoginID, b.LoginID)
+		}
+		return observedAt(b).Compare(observedAt(a))
+	})
 	return out
 }
 
@@ -544,16 +598,27 @@ func loginStateArgs(rec Record) []any {
 	if quota == nil {
 		quota = map[string]string{}
 	}
-	return []any{rec.LoginID, rec.AccountID, rec.Status, quota, observedAt(rec)}
+	at := observedAt(rec)
+	return []any{rec.LoginID, rec.AccountID, rec.Status, quota, endedAt(rec), at, subbroker.ObserveWindows(rec.Provider, quota, at)}
 }
 
-// observedAt is when a record's response ended, which is when its quota headers were current.
-func observedAt(rec Record) time.Time {
-	seen := rec.StartedAt
+func endedAt(rec Record) time.Time {
 	if rec.Duration != nil {
-		seen = seen.Add(time.Duration(*rec.Duration) * time.Millisecond)
+		return rec.StartedAt.Add(time.Duration(*rec.Duration) * time.Millisecond)
 	}
-	return seen
+	return rec.StartedAt
+}
+
+// Older spool records have only the time to first byte, measured in milliseconds.
+func observedAt(rec Record) time.Time {
+	at := rec.QuotaAt
+	if at.IsZero() {
+		at = rec.StartedAt
+		if rec.TTFB != nil {
+			at = at.Add(time.Duration(*rec.TTFB) * time.Millisecond)
+		}
+	}
+	return at.UTC().Truncate(time.Microsecond) // match Postgres timestamptz precision
 }
 
 // refused: the database refuses this row as it is (a constraint), so retrying cannot help.

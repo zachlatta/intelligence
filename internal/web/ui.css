@@ -293,6 +293,9 @@ legend { font-size: 12.5px; font-weight: 600; color: var(--fg-2); padding: 0 .4r
 .win.low .meter > span { background: var(--orange); }
 .win.low .forecast { color: var(--orange); }
 .win.out .forecast { color: var(--red); }
+.win.out .meter > span { background: var(--red); }
+.meter .plan-reserve { position: absolute; inset: 0 auto 0 0; border-radius: inherit;
+  background: repeating-linear-gradient(120deg, var(--bg-muted) 0 2px, transparent 2px 4px); border-right: 2px solid var(--fg); }
 .win.unknown .left { color: var(--muted); } .win.unknown .meter > span { background: var(--faint); }
 .plan-err { color: var(--red); font-size: 13px; margin: .15rem 0; }
 .plan-note { margin: .15rem 0; }

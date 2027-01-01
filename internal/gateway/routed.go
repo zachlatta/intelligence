@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
 // maxReplayBody is the largest request body kept to be sent again on a retry. A larger one is
@@ -155,6 +156,16 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 	var unread string
 	if key.Model, key.Group, unread = prov.generationOf(r, rest, buf, replayable); unread != "" {
 		rt.noteUnread(prov.Name, unread)
+	}
+	if prov.Name == subbroker.Claude {
+		path, _, _ := strings.Cut(rest, "?")
+		if path == "/v1/messages" {
+			model := generationModel(buf)
+			key.Unclassified = model == ""
+			if strings.HasPrefix(model, "claude-fable-") {
+				key.Group = "fable"
+			}
+		}
 	}
 
 	base := *rec

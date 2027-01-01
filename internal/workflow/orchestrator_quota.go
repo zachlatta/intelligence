@@ -121,9 +121,10 @@ SELECT a.seq_start,a.at,tr.epoch,a.turn_id FROM failures a JOIN tail u ON u.n=2 
 // login and be newer than the failure before the old agent can be woken.
 func quotaMeter(ctx context.Context, tx pgx.Tx, r run, now, failed time.Time) (empty, returned bool, err error) {
 	err = tx.QueryRow(ctx, `WITH meters AS (
- SELECT u.account, bool_or(u.remaining_pct=0) empty,
- count(*)=2 AND bool_and(coalesce(u.remaining_pct>model_group_reserve_pct() AND u.last_observed>$4,false)) ready
+ SELECT u.account, bool_or(u.remaining_pct<=coalesce(100-f.limit_pct,0)) empty,
+ count(*)=2 AND bool_and(coalesce(u.remaining_pct>coalesce(100-f.limit_pct,model_group_reserve_pct()) AND u.last_observed>$4,false)) ready
  FROM usage_current u
+ LEFT JOIN plan_fees f ON f.account_id=$1 AND f.provider=u.provider AND f.login=u.account
  WHERE u.provider='antigravity' AND u.window_id IN ('claude-gpt/5h','claude-gpt/7d')
  AND NOT u.stale AND u.last_observed BETWEEN $3::timestamptz-interval '15 minutes' AND $3
  AND u.resets_at>$3 AND (EXISTS (SELECT FROM broker_provider_logins p WHERE p.account_id=$1 AND p.enabled AND p.provider=u.provider AND p.login=u.account)
@@ -518,11 +519,12 @@ func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool
 	}
 	q.Member = fmt.Sprint(s.chosen["id"])
 	provider = candidateString(s.chosen, "provider")
-	login, err := plans.BrokerLogin(ctx, tx, r.Host, provider)
+	model = candidateString(s.chosen, "model")
+	login, err := plans.BrokerLogin(ctx, tx, r.Host, provider, model)
 	if err != nil {
 		return err
 	}
-	a := hostclient.CreateAgentArgs{WorkspaceID: r.WorkspaceID, Provider: provider, Model: candidateString(s.chosen, "model"), Thinking: candidateString(s.chosen, "thinking"), Mode: agentMode(provider), Login: login,
+	a := hostclient.CreateAgentArgs{WorkspaceID: r.WorkspaceID, Provider: provider, Model: model, Thinking: candidateString(s.chosen, "thinking"), Mode: agentMode(provider), Login: login,
 		Title: agentTitle("Orchestrator", r.Name, r.Title), Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "orchestrator"}}
 	args, _ := json.Marshal(a)
 	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.CreateAgentKind, args, 2*time.Minute)

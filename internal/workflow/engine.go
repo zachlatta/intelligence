@@ -1509,7 +1509,7 @@ func (e *Engine) projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.R
 	login, cwd := "", containerHome // a V2 run's agents use the gateway's logins
 	if !container {
 		cwd = "~"
-		if login, err = plans.BrokerLogin(ctx, tx, r.Host, p.Provider); err != nil {
+		if login, err = plans.BrokerLogin(ctx, tx, r.Host, p.Provider, p.Model); err != nil {
 			return nil, err
 		}
 	}
@@ -1638,7 +1638,7 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	}
 	login := "" // a V2 run's agents use the gateway's logins
 	if r.Runtime != RuntimeContainer {
-		if login, err = plans.BrokerLogin(ctx, tx, r.Host, o.Provider); err != nil {
+		if login, err = plans.BrokerLogin(ctx, tx, r.Host, o.Provider, o.Model); err != nil {
 			return nil, err
 		}
 	}

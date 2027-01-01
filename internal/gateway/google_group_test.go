@@ -48,6 +48,18 @@ func TestModelHoldLastsAsLongAsGoogleSays(t *testing.T) {
 	f.want(t, f.generate(t, geminiModel), 200, "a streamGenerateContent "+geminiModel)
 }
 
+func TestPlanLimitMovesOnlyTheAffectedGroup(t *testing.T) {
+	t.Parallel()
+	f := newGroupFixture(t, "a", "b")
+	f.want(t, f.call(t, "loadCodeAssist", `{}`), 200, "a loadCodeAssist")
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES ($1,'antigravity','a@example.com','USD',25)`, f.acct); err != nil {
+		t.Fatal(err)
+	}
+	f.meter(t, "claude-gpt/5h", 25, time.Hour, 2*time.Hour)
+	f.want(t, f.generate(t, claudeModel), 200, "b streamGenerateContent "+claudeModel)
+	f.want(t, f.call(t, "loadCodeAssist", `{}`), 200, "a loadCodeAssist")
+}
+
 func TestGoogleRetryAt(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -86,6 +98,42 @@ func TestGoogleRetryAt(t *testing.T) {
 			t.Errorf("%s: %v %v, want %v", c.name, at.Sub(now), ok, c.want)
 		}
 	}
+}
+
+func TestPlanLimitUnclassified(t *testing.T) {
+	t.Parallel()
+	f := newGroupFixture(t, "a")
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES ($1,'antigravity','a@example.com','USD',30)`, f.acct); err != nil {
+		t.Fatal(err)
+	}
+	f.meter(t, "claude-gpt/5h", 30, time.Minute, time.Hour)
+	for _, body := range []string{
+		`{"project":"p","model":"` + claudeModel + `","request":{"contents":[]},"metadata\u0031":{}}`,
+		`{"project":"p","model":"` + claudeModel + `","request":{"data":"` + strings.Repeat("x", maxReplayBody) + `"}}`,
+	} {
+		r := f.call(t, "streamGenerateContent", body)
+		if hit := f.upstream(); hit != "" || r.status != 429 {
+			t.Errorf("unknown generation at limit: %d reached %s", r.status, hit)
+		}
+	}
+	f.want(t, f.generate(t, geminiModel), 200, "a streamGenerateContent "+geminiModel)
+	f.want(t, f.call(t, "loadCodeAssist", `{}`), 200, "a loadCodeAssist")
+}
+
+func TestPlanLimitQuotaResponse(t *testing.T) {
+	t.Parallel()
+	f := newGroupFixture(t, "a")
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES ($1,'antigravity','a@example.com','USD',30)`, f.acct); err != nil {
+		t.Fatal(err)
+	}
+	f.meter(t, "claude-gpt/5h", 30, time.Minute, time.Hour)
+	r := f.generate(t, claudeModel)
+	f.want(t, r, 429, "")
+	if r.header.Get("Retry-After") != "3600" || !strings.Contains(r.body, "the claude-gpt model group of antigravity is used up") {
+		t.Errorf("wrong retry: %v %s", r.header, r.body)
+	}
+	f.meter(t, "claude-gpt/5h", 29, 0, time.Hour)
+	f.want(t, f.generate(t, claudeModel), 200, "a streamGenerateContent "+claudeModel)
 }
 
 // With no retry time in Google's answer, a fresh reading that the group is used up holds it until

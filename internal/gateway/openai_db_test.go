@@ -109,7 +109,7 @@ func TestCodexQuotaBecomesLoginStateAndUsageReadings(t *testing.T) {
 	if used != "14" || plan != "pro" {
 		t.Errorf("login state %q %q", used, plan)
 	}
-	seen := t0.Add(time.Second) // the response's end
+	seen := t0.Add(40 * time.Millisecond) // quota headers arrive with the first byte
 	reset := time.Unix(1796888245, 0).UTC().Round(time.Minute)
 	rs := codexReadings(t, f, "c@example.com")
 	if len(rs) != 1 || rs[0].used != 14 || rs[0].seconds != 604800 || !rs[0].resets.Equal(reset) || !rs[0].first.Equal(seen) ||
@@ -188,7 +188,7 @@ func TestClaudeQuotaKeepsTheWeekMeterCurrent(t *testing.T) {
 	}
 	rs := weekReadings(t, f, "claude", "a@example.com")
 	if len(rs) != 2 || rs[1].used != 29 || rs[1].seconds != 604800 || rs[1].source != "gateway" ||
-		!rs[1].resets.Equal(resets) || !rs[1].first.Equal(t0.Add(time.Second)) {
+		!rs[1].resets.Equal(resets) || !rs[1].first.Equal(t0.Add(time.Duration(ttfb)*time.Millisecond)) {
 		t.Fatalf("readings %+v", rs)
 	}
 	var stale bool

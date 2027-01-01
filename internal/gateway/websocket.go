@@ -424,7 +424,8 @@ func (p *Proxy) webSocket(w http.ResponseWriter, r *http.Request, prov *Provider
 		}
 		return unreachable(err)
 	}
-	ttfb := int(p.now().Sub(start).Milliseconds())
+	rec.QuotaAt = p.now()
+	ttfb := int(rec.QuotaAt.Sub(start).Milliseconds())
 	rec.TTFB = &ttfb
 	rec.Status = resp.StatusCode
 	resp.Header.Del("Set-Cookie")
@@ -752,6 +753,7 @@ type wsAccount struct {
 	parser         usageParser
 	curDone        bool
 	quota          map[string]string
+	quotaAt        time.Time
 	markUp, markDn int64
 	endCause       string
 	endAt          time.Time
@@ -854,9 +856,9 @@ func (a *wsAccount) handle(m wsMsg) {
 	if head.Type == "codex.rate_limits" {
 		// Sent before each response: the login's quota, kept for this response and the next.
 		if q := codexRateLimitQuota(data); q != nil {
-			a.quota = q
+			a.quota, a.quotaAt = q, m.at
 			if a.cur != nil && !a.curDone {
-				a.cur.Quota = q
+				a.cur.Quota, a.cur.QuotaAt = q, m.at
 			}
 		}
 		if a.cur == nil || a.curDone {
@@ -906,7 +908,7 @@ func (a *wsAccount) handle(m wsMsg) {
 func (a *wsAccount) begin(at time.Time) {
 	rec := a.base
 	rec.StartedAt = at
-	rec.Quota = a.quota
+	rec.Quota, rec.QuotaAt = a.quota, a.quotaAt
 	a.cur, a.parser, a.curDone = &rec, a.prov.newParser(), false
 }
 

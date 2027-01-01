@@ -2,7 +2,6 @@ package subbroker
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -35,12 +34,10 @@ type Querier interface {
 }
 
 // LoginQuotas are account's logins for provider with what the gateway's Router reads of them: cooling and the newest
-// quota headers (gateway_login_state), and usage_pace. A window the headers and usage_pace both have is
-// usage_pace's: the gateway writes the headers' week there with its own time, while last_seen_at also moves
-// with a response that had no quota headers. Only the 5h window, which it does not write, is the headers' when
-// usage_pace has none that is fresh.
+// quota headers (gateway_login_state), and usage_pace. Prefer the recorded week, which the
+// gateway also writes. For the five-hour window compare the actual observation times.
 func LoginQuotas(ctx context.Context, q Querier, account int64, provider string, now time.Time) ([]LoginQuota, error) {
-	rows, err := q.Query(ctx, `SELECT l.login, l.enabled, l.status = 'needs_enroll', st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at
+	rows, err := q.Query(ctx, `SELECT l.login, l.enabled, l.status = 'needs_enroll', st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), coalesce(st.headers_at, st.last_seen_at), st.quota_windows
 		FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
 		WHERE l.account_id = $1 AND l.provider = $2 ORDER BY l.enabled DESC, l.login, l.id`, account, provider)
 	if err != nil {
@@ -49,19 +46,19 @@ func LoginQuotas(ctx context.Context, q Querier, account int64, provider string,
 	var out []LoginQuota
 	var l LoginQuota
 	var cooling, seen *time.Time
-	var raw []byte
+	var raw, windows []byte
 	headers := map[string][]LoginWindow{}
-	if _, err := pgx.ForEachRow(rows, []any{&l.Login, &l.Enabled, &l.NeedsSignIn, &cooling, &raw, &seen}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&l.Login, &l.Enabled, &l.NeedsSignIn, &cooling, &raw, &seen, &windows}, func() error {
 		l.CoolingUntil = time.Time{}
 		if cooling != nil && cooling.After(now) {
 			l.CoolingUntil = *cooling
 		}
-		var h map[string]string
-		_ = json.Unmarshal(raw, &h) // quota headers are strings; anything else is ignored
+		var h QuotaHeaders
+		h.Read(raw, windows, seen)
 		if seen != nil {
-			for id, w := range headerWindows(provider, h, now) {
-				headers[l.Login] = append(headers[l.Login], LoginWindow{ID: id, UsedPct: 100 - w.left, ResetsAt: w.resetsAt, ObservedAt: *seen,
-					Stale: now.Sub(*seen) > loginReadingFor || w.passed})
+			for id, w := range h.windows(provider, now) {
+				headers[l.Login] = append(headers[l.Login], LoginWindow{ID: id, UsedPct: 100 - w.left, ResetsAt: w.resetsAt, ObservedAt: w.seen,
+					Stale: now.Sub(w.seen) > loginReadingFor || w.passed})
 			}
 			slices.SortFunc(headers[l.Login], func(a, b LoginWindow) int { return strings.Compare(a.ID, b.ID) })
 		}
@@ -92,8 +89,8 @@ func LoginQuotas(ctx context.Context, q Querier, account int64, provider string,
 	for i := range out {
 		ws := paced[out[i].Login]
 		for _, h := range headers[out[i].Login] {
-			if h.ID == "5h" && !h.Stale { // in place of a stale one
-				ws = slices.DeleteFunc(ws, func(w LoginWindow) bool { return w.ID == h.ID && w.Stale })
+			if h.ID == "5h" && !h.Stale {
+				ws = slices.DeleteFunc(ws, func(w LoginWindow) bool { return w.ID == h.ID && h.ObservedAt.After(w.ObservedAt) })
 			}
 			if slices.ContainsFunc(ws, func(w LoginWindow) bool { return w.ID == h.ID }) {
 				continue

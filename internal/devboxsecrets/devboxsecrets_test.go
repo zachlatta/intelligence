@@ -290,6 +290,37 @@ func TestLoginDirName(t *testing.T) {
 	}
 }
 
+func TestPlanLimitDefaultFiles(t *testing.T) {
+	t.Parallel()
+	d := Dir{Path: t.TempDir()}
+	ls := leases("claude")
+	if _, err := d.Apply(ls, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(ls); i++ {
+		ls[i].NoDefault = true
+	}
+	if _, err := d.Apply(ls, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read(t, filepath.Join(d.Path, ClaudeFile)), "claude-tok1") {
+		t.Error("kept capped active Claude login")
+	}
+	for _, name := range []string{AntigravityFile, CodexFile} {
+		if _, err := os.Stat(filepath.Join(d.Path, name)); !os.IsNotExist(err) {
+			t.Errorf("kept capped %s", name)
+		}
+	}
+	if _, err := d.Apply(leases("claude"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{AntigravityFile, CodexFile} {
+		if _, err := os.Stat(filepath.Join(d.Path, name)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // A per-login CODEX_HOME shares everything in ~/.codex but auth.json, by symlink, so sessions,
 // config and history are the same for every login.
 func TestCodexHomeOverlay(t *testing.T) {

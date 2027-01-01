@@ -1,0 +1,7 @@
+{
+  "id": "plan-usage-limit",
+  "title": "Set a usage limit for each plan",
+  "summary": "On Plans, open Edit beside a login’s limit. Choose the percentage Intelligence can use in each quota window, or choose Use default to restore 95%.",
+  "media": "plan-usage-limit.png",
+  "mediaAlt": "A plan with a 25% limit reached for the week and its usage limit editor open."
+}

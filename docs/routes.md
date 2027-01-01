@@ -224,6 +224,13 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   query and fragment, defaulting to `#credentials` for setup. Bookmarks for `#provider-claude`,
   `#provider-codex`, `#provider-antigravity`, `#hosts` and `#leases` work there too.
 - `GET /api/usage`: the logins and their windows, as JSON.
+- `PUT /api/usage/limit` saves the usage limit on one Plans card in a same-origin
+  owner browser session. Send `{"provider":"codex","login":"user@example.com","limitPct":25}`.
+  Use a whole number from 0 to 100. An explicit `null` restores the default. An omitted or
+  invalid value returns 400. A login outside the viewer’s reported or saved plans returns
+  404. Success returns 204 and records `plan_limit.save` in the audit log. Read
+  `plan_fees.limit_pct` by provider and login through `/api/sql`. Reported plans also
+  include `limitPct` in `/api/usage`.
 - `PUT /api/usage/fees` saves a batch from **Edit fees** on Plans in a same-origin
   owner browser session. Send `{"fees":[{"provider":"claude","login":"user@example.com","monthly":"12.50","currency":"USD","renewal":"2032-01-15"}]}`.
   All fields are strings. An empty amount or date clears it. The currency is a three-letter

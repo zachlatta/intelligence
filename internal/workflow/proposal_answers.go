@@ -262,7 +262,7 @@ Quoted proposal context (JSON):
 	if agentMode(o.Provider) == "" {
 		return bad("the workflow provider %q has no unattended mode for answering questions", o.Provider)
 	}
-	login, err := plans.BrokerLogin(ctx, tx, location.Host, o.Provider)
+	login, err := plans.BrokerLogin(ctx, tx, location.Host, o.Provider, o.Model)
 	if err != nil {
 		return err
 	}
