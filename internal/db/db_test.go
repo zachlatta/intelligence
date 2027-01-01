@@ -194,6 +194,7 @@ func twoAccounts(t *testing.T, d dbtest.DB) (roles *db.AccountRoles, ann, bob *p
 			`INSERT INTO workspaces (host, id, name, kind, status, directory) SELECT $1, 'w', 'W', 'directory', 'done', '/w' WHERE $2::bigint > 0`,
 			`INSERT INTO usage_accounts (provider, account, first_seen, last_seen) SELECT 'claude', $1 || '@example.com', now(), now() WHERE $2::bigint > 0`,
 			`INSERT INTO usage_sources (host, provider, account, ok, observed_at, received_at) SELECT $1, 'claude', $1 || '@example.com', true, now(), now() WHERE $2::bigint > 0`,
+			`INSERT INTO credentials (kind, name, account_id, token_hash, expires_at) VALUES ('sql', $1, $2, sha256(convert_to($1, 'UTF8')), now() + interval '1 day')`,
 		} {
 			if _, err := d.Owner.Exec(ctx, q, host, id); err != nil {
 				t.Fatalf("%s: %v", q, err)
@@ -226,16 +227,16 @@ func TestAnAccountReadsOnlyItsOwnRows(t *testing.T) {
 	d := dbtest.New(t)
 	_, ann, bob := twoAccounts(t, d)
 	for q, want := range map[string]string{
-		"SELECT username FROM accounts":               "ann",
-		"SELECT host FROM host_keys":                  "ann-host",
-		"SELECT name FROM hosts":                      "ann-host",
-		"SELECT name FROM host_status":                "ann-host",
-		"SELECT host FROM workspaces":                 "ann-host",
-		"SELECT host FROM workspace_status":           "ann-host",
-		"SELECT account FROM usage_accounts":          "ann-host@example.com",
-		"SELECT host FROM usage_sources":              "ann-host",
-		"SELECT current_account_id()::text":           "1",
-		"SELECT count(*)::text FROM host_enrollments": "0",
+		"SELECT username FROM accounts":      "ann",
+		"SELECT host FROM host_keys":         "ann-host",
+		"SELECT name FROM hosts":             "ann-host",
+		"SELECT name FROM host_status":       "ann-host",
+		"SELECT host FROM workspaces":        "ann-host",
+		"SELECT host FROM workspace_status":  "ann-host",
+		"SELECT account FROM usage_accounts": "ann-host@example.com",
+		"SELECT host FROM usage_sources":     "ann-host",
+		"SELECT current_account_id()::text":  "1",
+		"SELECT name FROM credentials":       "ann-host",
 	} {
 		if got := strings1(t, ann, q); len(got) != 1 || got[0] != want {
 			t.Errorf("ann: %s = %v, want [%s]", q, got, want)

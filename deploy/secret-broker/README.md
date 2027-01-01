@@ -47,9 +47,12 @@ then the trigger `bridge_secret_events` copies each row over, and such a broker 
 
 ## Before its role may write more
 
-At its start the broker compares its role's rights with the columns it knows, and stops when there is one more. So before a
-migration gives `intelligence_secret_broker` another column or table to write, add it to `secretBrokerWrites` and deploy the
-broker from `main`. It reports that it checks by column as `role_by_column` in `secret_broker_status.capabilities`:
+At its start the broker compares its role's rights with the columns it knows, and stops when there is one more. Every right to
+write is given by column (`TestANewColumnIsNotTheSecretBrokersToWrite`), so a migration may add a column to any table but
+`secret_events`, which goes. Never
+give the role a whole table to write: the next column of that table would stop the broker. Before a migration gives
+`intelligence_secret_broker` another column to write, add it to `secretBrokerWrites` and deploy the broker from `main`. It
+reports that it checks by column as `role_by_column` in `secret_broker_status.capabilities`:
 
 `SELECT version, seen_at, 'role_by_column' = ANY (capabilities) FROM secret_broker_status`
 

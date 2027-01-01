@@ -1239,7 +1239,7 @@ func TestRunPageSaysAndLogsWhyItFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.Background()) //nolint:errcheck
-	if _, err := tx.Exec(t.Context(), "LOCK TABLE workflow_run_secrets IN ACCESS EXCLUSIVE MODE"); err != nil {
+	if _, err := tx.Exec(t.Context(), "LOCK TABLE run_secrets IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
 	answered := make(chan *httptest.ResponseRecorder, 1)
@@ -1256,7 +1256,7 @@ func TestRunPageSaysAndLogsWhyItFailed(t *testing.T) {
 			t.Fatal("the page never waited on the lock")
 		}
 		if _, err := d.Owner.Exec(t.Context(), `SELECT pg_cancel_backend(pid) FROM pg_locks WHERE NOT granted
-			AND relation = 'workflow_run_secrets'::regclass
+			AND relation = 'run_secrets'::regclass
 			AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`); err != nil {
 			t.Fatal(err)
 		}

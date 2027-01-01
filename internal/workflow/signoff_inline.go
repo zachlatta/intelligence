@@ -137,8 +137,8 @@ func (s SignoffAsk) HasExplicitSecrets() bool {
 // short passwords while keeping blank approval one tap; inferred slots on other asks do not set
 // elsewhere.
 func signoffSecretsTx(ctx context.Context, tx pgx.Tx, runID string, askEventID int64) (own []SignoffSecret, elsewhere bool, err error) {
-	rows, err := tx.Query(ctx, `SELECT id::text, name, purpose, username, multiline, inferred, coalesce(ask_event_id, 0) = $2
-		FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position, id`, runID, askEventID)
+	rows, err := tx.Query(ctx, `SELECT id::text, name, note, username, multiline, inferred, coalesce(ask_event_id, 0) = $2
+		FROM run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position, id`, runID, askEventID)
 	if err != nil {
 		return nil, false, err
 	}

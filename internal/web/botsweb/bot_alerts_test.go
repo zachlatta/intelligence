@@ -419,9 +419,9 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 	if r := call(t, anon(h), http.MethodPost, "/api/bots/"+b.ID+"/alert-keys/"+key.ID+"/revoke", `{}`, sameOriginFetch, bobCookie); r.Code != http.StatusNotFound {
 		t.Fatalf("bob revoke alert key on ann's bot = %d %s, want 404", r.Code, r.Body)
 	}
-	bobSQL := call(t, anon(h), http.MethodPost, "/api/sql", `{"query":"SELECT count(*) FROM bot_alert_key_status"}`, sameOriginFetch, bobCookie)
+	bobSQL := call(t, anon(h), http.MethodPost, "/api/sql", `{"query":"SELECT count(*) FROM credentials WHERE kind = 'bot_alert'"}`, sameOriginFetch, bobCookie)
 	if bobSQL.Code != http.StatusOK || !strings.Contains(bobSQL.Body.String(), `[0]`) {
-		t.Fatalf("bob SQL bot_alert_key_status = %d %s", bobSQL.Code, bobSQL.Body)
+		t.Fatalf("bob reads alert keys with SQL = %d %s", bobSQL.Code, bobSQL.Body)
 	}
 
 	// 10. Expired, revoked, unknown, missing, and other key types ALL get the EXACT same 401 status,
@@ -532,7 +532,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 
 	// 12. Verify raw key never appears in database tables/views.
 	for _, q := range []string{
-		`SELECT count(*) FROM bot_alert_keys WHERE key_hash LIKE '%' || $1 || '%' OR key_prefix = $1 OR device_name LIKE '%' || $1 || '%'`,
+		`SELECT count(*) FROM credentials c WHERE c::text LIKE '%' || $1 || '%' OR c.token_hash = convert_to($1, 'UTF8')`,
 		`SELECT count(*) FROM notices n WHERE to_jsonb(n)::text LIKE '%' || $1 || '%'`,
 	} {
 		var leaks int

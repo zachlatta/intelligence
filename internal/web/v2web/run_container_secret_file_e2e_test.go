@@ -44,8 +44,8 @@ func storeFixtureSecret(t *testing.T, d dbtest.DB, runID string, account int64, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_secrets (id, run_id, account_id, source, name, status, ciphertext, stored_by, stored_at, expires_at)
-		VALUES ($1, $2, $3, 'launch', $4, 'stored', $5, 'zach', now(), now() + interval '1 hour')`, id, runID, account, name, sealed); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO run_secrets (id, run_id, account_id, name, status, sealed, created_by, stored_at, expires_at)
+		VALUES ($1, $2, $3, $4, 'stored', $5, 'zach', now(), now() + interval '1 hour')`, id, runID, account, name, sealed); err != nil {
 		t.Fatal(err)
 	}
 }

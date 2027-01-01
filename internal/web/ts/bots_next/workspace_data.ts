@@ -240,8 +240,8 @@ FROM bots b WHERE b.id = ${sqlLiteral(botId)}::uuid AND b.deleted_at IS NOT NULL
 }
 
 export function alertKeysQuery(botId: string): string {
-  return `SELECT id::text, device_name, key_prefix, created_at, expires_at, last_used_at, revoked_at, active
-FROM bot_alert_key_status WHERE bot_id = ${sqlLiteral(botId)}::uuid
+  return `SELECT id::text, name, prefix, created_at, expires_at, last_used_at, revoked_at, revoked_at IS NULL AND expires_at > now() AS active
+FROM credentials WHERE kind = 'bot_alert' AND owner_id = ${sqlLiteral(botId)}::uuid
 ORDER BY active DESC, created_at DESC, id DESC LIMIT 100`;
 }
 

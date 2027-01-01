@@ -586,7 +586,7 @@ func TestBotUpdateGroupRejectBatchIsAudited(t *testing.T) {
 		t.Fatalf("reject-batch = %d %s", rec.Code, rec.Body)
 	}
 
-	session := needsValue[string](t, d, `SELECT id::text FROM sessions WHERE account_id = $1`, ts.acct.ID)
+	session := needsValue[string](t, d, `SELECT id::text FROM credentials WHERE kind = 'session' AND account_id = $1`, ts.acct.ID)
 	who := "browser|" + ts.acct.Username + "|" + session + "|Chrome on Mac|203.0.113.10|done"
 	for slug, want := range map[string]string{"fern": who, "maple": who, "clover": ""} {
 		got := needsValue[string](t, d, `SELECT coalesce(string_agg(concat_ws('|', actor_kind, actor_id, session_id, device, client_addr, result), ' and '), '')

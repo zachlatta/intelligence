@@ -4808,7 +4808,7 @@ def device(browser):
         print(f"DONE ONCE MORE: the scene of the slow server failed ({str(err).splitlines()[0]}), and during it {dropped_requests(began_with)}")
         control("lag", ms=0)
         control("up")
-        control("sql", q="UPDATE sessions SET expires_at = now() + interval '1 day'")
+        control("sql", q="UPDATE credentials SET expires_at = now() + interval '1 day' WHERE kind = 'session'")
         if app.row(words).count():  # what was written is sent all the same, and once
             expect(app.row(words)).to_have_attribute("data-kind", "message", timeout=30000)
             check(int(sql(f"SELECT count(*) FROM bot_messages WHERE body = '{words}'")[0][0]) == 1, "sent once, though requests were dropped")
@@ -4857,14 +4857,14 @@ def device(browser):
     expect(app.row("Written offline").locator("[data-out=waiting]")).to_be_visible()
 
     # signed out elsewhere: the chat goes, sign-in shows, nothing of the chats stays but the reader's own words
-    control("sql", q="UPDATE sessions SET expires_at = now() - interval '1 day'")
+    control("sql", q="CREATE TABLE signed_out AS SELECT * FROM credentials WHERE kind = 'session'; DELETE FROM credentials WHERE kind = 'session'")
     control("up")
     app.page.goto(base + f"{ROOT}/chief", wait_until="commit")
     app.page.wait_for_url(re.compile(r"/login\?next=%2Fbots%2Fchief$"), timeout=10000)
     check(not [k for k in local() if ":cache:" in k], f"left behind: {local()}")
     check(not app.page.evaluate("async () => (await (await caches.open('intelligence-shell-v1')).keys()).some(r => r.url.includes('has_copy'))"), "the chats are still said to be saved")
     check("Written offline" in drafts() and "another thought" in drafts(), f"the reader's words: {drafts()}")
-    control("sql", q="UPDATE sessions SET expires_at = now() + interval '1 day'")
+    control("sql", q="INSERT INTO credentials SELECT * FROM signed_out")
     app.page.goto(base + f"{ROOT}/chief")
     expect(app.row("Written offline")).to_have_attribute("data-kind", "message", timeout=10000)
     eventually(lambda: app.box.input_value() == "another thought", "the draft is back")

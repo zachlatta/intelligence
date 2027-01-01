@@ -73,7 +73,7 @@ func (p parkedAsk) state(t *testing.T) askState {
 	var s askState
 	if err := p.d.Owner.QueryRow(t.Context(), `SELECT status, note, ask_blocked_by,
 		(SELECT count(*) FROM workflow_model_waits w WHERE w.run_id = r.id AND w.resolved_at IS NULL),
-		(SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.status = 'pending' AND NOT s.inferred),
+		(SELECT count(*) FROM run_secrets s WHERE s.run_id = r.id AND s.status = 'pending' AND NOT s.inferred),
 		(SELECT count(*) FROM commands WHERE kind = 'send_message') FROM workflow_runs r WHERE r.id = $1`, p.run).
 		Scan(&s.Status, &s.Note, &s.BlockedBy, &s.Waits, &s.Secrets, &s.Messages); err != nil {
 		t.Fatal(err)

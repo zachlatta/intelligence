@@ -42,9 +42,8 @@ func TestSignInBackoffsAreReadOnlyByTheirAccount(t *testing.T) {
 	}
 }
 
-// Upgrading adds the empty table and leaves accounts and sessions as they are. The server from before
-// it signs people in beside it: these are its own statements.
-func TestSignInBackoffsAreAddedBesideThePreviousServer(t *testing.T) {
+// Upgrading adds the empty table and leaves accounts as they are.
+func TestSignInBackoffsAreAddedBesideAccounts(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	exec := func(sql string, args ...any) {
@@ -55,29 +54,16 @@ func TestSignInBackoffsAreAddedBesideThePreviousServer(t *testing.T) {
 	}
 	stored := func() (out string) {
 		t.Helper()
-		if err := d.Owner.QueryRow(ctx, `SELECT (SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM accounts a)::text || (SELECT jsonb_agg(to_jsonb(s) ORDER BY token_hash) FROM sessions s)::text`).Scan(&out); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(a) ORDER BY id)::text FROM accounts a`).Scan(&out); err != nil {
 			t.Fatal(err)
 		}
 		return out
-	}
-	signIn := func(token string) {
-		t.Helper()
-		var id int64
-		var role, hash, session string
-		if err := d.Owner.QueryRow(ctx, "SELECT id, role_name, password_hash FROM accounts WHERE username = $1", "ann").Scan(&id, &role, &hash); err != nil {
-			t.Fatal(err)
-		}
-		if err := d.Owner.QueryRow(ctx, `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, user_agent, created_from_path, kind, client_ip)
-			VALUES ($1, $2, now(), now() + interval '30 days', now(), '', '/login', 'browser', '192.0.2.1') RETURNING id::text`, token, id).Scan(&session); err != nil {
-			t.Fatal(err)
-		}
 	}
 	exec(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
 	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, signInBackoffsMigration)); err != nil {
 		t.Fatalf("previous schema: %v", err)
 	}
 	exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', 'ann_reader')`)
-	signIn("before")
 	before := stored()
 	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
 		t.Fatalf("upgrade: %v", err)
@@ -85,7 +71,6 @@ func TestSignInBackoffsAreAddedBesideThePreviousServer(t *testing.T) {
 	if got := stored(); got != before {
 		t.Errorf("the upgrade changed %s\nto %s", before, got)
 	}
-	signIn("after")
 	exec(`INSERT INTO sign_in_backoffs (subject, account_id, failures, last_failed_at, retry_at) VALUES ('account:1', 1, 1, now(), now())`)
 	exec(`DELETE FROM accounts WHERE id = 1`)
 	var left int

@@ -112,7 +112,7 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 
 	// Verify last_used_at was updated.
 	var lastUsed *time.Time
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT last_used_at FROM bot_alert_keys WHERE id = $1`, key.ID).Scan(&lastUsed); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT last_used_at FROM credentials WHERE id = $1`, key.ID).Scan(&lastUsed); err != nil {
 		t.Fatal(err)
 	}
 	if lastUsed == nil || !lastUsed.Equal(now) {

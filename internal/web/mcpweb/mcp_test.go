@@ -18,7 +18,7 @@ func TestMCPProposalTokenIdentityAndApprovalBoundary(t *testing.T) {
 	sendReport(t, h, wfReport())
 	tokenID, token := mintMCP(t, h)
 	created := time.Date(2026, time.November, 1, 12, 30, 0, 0, time.UTC)
-	if _, err := d.Owner.Exec(t.Context(), "UPDATE mcp_tokens SET created_at=$2 WHERE id=$1", tokenID, created); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), "UPDATE credentials SET created_at=$2 WHERE id=$1", tokenID, created); err != nil {
 		t.Fatal(err)
 	}
 	_, otherToken := mintMCP(t, h)
@@ -365,7 +365,7 @@ func TestMCPTokenIsolationAndRevocation(t *testing.T) {
 		t.Fatal("revoked token works")
 	}
 	id, token = mintMCP(t, h)
-	if _, err := d.Owner.Exec(t.Context(), "UPDATE mcp_tokens SET expires_at = now() - interval '1 second' WHERE id::text=$1", id); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), "UPDATE credentials SET expires_at = now() - interval '1 second' WHERE id::text=$1", id); err != nil {
 		t.Fatal(err)
 	}
 	if r := call(t, anon(h), "POST", "/mcp", `{}`, map[string]string{"Authorization": "Bearer " + token}); r.Code != 401 {

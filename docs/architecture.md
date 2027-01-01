@@ -166,6 +166,12 @@ largest tables is not, nor is anything the check cannot judge. Add a mark, on a 
 branch adds. The tables it takes for large are a list of seven in that file (`largeTables`): add one
 when another table grows to where work on every row takes seconds.
 
+A release that moves a table's rows to another leaves the old table for a release or more, frozen, to look back
+at. It renames it to `old_<name>` and says in a comment on it where the rows are. So a query by the old name fails,
+and `/api/sql` answers it with that comment as the hint. No hint names an `old_` table: its rows grow old. Nothing
+reads or writes one: `TestNothingUsesAFrozenTable` has the list. (The tables that settings, audit and notices
+replaced kept their names.)
+
 A migration that makes or drops a table, a view, a table's column, a function or a trigger also says by how
 much it changes the number of each, on a line of its own: `-- schema-growth: tables +1, columns +9, views -2
 (why nothing that exists fits)`, all on one line. Leave out what does not change. The reason is needed when
@@ -288,16 +294,27 @@ The hierarchy is hosts > workspaces > agents:
 - `plan_fees` (what the owner says each subscription costs a month, its currency and renewal date),
   with the views `plan_subscriptions` (the logins the Plans summary counts) and `plan_hour_value`
   (each login's gateway use in the last full hour at API prices): Plans summary, below.
-- `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
-  of each cookie's token, plus non-secret `id` UUID and `client_ip` for audit trails and session
-  revocation via `DELETE /api/sessions/{id}`), `host_keys` (each host's account and a hash of its key),
-  `sql_read_tokens` (narrow read-only SQL tokens `isql_` accepted only on `/api/sql`, executing
-  through the account's own read-only Postgres role with RLS enforced and writes refused: name,
-  prefix, SHA-256 hash, creation, expiry, last-used and revocation times; the view
-  `sql_read_token_status` omits the hash and adds `active`; managed on **Account -> Read-only SQL
-  tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`, and all revoked by a
-  password change) and
-  `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
+- `accounts` (username, argon2id password hash, its role) and `host_keys` (each host's account and a hash of
+  its key). An account reads only its own.
+- `credentials`: what people, programs, bots and hosts sign in with, one row each. `kind` says which: every
+  check of a token names it, since the hash of any kind of token is in the same `token_hash`
+  (`TestEachKindOfTokenOpensOnlyItsOwnDoor`). `name`, `prefix` (the token's start), `created_at`, `expires_at`,
+  `last_used_at`, `revoked_at` and `revoke_reason` mean the same for all; `state` keeps what one kind alone has. A
+  trigger refuses to bring back one that ended, to move its end later and to give it to another account, owner
+  or host. An owner that is deleted ends its keys.
+  - `session`: a signed-in browser. `state` has its `user_agent`, `path` (where it signed in) and `ip`. Signing
+    out deletes it, `DELETE /api/sessions/{id}` another.
+  - `mcp`: an MCP token (MCP server, below).
+  - `sql`: a narrow read-only SQL token `isql_`, accepted only on `/api/sql`, which runs the query through the
+    account's own read-only role. Managed on **Account -> Read-only SQL tokens** via `POST /api/sql-tokens` and
+    `POST /api/sql-tokens/{id}/revoke`. A password change revokes them all.
+  - `workflow`: an API key `iwfk_` of the workflow `owner_id`. `bot_alert`: a device's alert key `ibak_` of the bot
+    `owner_id`, named after the device. Each alert accepted with one is a row of `notices` whose `dedupe_key` is
+    `device:<key id>:<the device's id>`, which makes a repeat safe and counts for the key's rate limit.
+  - `enrollment`: a host waiting for its code to be entered. It has no account until then.
+  - `host_pdw`: a PDW token minted for a host (Subscription broker, below). `token_hash` is of the key that the host
+    holds, `sealed` the token itself, as ciphertext under `INTELLIGENCE_SECRETS_KEY`. `state` has PDW's `token_id`,
+    `syncs`, `synced_at`, and when and why not it was revoked in PDW (`remote_revoked_at`, `remote_error`).
 - `sign_in_backoffs`: failed sign-ins per client address, per account and per address on one account
   (`failures`, `last_failed_at`), until when the next attempt is refused (`retry_at`), the turns of
   addresses waiting for an account (`turn_at`, `next_turn_at`) and when it last signed in from each
@@ -403,9 +420,7 @@ The hierarchy is hosts > workspaces > agents:
   refused. `workflow_schedule_periods` has each stretch a schedule spent paused, waiting for approval,
   active or ended, and the view `workflow_schedule_slots` every slot of the last 30 days with what
   came of it and why it did not run. Workflow schedules, below.
-- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below; `builtin`: `repository_setup` for the built-in Set up a repository workflow, else empty), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
-  for API-triggered workflows: name, prefix, SHA-256 hash, creation, last-used and revocation
-  times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
+- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below; `builtin`: `repository_setup` for the built-in Set up a repository workflow, else empty), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_runs` (including `api_key_id`, `idempotency_key` and
   `idempotency_hash` for API-triggered runs) and
   `workflow_run_events` (what happened in each run, in order, including `api_key_id` when an API key
   acted and `standing_input_id` when a standing input produced an `input` event), `workflow_standing_inputs`
@@ -414,12 +429,11 @@ The hierarchy is hosts > workspaces > agents:
   adding `workflow_name`, `effective_status` and `active`), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
   declarations on run proposals, never values; exposed by `workflow_proposal_status`), `workflow_run_reply_threads` (the email thread a run started from
   another run's proposal replies in), `run_handovers` and `run_handover_chunks` (the work of a run on its way off a burst devbox, as a
-  sealed git bundle), `workflow_run_secrets` (temporary secrets for a run, either requested
-  on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
-  `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
-  when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
-  with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing; each time an agent fetched
-  one is in `audit`, `run.secret_fetched`: which, from which host, when; Temporary secrets, below), with the view
+  sealed git bundle), `run_secrets` (temporary secrets for a run, either requested
+  on the ask `ask_event_id` or, with none, attached at launch or sent as more input: name, `note` (what it is for), username,
+  status, who stored each (`created_by`) and when, when it expires or was wiped and why, and its value only as AES-256-GCM
+  ciphertext (`sealed`) under `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing; each time an agent
+  fetched one is in `audit`, `run.secret_fetched`: which, from which host, when; Temporary secrets, below), with the view
   `workflow_run_step_visits` (each time a run was on a step, from its moves): Workflows, below.
 - `workflow_fixed_actions` (each CI retry that a bot had made by a run with no agent: the request, who
   asked and by what authority, its times, receipt and outcome): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
@@ -447,11 +461,7 @@ The hierarchy is hosts > workspaces > agents:
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer), `bot_owner_post_joins` (the bots that wait for the same answer) and `bot_run_outcomes` (the ended runs a bot was told of, that it started for something the owner asked): Bots, The main chat, below;
   `bot_run_wakes` (each ask, stall, used-up token cap and end that the runs a bot owns woke it for, once): Bots, Runs wake their bot, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
-  start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
-  keys bound to one bot and one named device, with expiry, SHA-256 hash only, `last_used_at` and
-  `revoked_at`, exposed without hashes by `bot_alert_key_status`; each alert accepted with one is a row of
-  `notices` whose `dedupe_key` is `device:<key id>:<the device's id>`, which makes a repeat safe and counts for the
-  key's rate limit), `bot_reads` (each bot's read cursor: the newest
+  start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies for the owner past that cursor — turns with an owner message, posted routine
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
@@ -581,11 +591,9 @@ The hierarchy is hosts > workspaces > agents:
   `NOTIFY broker_login_refreshed` with its id, so the gateway drops its cached access token) and
   `devbox_credential_leases` (each
   host's lease of a broker login: slot, the Claude and Codex login it starts on, end, syncs,
-  revocation),
+  revocation) and
   `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
-  read-only PDW access) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
-  its end and idle timeout, syncs, last use, why and when it was revoked here and in PDW, the token
-  only as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`, and the host's own key only as a hash): Subscription broker, below.
+  read-only PDW access, each with a `credentials` row of kind `host_pdw`): Subscription broker, below.
 - Run credentials and the agent API gateway (V2; only the run-credential routes below write
   them, and nothing in V1 calls those):
   `shell_sessions` (each `intelligence shell`: its host, repository, image, start and end; ending one
@@ -792,7 +800,7 @@ make the next ones wait (`internal/accounts/sign_in.go`, table `sign_in_backoffs
   (`tailscale serve`) sets to the caller's own; a second proxy between them would have to pass that
   on as the last entry, or all callers would count as one. A public IPv6 address counts as its /64.
 
-The `sessions` table exposes `user_agent` and `created_from_path` through read-only SQL. The path
+A session's `credentials` row exposes `state.user_agent` and `state.path` through read-only SQL. The path
 records the page the browser was trying to reach when it signed in or created an account. It keeps
 record UUIDs and replaces other route parameters with placeholders. Query strings and fragments
 are discarded. Direct sign-ins record `/login`, and password changes record `/account`. Both fields
@@ -846,7 +854,7 @@ read-only SQL role and makes changes by calling these JSON APIs from the browser
   tool for credentials. Changing the account password revokes all its MCP tokens too (and its read-only SQL tokens); signing out
   one browser leaves integrations running.
 - Read credential IDs, creation and expiry through SQL:
-  `SELECT id, created_at, expires_at FROM mcp_tokens ORDER BY created_at DESC`.
+  `SELECT id, created_at, expires_at FROM credentials WHERE kind = 'mcp' ORDER BY created_at DESC`.
 
 Read tools (annotated read-only):
 

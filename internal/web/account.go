@@ -93,7 +93,7 @@ type accountMCPToken struct {
 }
 
 const accountMCPTokensSQL = `SELECT id, created_at, expires_at, expires_at > now() AS active
-	FROM mcp_tokens ORDER BY created_at DESC, id`
+	FROM credentials WHERE kind = 'mcp' ORDER BY created_at DESC, id`
 
 // accountClientToken is one of the account's live client gateway tokens (client_gateway_tokens),
 // never its token.
@@ -124,8 +124,8 @@ type accountSQLToken struct {
 	Expires          time.Time
 }
 
-const accountSQLTokensSQL = `SELECT id::text, name, token_prefix, created_at, last_used_at, expires_at
-	FROM sql_read_token_status WHERE active ORDER BY created_at DESC, id`
+const accountSQLTokensSQL = `SELECT id::text, name, prefix, created_at, last_used_at, expires_at
+	FROM credentials WHERE kind = 'sql' AND revoked_at IS NULL AND expires_at > now() ORDER BY created_at DESC, id`
 
 type accountPushSub struct {
 	ID           string

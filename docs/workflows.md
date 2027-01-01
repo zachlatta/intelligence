@@ -545,7 +545,7 @@ or a run's sign-off inline in the chat:
   escaped and quoted. Approving or replying takes every requested value,
   or an explicit **Answer without them** (`withoutSecrets=1`), which dismisses them and tells the
   orchestrator. A field added because the ask mentions a password is optional. The decision
-  transaction stores secrets encrypted in `workflow_run_secrets` after the authentication and
+  transaction stores secrets encrypted in `run_secrets` after the authentication and
   version checks. A secret repeated in the note is refused. Bots checks each secret and note
   against the account password hash, including a check with surrounding whitespace trimmed.
   External MCP panels refuse any secret or note containing the password entered for the decision.
@@ -2354,14 +2354,13 @@ with Show/Hide) above **Approve run**, alongside **+ Add secret** for ad-hoc lau
 manual start forms (`/workflows` New task composer and `/workflows/{id}` Run modal) also offer
 **+ Add secret**. Approving (`POST /api/workflow-proposals/{id}/approve`) or starting directly
 (`POST /api/workflow-runs`, browser-session only, `Cache-Control: no-store`) with `secrets` seals
-each supplied value atomically into `workflow_run_secrets` with `source = 'launch'` and
-`ask_event_id = NULL` (emitting `secret_stored`), refuses any value ≥ 6 characters that also appears
-in `input`, `summary` or secret metadata, and records unfilled declared slots as `source = 'launch'`,
-`status = 'dismissed'`. When the orchestrator starts, only `OrchestratorPrompt` (never the project
+each supplied value atomically into `run_secrets` with no `ask_event_id` (emitting `secret_stored`),
+refuses any value ≥ 6 characters that also appears in `input`, `summary` or secret metadata, and
+records unfilled declared slots as `status = 'dismissed'`, also with no `ask_event_id`. When the orchestrator starts, only `OrchestratorPrompt` (never the project
 finder's `ProjectPrompt`) receives fetch commands for stored launch secrets and a fallback note for
 skipped, deleted or expired ones. Fetching an unfilled launch slot returns 409 prompting
 `intelligence workflow ask --secret`; if the orchestrator later asks for the same name and Zach
-fills it, the new `source = 'ask'` row resolves cleanly. Launch secrets are never inherited by
+fills it, the new row of that ask resolves cleanly. Launch secrets are never inherited by
 retries (`RetryRun`) or `--after` dependent runs.
 
 **In-run asks.** When the orchestrator asks with `--secret`, the ask shows a password field for each
@@ -2387,7 +2386,7 @@ in its inline card using a signed-in Bots session or the account password in an 
 - Storing (`POST /api/workflow-runs/{id}/secrets`) seals every value with AES-256-GCM under
   `INTELLIGENCE_SECRETS_KEY` (a fresh nonce each; the additional data is the secret's id, run and
   account, so a ciphertext moved to another row does not open), keeps only that ciphertext in
-  `workflow_run_secrets`, and resumes the orchestrator, in one transaction: all of them or none.
+  `run_secrets`, and resumes the orchestrator, in one transaction: all of them or none.
   A value also pasted into the note is refused (values under 6 characters, such as a PIN, are not
   looked for: they would match ordinary text).
 - The orchestrator's message names each secret and the commands that fetch it, never the value,

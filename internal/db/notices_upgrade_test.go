@@ -32,7 +32,7 @@ INSERT INTO notification_events (id, account_id, kind, conversation_id, conversa
 	(16, 1, 'bot_alert', 'bot-00000000-0000-4000-8000-00000000000b', 'Chief', 'Chief: box: Power', 'out', '/', '', '[]', 'urgent', '', 0, NULL, NULL, NULL, NULL, NULL, false, '2024-01-03 10:00Z'),
 	(17, 2, 'host_alert', 'host-silent-host-2', 'host-2', 'T', 'b', '/bots', '', '[]', 'normal', '', 0, NULL, NULL, NULL, NULL, NULL, false, now());
 INSERT INTO bot_alert_keys (id, account_id, bot_id, device_name, key_prefix, key_hash, created_at, expires_at)
-	VALUES ('00000000-0000-4000-8000-0000000000c1', 1, '00000000-0000-4000-8000-00000000000b', 'box', 'p', 'h', now(), now() + interval '1 day');
+	VALUES ('00000000-0000-4000-8000-0000000000c1', 1, '00000000-0000-4000-8000-00000000000b', 'box', 'p', repeat('a', 64), now(), now() + interval '1 day');
 INSERT INTO bot_alert_deliveries (account_id, key_id, bot_id, idempotency_key, notification_event_id, urgency, title, body, created_at) VALUES
 	(1, '00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-00000000000b', 'a:b%_1', 16, 'urgent', 'Power', 'out', '2024-01-03 10:00Z'),
 	(1, '00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-00000000000b', 'lost', NULL, 'normal', 'T', 'b', '2024-01-03 11:00Z');

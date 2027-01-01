@@ -69,15 +69,15 @@ func TestSessions(t *testing.T) {
 	if got, err := s.Session(ctx, tok); err != nil || got.ID != a.ID || got.Username != "ann" {
 		t.Fatalf("session reads %+v %v", got, err)
 	}
-	var stored string
-	d.Owner.QueryRow(ctx, "SELECT token_hash FROM sessions").Scan(&stored)
-	if stored == tok || stored == "" {
+	var stored []byte
+	d.Owner.QueryRow(ctx, "SELECT token_hash FROM credentials WHERE kind = 'session'").Scan(&stored)
+	if string(stored) == tok || len(stored) == 0 {
 		t.Errorf("the token itself is stored")
 	}
 	if _, err := s.Session(ctx, "nope"); !errors.Is(err, accounts.ErrNoSession) {
 		t.Errorf("unknown token: %v", err)
 	}
-	if _, err := d.Owner.Exec(ctx, "UPDATE sessions SET expires_at = now() - interval '1 second'"); err != nil {
+	if _, err := d.Owner.Exec(ctx, "UPDATE credentials SET expires_at = now() - interval '1 second'"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Session(ctx, tok); !errors.Is(err, accounts.ErrNoSession) {
@@ -210,7 +210,7 @@ func TestAnExpiredCodeCannotBeClaimed(t *testing.T) {
 	s, d := store(t)
 	ann, _ := s.Create(ctx, "ann", goodPassword)
 	e, _ := s.Enroll(ctx, "host-1")
-	d.Owner.Exec(ctx, "UPDATE host_enrollments SET expires_at = now() - interval '1 second'")
+	d.Owner.Exec(ctx, "UPDATE credentials SET expires_at = now() - interval '1 second'")
 	if _, err := s.Claim(ctx, ann, e.Code); !errors.Is(err, accounts.ErrNoSuchCode) {
 		t.Errorf("claim an expired code: %v", err)
 	}

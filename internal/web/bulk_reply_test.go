@@ -158,7 +158,7 @@ func TestBulkReplyLeavesSignoffAndSecretAsksToTheirPages(t *testing.T) {
 		}
 	}
 	var pending int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, secret).Scan(&pending); err != nil || pending != 1 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending'`, secret).Scan(&pending); err != nil || pending != 1 {
 		t.Fatalf("pending secrets = %d %v", pending, err)
 	}
 }

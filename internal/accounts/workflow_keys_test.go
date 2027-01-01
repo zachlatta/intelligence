@@ -2,6 +2,7 @@ package accounts_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"strings"
 	"testing"
@@ -64,19 +65,19 @@ func TestWorkflowAPIKeysLifecycle(t *testing.T) {
 	}
 
 	// Raw key is never stored; hash is stored; RLS isolates accounts.
-	var storedHash string
-	if err := d.Owner.QueryRow(ctx, `SELECT key_hash FROM workflow_api_keys WHERE id = $1`, k.ID).Scan(&storedHash); err != nil {
+	var storedHash []byte
+	if err := d.Owner.QueryRow(ctx, `SELECT token_hash FROM credentials WHERE id = $1`, k.ID).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
-	if storedHash == k.Key || len(storedHash) != 64 {
-		t.Fatalf("expected 64-hex sha256 hash, got %q", storedHash)
+	if len(storedHash) != sha256.Size {
+		t.Fatalf("expected a SHA-256 hash, got %d bytes", len(storedHash))
 	}
 	bobPool, err := store.Reader(ctx, bob)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var bobCount int
-	if err := bobPool.QueryRow(ctx, `SELECT count(*) FROM workflow_api_keys`).Scan(&bobCount); err != nil {
+	if err := bobPool.QueryRow(ctx, `SELECT count(*) FROM credentials WHERE kind = 'workflow'`).Scan(&bobCount); err != nil {
 		t.Fatal(err)
 	}
 	if bobCount != 0 {
@@ -93,7 +94,7 @@ func TestWorkflowAPIKeysLifecycle(t *testing.T) {
 		t.Fatalf("unexpected auth: %+v", auth)
 	}
 	var lastUsed *time.Time
-	if err := d.Owner.QueryRow(ctx, `SELECT last_used_at FROM workflow_api_keys WHERE id = $1`, k.ID).Scan(&lastUsed); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT last_used_at FROM credentials WHERE id = $1`, k.ID).Scan(&lastUsed); err != nil {
 		t.Fatal(err)
 	}
 	if lastUsed == nil || !lastUsed.Equal(now) {
@@ -109,7 +110,7 @@ func TestWorkflowAPIKeysLifecycle(t *testing.T) {
 		if _, err := store.AuthenticateWorkflowAPIKey(ctx, k.Key); err != nil {
 			t.Fatalf("auth at +%s: %v", step.after, err)
 		}
-		if err := d.Owner.QueryRow(ctx, `SELECT last_used_at FROM workflow_api_keys WHERE id = $1`, k.ID).Scan(&lastUsed); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT last_used_at FROM credentials WHERE id = $1`, k.ID).Scan(&lastUsed); err != nil {
 			t.Fatal(err)
 		}
 		if lastUsed == nil || !lastUsed.Equal(step.want) {

@@ -52,7 +52,7 @@ type Actor struct {
 	Kind       string
 	ID         string
 	AgentID    string // the name the agent using a token gave itself (internal/caller)
-	SessionID  string // non-secret sessions.id UUID for browser sessions
+	SessionID  string // non-secret credentials.id UUID of a browser session
 	Device     string // plain-English browser/device description (e.g. "Chrome on Mac")
 	ClientAddr string // normalized client IP address
 	MCPTokenID string

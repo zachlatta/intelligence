@@ -48,7 +48,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
  FROM workflow_run_events e
  LEFT JOIN workflow_run_input_deliveries o ON o.event_id=e.id AND o.via='original'
  LEFT JOIN commands c0 ON c0.id=o.command_id
- LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
+ LEFT JOIN credentials k ON k.id=e.api_key_id
  WHERE e.run_id=$1 AND (o.event_id IS NOT NULL OR (e.kind='input' AND EXISTS (SELECT 1 FROM workflow_runs r
    WHERE r.id=e.run_id AND r.continued_run_id IS NOT NULL AND (r.resume_event_id IS NULL OR e.id<r.resume_event_id))))
  AND NOT EXISTS (
@@ -256,7 +256,7 @@ func (e *Engine) queuedInputs(ctx context.Context, tx pgx.Tx, r run, lost []inpu
 		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''),
 		coalesce(e.agent_token_id::text, ''), `+inputCaller+`
 		FROM workflow_run_events e
-		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
+		LEFT JOIN credentials k ON k.id=e.api_key_id
 		WHERE e.run_id=$1 AND (e.kind='input' OR $4::jsonb ? e.id::text) AND e.id <> ALL($5::bigint[])
 		  AND NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d LEFT JOIN commands c ON c.id=d.command_id
 		    WHERE d.event_id=e.id AND ($2 OR d.command_id IS NULL OR c.status='succeeded'

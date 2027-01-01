@@ -83,7 +83,8 @@ func TestSecretBrokerRoleWritesOnlyItsTables(t *testing.T) {
 		`UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'manual'`,
 		`UPDATE workflow_runs SET status = 'failed'`,
 		`SELECT input FROM workflow_runs`,
-		`SELECT count(*) FROM workflow_run_secrets`,
+		`SELECT count(*) FROM run_secrets`,
+		`SELECT count(*) FROM credentials`,
 		`SELECT count(*) FROM broker_provider_logins`,
 		`INSERT INTO hosts (name, last_seen) VALUES ('evil', now())`,
 	}
@@ -141,6 +142,7 @@ func TestCheckSecretBrokerRoleReadsEachColumn(t *testing.T) {
 		{"UPDATE (revoked_at)", "secret_grants", "it can change secret_grants.revoked_at"},
 		{"UPDATE (detail)", "secret_events", "it can change secret_events.detail"},
 		{"DELETE", "secret_events", "it can delete from secret_events"},
+		{"INSERT (kind)", "credentials", "it can insert credentials.kind"},
 		{"INSERT (account_id)", "run_credentials", "it can insert run_credentials.account_id"},
 		{"UPDATE (status)", "secret_approval_status", "it can change secret_approval_status.status"},
 	} {
@@ -165,6 +167,26 @@ func TestCheckSecretBrokerRoleReadsEachColumn(t *testing.T) {
 	exec("GRANT UPDATE (expires_at) ON issued_credentials TO intelligence_secret_broker")
 	if err := db.CheckSecretBrokerRole(ctx, b); err == nil || !strings.Contains(err.Error(), "it can change issued_credentials.expires_at") {
 		t.Errorf("a role that can make an issued credential last longer: %v", err)
+	}
+}
+
+// Every right to write is given by column. So a column that a migration adds to any table is not the role's to write, and the running broker starts again.
+func TestANewColumnIsNotTheSecretBrokersToWrite(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	b := brokerPool(t, d)
+	tables := query[string](t, d.Owner, `SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')
+		AND has_any_column_privilege('intelligence_secret_broker', oid, 'INSERT, UPDATE') AND relname <> 'secret_events' ORDER BY 1`) // that one goes, and gets no column
+	if len(tables) < 6 {
+		t.Fatalf("the broker writes only %v", tables)
+	}
+	for _, name := range tables {
+		if _, err := d.Owner.Exec(ctx, "ALTER TABLE "+name+" ADD COLUMN later text"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CheckSecretBrokerRole(ctx, b); err != nil {
+			t.Errorf("after a column was added to %s: %v", name, err)
+		}
 	}
 }
 

@@ -439,7 +439,7 @@ func TestBotsPanelCredentials(t *testing.T) {
 	t.Parallel()
 	for _, change := range []string{
 		"UPDATE accounts SET password_changed_at=clock_timestamp()+interval '1 second' WHERE id=$1",
-		"UPDATE sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE account_id=$1",
+		"UPDATE credentials SET expires_at=clock_timestamp()-interval '1 second' WHERE kind='session' AND account_id=$1",
 	} {
 		s := waitingCardServer(t)
 		id := s.Card(t, "run", "short", "").ID

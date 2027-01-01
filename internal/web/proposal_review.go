@@ -662,7 +662,7 @@ func (p *proposalView) setBotEffects(data []byte) error {
 func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
 	rows, err := v.pool.Query(ctx, `SELECT p.id::text,coalesce(p.workflow_id::text,''),coalesce(p.bot_id::text,''),p.bot_slug,p.bot_name,p.summary,p.operation,p.proposer,p.proposed_by,p.run_id,p.effective_status,
  p.withdraw_reason,coalesce(p.reject_reason,''),coalesce(p.replaces_id::text,''),p.created_at,p.expires_at,p.decided_at,p.undone_at,p.before_state,p.proposed_state,p.after_state,p.undo_state,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
+ (SELECT t.created_at FROM credentials t WHERE t.kind = 'mcp' AND 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
  p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
  coalesce(reviewer.name,''), review.due_at, coalesce(route.pass_reason,''),
  p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),p.pre_approval,`+proposalAdviceSQL+`
@@ -894,7 +894,7 @@ func readProposalListViews(ctx context.Context, v viewer, wid string) ([]proposa
 	rows, err := v.pool.Query(ctx, `SELECT p.id::text,coalesce(p.workflow_id::text,''),p.bot_slug,p.bot_name,
  p.summary,p.operation,p.proposer,p.proposed_by,p.run_id,p.effective_status,
  p.created_at,p.expires_at,p.decided_at,p.undone_at,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,
+ (SELECT t.created_at FROM credentials t WHERE t.kind = 'mcp' AND 'mcp:' || t.id::text = p.proposer) AS token_created_at,
  coalesce(p.started_run_id::text,''),
  CASE WHEN p.operation = 'channel_post' THEN '#' || coalesce(p.proposed_state->>'channel', '')
       WHEN jsonb_typeof(p.before_state) = 'object' THEN coalesce(p.before_state->>'name', '')

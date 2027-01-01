@@ -182,7 +182,7 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 		JOIN workflow_runs r ON r.id = listed.run_id AND r.account_id=d.account_id
 		JOIN workflows w ON w.id = r.workflow_id
 		LEFT JOIN LATERAL (SELECT * FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'cancel' ORDER BY e.id DESC LIMIT 1) c ON true
-		LEFT JOIN workflow_api_keys k ON k.id = c.api_key_id
+		LEFT JOIN credentials k ON k.id = c.api_key_id
 		LEFT JOIN agent_approval_tokens t ON t.id = c.agent_token_id
 		LEFT JOIN bots b ON b.id = t.bot_id
 		ORDER BY dropped DESC, r.finished_at DESC NULLS LAST, r.id`, account, day)

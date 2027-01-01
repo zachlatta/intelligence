@@ -509,9 +509,9 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 				t.Errorf("events = %s", ev)
 			}
 			var stored, refused int
-			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE status='stored' AND ciphertext IS NOT NULL),
+			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE status='stored' AND sealed IS NOT NULL),
  (SELECT count(*) FROM audit WHERE action='request.password_try' AND run_id=$1 AND result='refused')
- FROM workflow_run_secrets WHERE run_id=$1`, runID).Scan(&stored, &refused); err != nil || stored != 2 || refused != 1 {
+ FROM run_secrets WHERE run_id=$1`, runID).Scan(&stored, &refused); err != nil || stored != 2 || refused != 1 {
 				t.Fatalf("stored=%d refused=%d err=%v", stored, refused, err)
 			}
 			for i, want := range []string{slotToken, slotPEM} {
@@ -1250,7 +1250,7 @@ func TestBotsLiveReviewBrowser(t *testing.T) {
 				case "password", "reply", "refused", "reply_clear", "reply_spaces":
 					first = s.Card(t, "signoff", "short", "")
 					if mode == "password" || mode == "reply" {
-						webtest.Exec(t, s.DB, `INSERT INTO workflow_run_secrets (account_id,run_id,ask_event_id,name)
+						webtest.Exec(t, s.DB, `INSERT INTO run_secrets (account_id,run_id,ask_event_id,name)
 						SELECT account_id,run_id,id,'Garden portal' FROM workflow_run_events WHERE run_id=$1 AND kind='ask'`, first.ID)
 					}
 				case "removed":

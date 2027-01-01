@@ -238,16 +238,16 @@ func (s *Store) ChangePassword(ctx context.Context, id int64, current, next stri
 		if _, err := tx.Exec(ctx, "UPDATE accounts SET password_hash = $2, password_changed_at = $3 WHERE id = $1", id, newHash, now); err != nil {
 			return err
 		}
-		mcpTag, err := tx.Exec(ctx, "DELETE FROM mcp_tokens WHERE account_id = $1", id)
+		mcpTag, err := tx.Exec(ctx, "DELETE FROM credentials WHERE account_id = $1 AND kind = 'mcp'", id)
 		if err != nil {
 			return err
 		}
-		sessTag, err := tx.Exec(ctx, "DELETE FROM sessions WHERE account_id = $1", id)
+		sessTag, err := tx.Exec(ctx, "DELETE FROM credentials WHERE account_id = $1 AND kind = 'session'", id)
 		if err != nil {
 			return err
 		}
-		sqlTag, err := tx.Exec(ctx, `UPDATE sql_read_tokens SET revoked_at = $2
-			WHERE account_id = $1 AND revoked_at IS NULL AND expires_at > $2`, id, now)
+		sqlTag, err := tx.Exec(ctx, `UPDATE credentials SET revoked_at = $2
+			WHERE account_id = $1 AND kind = 'sql' AND revoked_at IS NULL AND expires_at > $2`, id, now)
 		if err != nil {
 			return err
 		}
@@ -283,10 +283,15 @@ func randomToken() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func sha(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
+// tokenHash is what credentials keeps of a token. Every kind of token is in that one table, so each check of one
+// says which kind it takes: without it, a token would open another kind's door.
+func tokenHash(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
 }
+
+// sha is the same hash in hex, as host_keys and an enrollment's secret keep it.
+func sha(s string) string { return hex.EncodeToString(tokenHash(s)) }
 
 type SessionMetadata struct {
 	UserAgent       string
@@ -294,17 +299,8 @@ type SessionMetadata struct {
 	ClientIP        string
 }
 
-// sessionKindBrowser is the only session kind Intelligence starts. The sessions.kind column
-// also allows 'embed', from the retired cookie sign-in inside MCP App frames; such rows are never
-// accepted and expire on their own.
-const sessionKindBrowser = "browser"
-
 // StartSession signs a browser in as a: the token goes in its cookie.
 func (s *Store) StartSession(ctx context.Context, a Account, meta SessionMetadata) (token string, expires time.Time, err error) {
-	return s.startSession(ctx, a, meta, sessionKindBrowser)
-}
-
-func (s *Store) startSession(ctx context.Context, a Account, meta SessionMetadata, kind string) (token string, expires time.Time, err error) {
 	token, now := randomToken(), s.Now()
 	expires = now.Add(SessionLife)
 	ua := meta.UserAgent[:min(len(meta.UserAgent), 1024)]
@@ -312,9 +308,9 @@ func (s *Store) startSession(ctx context.Context, a Account, meta SessionMetadat
 	clientIP := strings.TrimSpace(meta.ClientIP)
 	err = pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
 		var sessionID string
-		if err := tx.QueryRow(ctx, `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, user_agent, created_from_path, kind, client_ip)
-			VALUES ($1, $2, $3, $4, $3, $5, $6, $7, $8) RETURNING id::text`,
-			sha(token), a.ID, now, expires, ua, meta.CreatedFromPath, kind, clientIP).Scan(&sessionID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO credentials (kind, token_hash, account_id, created_at, expires_at, last_used_at, state)
+			VALUES ('session', $1, $2, $3, $4, $3, jsonb_build_object('user_agent', $5::text, 'path', $6::text, 'ip', $7::text)) RETURNING id::text`,
+			tokenHash(token), a.ID, now, expires, ua, meta.CreatedFromPath, clientIP).Scan(&sessionID); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -346,20 +342,17 @@ type BrowserSession struct {
 }
 
 func (s *Store) Session(ctx context.Context, token string) (BrowserSession, error) {
-	return s.session(ctx, token, sessionKindBrowser)
-}
-
-func (s *Store) session(ctx context.Context, token, kind string) (BrowserSession, error) {
 	if token == "" {
 		return BrowserSession{}, ErrNoSession
 	}
 	var session BrowserSession
-	// last_seen_at is kept to the minute, so most requests write nothing
+	// last_used_at is kept to the minute, so most requests write nothing
 	err := s.p.QueryRow(ctx, `WITH seen AS (
-			UPDATE sessions SET last_seen_at = $2 WHERE token_hash = $1 AND kind = $3 AND expires_at > $2 AND last_seen_at < $2 - interval '1 minute')
-		SELECT a.id, a.username, a.role_name, s.id::text, s.user_agent, s.client_ip, s.expires_at, s.created_from_path
-		FROM sessions s JOIN accounts a ON a.id = s.account_id
-		WHERE s.token_hash = $1 AND s.kind = $3 AND s.expires_at > $2`, sha(token), s.Now(), kind).
+			UPDATE credentials SET last_used_at = $2
+			WHERE token_hash = $1 AND kind = 'session' AND revoked_at IS NULL AND expires_at > $2 AND last_used_at < $2 - interval '1 minute')
+		SELECT a.id, a.username, a.role_name, s.id::text, s.state->>'user_agent', s.state->>'ip', s.expires_at, s.state->>'path'
+		FROM credentials s JOIN accounts a ON a.id = s.account_id
+		WHERE s.token_hash = $1 AND s.kind = 'session' AND s.revoked_at IS NULL AND s.expires_at > $2`, tokenHash(token), s.Now()).
 		Scan(&session.ID, &session.Username, &session.Role, &session.SessionID, &session.UserAgent, &session.ClientIP, &session.ExpiresAt, &session.CreatedFromPath)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return BrowserSession{}, ErrNoSession
@@ -377,9 +370,9 @@ func (s *Store) EndSession(ctx context.Context, token string) error {
 			ua        string
 			clientIP  string
 		)
-		err := tx.QueryRow(ctx, `DELETE FROM sessions s USING accounts a
-			WHERE s.token_hash = $1 AND a.id = s.account_id
-			RETURNING s.id::text, s.account_id, a.username, s.user_agent, s.client_ip`, sha(token)).
+		err := tx.QueryRow(ctx, `DELETE FROM credentials s USING accounts a
+			WHERE s.token_hash = $1 AND s.kind = 'session' AND a.id = s.account_id
+			RETURNING s.id::text, s.account_id, a.username, s.state->>'user_agent', s.state->>'ip'`, tokenHash(token)).
 			Scan(&sessionID, &accountID, &username, &ua, &clientIP)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -411,7 +404,7 @@ func (s *Store) EndSession(ctx context.Context, token string) error {
 			}
 		}
 		_, err = audit.PruneTx(ctx, tx, "server_cleanup.prune_sessions", map[string]any{"reason": "expired"},
-			map[string]string{"sessions": `DELETE FROM sessions WHERE expires_at < $1 RETURNING account_id`}, now)
+			map[string]string{"sessions": `DELETE FROM credentials WHERE kind = 'session' AND revoked_at IS NULL AND expires_at < $1 RETURNING account_id`}, now)
 		return err
 	})
 }
@@ -424,7 +417,7 @@ func (s *Store) RevokeSession(ctx context.Context, accountID int64, sessionID st
 	now := s.Now()
 	return pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
 		var ua string
-		err := tx.QueryRow(ctx, `DELETE FROM sessions WHERE account_id = $1 AND id = $2::uuid RETURNING user_agent`, accountID, sessionID).Scan(&ua)
+		err := tx.QueryRow(ctx, `DELETE FROM credentials WHERE account_id = $1 AND id = $2::uuid AND kind = 'session' RETURNING state->>'user_agent'`, accountID, sessionID).Scan(&ua)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNoSuchSession
 		}
@@ -492,11 +485,11 @@ func (s *Store) Enroll(ctx context.Context, host string) (Enrollment, error) {
 	now := s.Now()
 	e := Enrollment{Host: host, Code: newCode(), Secret: randomToken(), ExpiresAt: now.Add(EnrollmentLife)}
 	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "DELETE FROM host_enrollments WHERE expires_at < $1", now); err != nil {
+		if _, err := tx.Exec(ctx, "DELETE FROM credentials WHERE kind = 'enrollment' AND revoked_at IS NULL AND expires_at < $1", now); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `INSERT INTO host_enrollments (host, code_hash, secret_hash, created_at, expires_at)
-			VALUES ($1, $2, $3, $4, $5) RETURNING id`, host, sha(e.Code), sha(e.Secret), now, e.ExpiresAt).Scan(&e.ID)
+		return tx.QueryRow(ctx, `INSERT INTO credentials (kind, host, token_hash, state, created_at, expires_at)
+			VALUES ('enrollment', $1, $2, jsonb_build_object('secret', $3::text), $4, $5) RETURNING id`, host, tokenHash(e.Code), sha(e.Secret), now, e.ExpiresAt).Scan(&e.ID)
 	})
 	return e, err
 }
@@ -508,8 +501,9 @@ func (s *Store) Claim(ctx context.Context, a Account, code string) (string, erro
 	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
 		var id string
 		var claimedBy *int64
-		err := tx.QueryRow(ctx, `SELECT id, host, account_id FROM host_enrollments WHERE code_hash = $1 AND expires_at > $2 FOR UPDATE`,
-			sha(normalizeCode(code)), s.Now()).Scan(&id, &host, &claimedBy)
+		err := tx.QueryRow(ctx, `SELECT id, host, account_id FROM credentials
+			WHERE token_hash = $1 AND kind = 'enrollment' AND revoked_at IS NULL AND expires_at > $2 FOR UPDATE`,
+			tokenHash(normalizeCode(code)), s.Now()).Scan(&id, &host, &claimedBy)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && claimedBy != nil && *claimedBy != a.ID) {
 			return ErrNoSuchCode
 		}
@@ -524,7 +518,7 @@ func (s *Store) Claim(ctx context.Context, a Account, code string) (string, erro
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "UPDATE host_enrollments SET account_id = $2, claimed_at = $3 WHERE id = $1", id, a.ID, s.Now()); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE credentials SET account_id = $2, state = state || jsonb_build_object('claimed_at', $3::timestamptz) WHERE id = $1", id, a.ID, s.Now()); err != nil {
 			return err
 		}
 		if err := audit.RecordTx(ctx, tx, audit.Entry{
@@ -549,7 +543,8 @@ func (s *Store) Collect(ctx context.Context, id, secret string) (key, host strin
 	err = pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
 		var secretHash string
 		var account *int64
-		err := tx.QueryRow(ctx, `SELECT host, secret_hash, account_id FROM host_enrollments WHERE id::text = $1 AND expires_at > $2 FOR UPDATE`,
+		err := tx.QueryRow(ctx, `SELECT host, state->>'secret', account_id FROM credentials
+			WHERE id::text = $1 AND kind = 'enrollment' AND revoked_at IS NULL AND expires_at > $2 FOR UPDATE`,
 			id, s.Now()).Scan(&host, &secretHash, &account)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && subtle.ConstantTimeCompare([]byte(secretHash), []byte(sha(secret))) != 1) {
 			return ErrNoSuchEnrollment
@@ -575,7 +570,7 @@ func (s *Store) Collect(ctx context.Context, id, secret string) (key, host strin
 		if tag.RowsAffected() == 0 { // another account took the name since the claim
 			return ErrHostTaken
 		}
-		if _, err := tx.Exec(ctx, "DELETE FROM host_enrollments WHERE id = $1::uuid", id); err != nil {
+		if _, err := tx.Exec(ctx, "DELETE FROM credentials WHERE id = $1::uuid", id); err != nil {
 			return err
 		}
 		action := "host_key.create"
@@ -669,8 +664,8 @@ func (s *Store) RemoveHost(ctx context.Context, id int64, host string) error {
 			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, id, host, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $3, revoke_reason = 'policy'
-			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, id, host, now); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE credentials SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND kind = 'host_pdw' AND revoked_at IS NULL`, id, host, now); err != nil {
 			return err
 		}
 		if err := fleet.Forget(ctx, tx, host); err != nil {

@@ -100,7 +100,7 @@ func TestExistingSessionCookieUpgradesWithoutExtendingSession(t *testing.T) {
 	h, d := cmdServer(t)
 	c := h.(*testServer).cookie
 	expires := time.Now().Truncate(time.Second).Add(48 * time.Hour)
-	if _, err := d.Owner.Exec(t.Context(), "UPDATE sessions SET expires_at = $1, created_from_path = ''", expires); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), "UPDATE credentials SET expires_at = $1, state = state || '{\"path\": \"\"}' WHERE kind = 'session'", expires); err != nil {
 		t.Fatal(err)
 	}
 	res := call(t, anon(h), http.MethodGet, "/account", "", map[string]string{"Sec-Fetch-Site": "none"}, c)
@@ -115,7 +115,7 @@ func TestExistingSessionCookieUpgradesWithoutExtendingSession(t *testing.T) {
 		t.Fatal("upgrade should keep the original token and expiry")
 	}
 	var storedExpiry time.Time
-	if err := d.Owner.QueryRow(t.Context(), "SELECT expires_at FROM sessions").Scan(&storedExpiry); err != nil || !storedExpiry.Equal(expires) {
+	if err := d.Owner.QueryRow(t.Context(), "SELECT expires_at FROM credentials WHERE kind = 'session'").Scan(&storedExpiry); err != nil || !storedExpiry.Equal(expires) {
 		t.Fatalf("stored expiry after upgrade: %v, %v", storedExpiry, err)
 	}
 }
@@ -162,7 +162,7 @@ func TestSessionCreationMetadataIsReadableViaSQL(t *testing.T) {
 			t.Fatalf("%s %s: %d %s", req.method, req.path, res.Code, res.Body)
 		}
 		cookies = []*http.Cookie{cookieOf(t, res)}
-		res = call(t, h, http.MethodPost, "/api/sql", q("SELECT user_agent, created_from_path, expires_at - created_at = interval '30 days' AS fixed_life FROM sessions ORDER BY created_at DESC LIMIT 1"), sameOriginFetch, cookies...)
+		res = call(t, h, http.MethodPost, "/api/sql", q("SELECT state->>'user_agent', state->>'path', expires_at - created_at = interval '30 days' AS fixed_life FROM credentials WHERE kind = 'session' ORDER BY created_at DESC LIMIT 1"), sameOriginFetch, cookies...)
 		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"rows":[["`+ua+`","`+req.source+`",true]]`) {
 			t.Errorf("session metadata for %s: %d %s", req.path, res.Code, res.Body)
 		}

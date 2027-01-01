@@ -311,7 +311,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `POST /api/session` with `{"username", "password"}`: signs a browser in (204, with the session
   cookie); 401 for a wrong username or password, 429 with `Retry-After` after several failures
   ([Accounts and host keys](architecture.md#accounts-and-host-keys)). `DELETE /api/session` signs it out.
-  `DELETE /api/sessions/{id}` signs out any one browser of the account by its `sessions.id` (204;
+  `DELETE /api/sessions/{id}` signs out any one browser of the account by its `credentials.id` (204;
   404 for one the account does not have).
   Both sign-in and account creation accept an optional `next` local path for session diagnostics.
 - `PUT /api/account/password` with `{"current", "password"}`: changes the password, signs every
@@ -350,7 +350,7 @@ origin (another site's request is refused with 403), and those with a body must 
   read-only query, as the account's own role, so it reads only the account's rows. Returns `{"columns": [{"name", "type"}], "rows": [[...]], "rowCount",
   "truncated"}`, or 400 with `{"error", "hint"?}`: a query that names a column that is not there gets
   the columns of the tables and views it reads as `hint`, and one that names a table that is not
-  there the names most like it, so that the next query needs no look-up. At most 10000 rows; the
+  there where its rows went or the names most like it, so that the next query needs no look-up. At most 10000 rows; the
   query is stopped once it has more than its limit; 5 seconds per query. It takes a
   signed-in session or a host's key (`Authorization: Bearer`, as `intelligence sql` sends it),
   which reads as the key's account through the same role; a request with a key is never read as a

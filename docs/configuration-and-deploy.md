@@ -16,7 +16,7 @@ and voice-memo filters all keep working alongside it.
 - **Scoped keys.** Issue keys in the workflow editor's Trigger panel (`POST /api/workflows/{id}/api-keys`,
   requiring a normal browser session) and revoke them there (`DELETE /api/workflows/{id}/api-keys/{keyId}`).
   Each key (`iwfk_...`) has 256 bits of random entropy, is shown once at creation, and is stored only
-  as its SHA-256 hash in `workflow_api_keys` (account-isolated by RLS). Unchecking **Allow triggering
+  as its SHA-256 hash in `credentials` (kind `workflow`, account-isolated by RLS). Unchecking **Allow triggering
   via API** stops new starts and retries (`403`) while letting existing runs be monitored, streamed
   and controlled until their key is revoked. Revoking a key (`401`) or deleting the workflow (`403`)
   cuts off all access and immediately closes any active SSE stream.
@@ -31,7 +31,7 @@ and voice-memo filters all keep working alongside it.
 - **Why scoped read routes exist alongside `/api/sql`.** Intelligence's general read contract is
   account-scoped read-only SQL (`/api/sql`). A workflow API key is strictly narrower than an account:
   it may only touch runs and transcripts of its single workflow, never other workflows, hosts, or
-  account tables. All state still lives in `public` tables (`workflow_api_keys`, `workflow_runs`,
+  account tables. All state still lives in `public` tables (`credentials`, `workflow_runs`,
   `workflow_run_events`, `transcripts`, `transcript_entries`) and every `/api/workflow-api/*` read
   queries through the account's read-only Postgres role (RLS) plus an explicit `workflow_id` filter.
 - **Size limits.** Text fields (`input` and `text`) are capped at 1 MiB (`413`), request bodies with

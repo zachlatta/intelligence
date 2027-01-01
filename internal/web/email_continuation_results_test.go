@@ -294,7 +294,7 @@ func (c *continuation) decisionStands(status string) {
 	if err != nil || !target.NeedsOwner {
 		c.t.Fatalf("the question is not the owner's: %+v %v", target, err)
 	}
-	c.count(1, `SELECT count(*) FROM workflow_run_secrets WHERE run_id=$1 AND status='pending' AND NOT inferred`)
+	c.count(1, `SELECT count(*) FROM run_secrets WHERE run_id=$1 AND status='pending' AND NOT inferred`)
 	c.count(0, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id=$1`)
 }
 

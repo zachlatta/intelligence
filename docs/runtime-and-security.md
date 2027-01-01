@@ -113,7 +113,7 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   half its idle timeout (or TTL) has passed and revokes the old one in PDW five minutes later; when
   PDW cannot mint, the host keeps the one it holds, and one PDW refuses is replaced on the next sync.
   Teardown (with the leases) or leaving the broker ends the key at once, a just-replaced one too, and
-  the token in PDW within a minute. `host_pdw_tokens` has each token's id, end, last use and revoke.
+  the token in PDW within a minute. `credentials` (kind `host_pdw`) has each token's id, end, last use and revoke.
   This key cannot sign session uploads: with `DEVBOXES_PDW_INGEST_SECRET`, burst devboxes, and no
   other host, also get an upload-only key in the same sync, as `pdw-ingest.env`
   (`deploy/devbox/README.md`, Session uploads), and those uploads go to PDW directly.
@@ -229,7 +229,8 @@ the server three ways:
   (never a gateway token), `secret_*` tables and, once it is given that right, `secret.*` rows of `audit`, column by column: it can ask for an approval and
   mark one used, never decide one, and it cannot write `secret_grants` or `secret_catalog` at all.
   The broker refuses to start as any other role (`db.CheckSecretBrokerRole`: a superuser, a role
-  that can create roles or bypass row-level security, or one that can write any other table).
+  that can create roles or bypass row-level security, or one that can delete rows or write any other
+  column).
 - **Its own key.** `BROKER_SEALING_KEY` seals its upstream roots (`secret_broker_roots`, bound to
   account and name; `put-root` reads one on stdin). It refuses to start with
   `INTELLIGENCE_SECRETS_KEY` in its environment, so neither process holds the other's key.

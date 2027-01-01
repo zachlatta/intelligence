@@ -27,7 +27,7 @@ func TestCredentialAskCreatesPendingCredentialSlot(t *testing.T) {
 
 	var name, purpose, status string
 	err := d.Owner.QueryRow(context.Background(),
-		`SELECT name, purpose, status FROM workflow_run_secrets WHERE run_id = $1`, runID).
+		`SELECT name, note, status FROM run_secrets WHERE run_id = $1`, runID).
 		Scan(&name, &purpose, &status)
 	if err != nil {
 		t.Fatalf("expected a pending Credential secret slot, query failed: %v", err)
@@ -60,7 +60,7 @@ func TestCredentialAskCreatesPendingCredentialSlot(t *testing.T) {
 		t.Fatalf("plain reply with blank Credential slot = %d %s", rep.Code, rep.Body.String())
 	}
 	if err := d.Owner.QueryRow(context.Background(),
-		`SELECT status FROM workflow_run_secrets WHERE run_id = $1`, runID).Scan(&status); err != nil {
+		`SELECT status FROM run_secrets WHERE run_id = $1`, runID).Scan(&status); err != nil {
 		t.Fatal(err)
 	}
 	if status != "dismissed" {
@@ -160,7 +160,7 @@ func TestPlainReplyOrdinaryTextIsUntouched(t *testing.T) {
 
 	var secretCount int
 	if err := d.Owner.QueryRow(context.Background(),
-		`SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1`, runID).Scan(&secretCount); err != nil {
+		`SELECT count(*) FROM run_secrets WHERE run_id = $1`, runID).Scan(&secretCount); err != nil {
 		t.Fatal(err)
 	}
 	if secretCount != 0 {
@@ -183,7 +183,7 @@ func TestCredentialAskNoteHeuristicAndNoDuplicateWithExplicitSecret(t *testing.T
 	}
 	var count int
 	if err := d.Owner.QueryRow(context.Background(),
-		`SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND name = 'Credential' AND status = 'pending'`, runID).Scan(&count); err != nil {
+		`SELECT count(*) FROM run_secrets WHERE run_id = $1 AND name = 'Credential' AND status = 'pending'`, runID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 {
@@ -208,7 +208,7 @@ func TestCredentialAskNoteHeuristicAndNoDuplicateWithExplicitSecret(t *testing.T
 
 	// Only the explicit slot should be pending — no extra Credential slot added.
 	rows, err := d.Owner.Query(context.Background(),
-		`SELECT name FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position`, runID)
+		`SELECT name FROM run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position`, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,12 +253,12 @@ func TestPlainReplyWithSecretReusesPendingCredentialSlot(t *testing.T) {
 	// Reused the existing Credential row (still only 1 row, status='stored', not dismissed).
 	var total, stored int
 	if err := d.Owner.QueryRow(context.Background(),
-		`SELECT count(*), count(*) FILTER (WHERE status = 'stored' AND name = 'Credential') FROM workflow_run_secrets WHERE run_id = $1`, runID).
+		`SELECT count(*), count(*) FILTER (WHERE status = 'stored' AND name = 'Credential') FROM run_secrets WHERE run_id = $1`, runID).
 		Scan(&total, &stored); err != nil {
 		t.Fatal(err)
 	}
 	if total != 1 || stored != 1 {
-		t.Errorf("workflow_run_secrets total=%d stored=%d, want 1 and 1", total, stored)
+		t.Errorf("run_secrets total=%d stored=%d, want 1 and 1", total, stored)
 	}
 
 	// Fetch returns the exact token.
@@ -387,7 +387,7 @@ func TestInferredCredentialSlotDoesNotBlockBotSignoffApproval(t *testing.T) {
 
 			// The optional Credential slot is still present for the browser UI.
 			var pendingCount int
-			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND name = 'Credential' AND status = 'pending'`, runID).Scan(&pendingCount); err != nil {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND name = 'Credential' AND status = 'pending'`, runID).Scan(&pendingCount); err != nil {
 				t.Fatal(err)
 			}
 			if pendingCount != 1 {
@@ -401,7 +401,7 @@ func TestInferredCredentialSlotDoesNotBlockBotSignoffApproval(t *testing.T) {
 			}
 
 			// Unused guessed slot is cleanly dismissed with no bogus secrets_dismissed noise.
-			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, runID).Scan(&pendingCount); err != nil {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending'`, runID).Scan(&pendingCount); err != nil {
 				t.Fatal(err)
 			}
 			if pendingCount != 0 {
@@ -609,7 +609,7 @@ func TestAskAheadInferredCredentialSlotDoesNotEscalateOrBlockBot(t *testing.T) {
 			t.Fatalf("bot approve with carried inferred slot = %d %s, want 200", rec.Code, rec.Body.String())
 		}
 		var pending int
-		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, runID).Scan(&pending); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending'`, runID).Scan(&pending); err != nil {
 			t.Fatal(err)
 		}
 		if pending != 0 {
@@ -723,7 +723,7 @@ func TestAskAheadInferredCredentialSlotDoesNotEscalateOrBlockBot(t *testing.T) {
 		}
 		succeed(t, host, host.command(), `{}`)
 
-		rows, err := d.Owner.Query(t.Context(), `SELECT name FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position`, runID)
+		rows, err := d.Owner.Query(t.Context(), `SELECT name FROM run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position`, runID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -776,7 +776,7 @@ func TestAskAheadInferredCredentialSlotDoesNotEscalateOrBlockBot(t *testing.T) {
 		succeed(t, host, host.command(), `{}`)
 
 		var count int
-		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' AND NOT inferred`, runID).Scan(&count); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending' AND NOT inferred`, runID).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		if count != 1 {
@@ -861,7 +861,7 @@ func TestInferredCredentialSlotDoesNotBlockInlineSignoffPanel(t *testing.T) {
 				t.Fatalf("%s = %d %s, want decided=%s", tc.action, rec.Code, loc, tc.action)
 			}
 			var status string
-			if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM workflow_run_secrets WHERE id = $1`, ids[0]).Scan(&status); err != nil {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM run_secrets WHERE id = $1`, ids[0]).Scan(&status); err != nil {
 				t.Fatal(err)
 			}
 			if status != tc.wantStatus {
@@ -1027,7 +1027,7 @@ func TestInferredCredentialSlotAllowsBotSignoffApprovalWithHold(t *testing.T) {
 		if n := countRows(t, d, `SELECT count(*) FROM needs_you WHERE id = $1`, runID); n != 0 {
 			t.Errorf("held run in needs_you = %d, want 0", n)
 		}
-		if n := countRows(t, d, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, runID); n != 0 {
+		if n := countRows(t, d, `SELECT count(*) FROM run_secrets WHERE run_id = $1 AND status = 'pending'`, runID); n != 0 {
 			t.Errorf("pending secrets while held = %d, want 0", n)
 		}
 		if n := countRows(t, d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'secrets_dismissed'`, runID); n != 0 {

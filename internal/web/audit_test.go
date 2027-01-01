@@ -87,7 +87,7 @@ func TestAuditEndToEndHostRemovalTodayCase(t *testing.T) {
 
 	// Capture Alice's non-secret session UUID before removal.
 	var wantSessionID string
-	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM sessions WHERE account_id = $1`, aliceAcct.ID).Scan(&wantSessionID); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM credentials WHERE kind = 'session' AND account_id = $1`, aliceAcct.ID).Scan(&wantSessionID); err != nil {
 		t.Fatalf("lookup session id: %v", err)
 	}
 
@@ -350,7 +350,7 @@ func TestAuditLogNamesWhoActedInEveryTrail(t *testing.T) {
 	do("PUT", "/api/bots/"+bot+"/files", `{"path":"notes.md","content":"hello"}`, browser, 200)
 
 	var session string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM sessions WHERE account_id = $1`, ts.acct.ID).Scan(&session); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM credentials WHERE kind = 'session' AND account_id = $1`, ts.acct.ID).Scan(&session); err != nil {
 		t.Fatal(err)
 	}
 	who := "browser|" + ts.acct.Username + "|" + session + "|Chrome on Mac|203.0.113.10"
@@ -414,7 +414,7 @@ func TestAuditPoint3ActionsAndNoSecrets(t *testing.T) {
 		t.Fatalf("second sign-in: %d %s", rec2.Code, rec2.Body)
 	}
 	var secondSessID string
-	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM sessions WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, acct.ID).Scan(&secondSessID); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM credentials WHERE kind = 'session' AND account_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, acct.ID).Scan(&secondSessID); err != nil {
 		t.Fatal(err)
 	}
 	if rec := call(t, anon(h), http.MethodDelete, "/api/sessions/"+secondSessID, "", browserHeaders, cookies1...); rec.Code != http.StatusNoContent {
@@ -1286,8 +1286,8 @@ func TestRevokingASessionIsTheAccountsOwn(t *testing.T) {
 	bob := extraAccountFor(t, h, "bob")
 	session := func(account int64, hash string) (id string) {
 		t.Helper()
-		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, kind)
-			VALUES ($1, $2, now(), now() + interval '1 day', now(), 'browser') RETURNING id::text`, hash, account).Scan(&id); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO credentials (kind, token_hash, account_id, expires_at, last_used_at, state)
+			VALUES ('session', sha256(convert_to($1, 'UTF8')), $2, now() + interval '1 day', now(), '{"user_agent": "", "path": "", "ip": ""}') RETURNING id::text`, hash, account).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
@@ -1302,7 +1302,7 @@ func TestRevokingASessionIsTheAccountsOwn(t *testing.T) {
 		}
 	}
 	var left, refused int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM sessions WHERE id::text = ANY($1)),
+	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM credentials WHERE id::text = ANY($1)),
 		(SELECT count(*) FROM audit WHERE account_id = $2 AND action = 'session.revoke' AND result = 'refused')`, []string{other, bobs}, mine).Scan(&left, &refused); err != nil {
 		t.Fatal(err)
 	}
@@ -1373,7 +1373,7 @@ func TestAuditDevboxSpendLimits(t *testing.T) {
 	aliceCookies := up.Result().Cookies()
 
 	var wantSessionID string
-	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM sessions WHERE account_id = $1`, aliceAcct.ID).Scan(&wantSessionID); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM credentials WHERE kind = 'session' AND account_id = $1`, aliceAcct.ID).Scan(&wantSessionID); err != nil {
 		t.Fatalf("lookup session id: %v", err)
 	}
 

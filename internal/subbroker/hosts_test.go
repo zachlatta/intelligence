@@ -330,15 +330,15 @@ func TestLeaseHostPDWAccess(t *testing.T) {
 	}
 	token := func(host string) {
 		t.Helper()
-		if _, err := f.d.Owner.Exec(ctx, `INSERT INTO host_pdw_tokens (account_id, host, token_id, client_name, sealed, issued_at, expires_at, idle_timeout_s)
-			VALUES ($1, $2, $2 || '-tok', $2, '\x00', $3, $3::timestamptz + interval '1 day', 3600)`, f.acct, host, now); err != nil {
+		if _, err := f.d.Owner.Exec(ctx, `INSERT INTO credentials (kind, account_id, host, name, sealed, created_at, expires_at, idle_timeout)
+			VALUES ('host_pdw', $1, $2, $2, '\x00', $3, $3::timestamptz + interval '1 day', interval '1 hour')`, f.acct, host, now); err != nil {
 			t.Fatal(err)
 		}
 	}
 	reason := func(host string) string {
 		t.Helper()
 		var r string
-		if err := f.reader.QueryRow(ctx, `SELECT revoke_reason FROM host_pdw_tokens WHERE host = $1`, host).Scan(&r); err != nil {
+		if err := f.reader.QueryRow(ctx, `SELECT revoke_reason FROM credentials WHERE kind = 'host_pdw' AND host = $1`, host).Scan(&r); err != nil {
 			t.Fatal(err)
 		}
 		return r

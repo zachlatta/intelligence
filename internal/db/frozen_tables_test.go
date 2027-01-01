@@ -8,9 +8,9 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-// frozenTables are the tables that settings, audit, notices, images, the columns of hosts and containers took the place
-// of. They are there, as a copy to look back at, until a later release drops them. Those from images on are called
-// old_<name>, and nothing may use the name that they had either.
+// frozenTables are the tables that settings, audit, notices, images, the columns of hosts, containers, credentials and
+// run_secrets took the place of. They are there, as a copy to look back at, until a later release drops them. Those from images
+// on are called old_<name>, and nothing may use the name that they had either.
 var frozenTables = []string{
 	// settings
 	"bot_comms_settings", "devbox_allowed_work", "devbox_quote_defaults", "devbox_spend_limit_server", "devbox_spend_limits",
@@ -27,6 +27,9 @@ var frozenTables = []string{
 	"old_host_admission_overrides", "old_host_filesystems", "old_host_gpus", "old_host_probes", "old_host_provider_refusals",
 	// containers
 	"old_run_containers", "old_run_container_cleanups", "old_run_environment_tries", "old_saved_setup_builds", "old_saved_setup_build_minutes",
+	// credentials and run_secrets
+	"old_sessions", "old_mcp_tokens", "old_sql_read_tokens", "old_workflow_api_keys", "old_bot_alert_keys", "old_host_enrollments", "old_host_pdw_tokens",
+	"old_workflow_run_secrets",
 }
 
 // Nothing in the database reads, writes or points at a frozen table, and no comment sends anyone to one. Left out: what is a
@@ -40,7 +43,7 @@ func TestNothingUsesAFrozenTable(t *testing.T) {
 	}
 	names := slices.Clone(frozenTables)
 	for _, name := range frozenTables {
-		if was, ok := strings.CutPrefix(name, "old_"); ok {
+		if was, ok := strings.CutPrefix(name, "old_"); ok && was != "sessions" { // a word that comments use for other things
 			names = append(names, was)
 		}
 	}
