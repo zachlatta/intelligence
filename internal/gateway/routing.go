@@ -3,7 +3,6 @@ package gateway
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -240,9 +239,9 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 			held = c
 		}
 	}
-	// The headers of a bound session's login are as new as its last response, so they alone say
-	// whether it nears its end; only then are the logins compared.
-	if held != nil && held.headers.LimitPct == nil && !subbroker.HeaderQuota(key.Provider, held.headers.Headers, now).Spent() {
+	// Keep default affinity while the login's latest quota observations
+	// show room. Explicit limits always require a meter comparison.
+	if held != nil && held.headers.LimitPct == nil && !held.headers.Quota(key.Provider, now).Spent() {
 		return r.open(key, held)
 	}
 	if len(eligible) == 0 {
@@ -362,7 +361,7 @@ func (r *Router) open(key RouteKey, c *candidate) (Upstream, error) {
 // new sign-in, with an access token that does not end within loginMargin. Cooling ones are
 // included, to say when the soonest comes back.
 func (r *Router) candidates(ctx context.Context, account int64, provider string, now time.Time) ([]*candidate, error) {
-	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), coalesce(st.headers_at, st.last_seen_at),f.limit_pct
+	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), coalesce(st.headers_at, st.last_seen_at), st.quota_windows, f.limit_pct
 		FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
         LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
 		WHERE l.account_id = $1 AND l.provider = $2 AND l.enabled AND l.status <> 'needs_enroll' AND l.access_expires_at > $3
@@ -375,17 +374,14 @@ func (r *Router) candidates(ctx context.Context, account int64, provider string,
 	for rows.Next() {
 		c := &candidate{}
 		var cooling, seen *time.Time
-		var headers []byte
-		if err := rows.Scan(&c.id, &c.login, &c.sealed, &cooling, &headers, &seen, &c.headers.LimitPct); err != nil {
+		var headers, windows []byte
+		if err := rows.Scan(&c.id, &c.login, &c.sealed, &cooling, &headers, &seen, &windows, &c.headers.LimitPct); err != nil {
 			return nil, err
 		}
 		if cooling != nil {
 			c.cooling = *cooling
 		}
-		if seen != nil {
-			c.headers.SeenAt = *seen
-		}
-		_ = json.Unmarshal(headers, &c.headers.Headers) // quota headers are strings; anything else is ignored
+		c.headers.Read(headers, windows, seen)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -433,7 +429,7 @@ func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string
 		return false, err
 	}
 	var was *time.Time
-	err = r.DB.QueryRow(ctx, `UPDATE gateway_login_state st SET cooling_until = NULL, cooling_reason = '', last_headers = '{}'::jsonb, headers_at = NULL, updated_at = now()
+	err = r.DB.QueryRow(ctx, `UPDATE gateway_login_state st SET cooling_until = NULL, cooling_reason = '', last_headers = '{}'::jsonb, headers_at = NULL, quota_windows = '{}', updated_at = now()
 		FROM gateway_login_state old WHERE old.login_id = st.login_id AND st.login_id = $1::uuid AND st.account_id = $2
 		RETURNING old.cooling_until`, loginID, account).Scan(&was)
 	if errors.Is(err, pgx.ErrNoRows) {

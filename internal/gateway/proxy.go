@@ -496,7 +496,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 		Transport:     p.upstreamTransport(),
 		FlushInterval: -1, // flush every chunk: a stream reaches the client as it comes
 		ModifyResponse: func(resp *http.Response) error {
-			ttfb := int(p.now().Sub(start).Milliseconds())
+			rec.QuotaAt = p.now()
+			ttfb := int(rec.QuotaAt.Sub(start).Milliseconds())
 			rec.TTFB = &ttfb
 			rec.Status = resp.StatusCode
 			resp.Header.Del("Set-Cookie")

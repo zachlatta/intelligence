@@ -434,7 +434,7 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 		}
 		rows, err := tx.Query(ctx, `SELECT l.id::text, l.provider, l.login,
 				l.access_expires_at > $3 AND (st.cooling_until IS NULL OR st.cooling_until <= $3) AS ready,
-				coalesce(st.last_headers, '{}'::jsonb), coalesce(st.headers_at, st.last_seen_at),f.limit_pct
+				coalesce(st.last_headers, '{}'::jsonb), coalesce(st.headers_at, st.last_seen_at), st.quota_windows, f.limit_pct
 			FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
             LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
 			WHERE l.account_id = $1 AND l.status <> 'needs_enroll' AND l.enabled AND ($2::text[] IS NULL OR l.provider = ANY($2))
@@ -449,15 +449,12 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 		}
 		cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (cand, error) {
 			var c cand
-			var headers []byte
+			var headers, windows []byte
 			var seen *time.Time
-			if err := r.Scan(&c.id, &c.provider, &c.login, &c.ready, &headers, &seen, &c.headers.LimitPct); err != nil {
+			if err := r.Scan(&c.id, &c.provider, &c.login, &c.ready, &headers, &seen, &windows, &c.headers.LimitPct); err != nil {
 				return c, err
 			}
-			if seen != nil {
-				c.headers.SeenAt = *seen
-			}
-			_ = json.Unmarshal(headers, &c.headers.Headers) // quota headers are strings; anything else is ignored
+			c.headers.Read(headers, windows, seen)
 			return c, nil
 		})
 		if err != nil {
@@ -566,7 +563,7 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 
 func (b *Broker) leases(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) ([]Lease, error) {
 	rows, err := tx.Query(ctx, `SELECT d.id::text, d.provider, d.login, l.plan, coalesce(d.slot, 0), d.initially_active, d.expires_at,
-			l.access_expires_at, l.login_expires_at, f.limit_pct, st.last_headers, coalesce(st.headers_at,st.last_seen_at)
+			l.access_expires_at, l.login_expires_at, f.limit_pct, st.last_headers, coalesce(st.headers_at,st.last_seen_at), st.quota_windows
 		FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
         LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
         LEFT JOIN gateway_login_state st ON st.login_id=l.id
@@ -580,15 +577,12 @@ func (b *Broker) leases(ctx context.Context, tx pgx.Tx, account int64, host stri
 	limited := map[string]map[string]QuotaHeaders{}
 	ls, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Lease, error) {
 		var l Lease
-		var raw []byte
+		var raw, windows []byte
 		var seen *time.Time
 		h := QuotaHeaders{AllGroups: true}
-		err := r.Scan(&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Slot, &l.Active, &l.ExpiresAt, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt), &h.LimitPct, &raw, &seen)
+		err := r.Scan(&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Slot, &l.Active, &l.ExpiresAt, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt), &h.LimitPct, &raw, &seen, &windows)
 		if h.LimitPct != nil {
-			if seen != nil {
-				h.SeenAt = *seen
-			}
-			_ = json.Unmarshal(raw, &h.Headers)
+			h.Read(raw, windows, seen)
 			if limited[l.Provider] == nil {
 				limited[l.Provider] = map[string]QuotaHeaders{}
 			}

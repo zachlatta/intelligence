@@ -224,7 +224,7 @@ func TestPlanLimitReplayedHeader(t *testing.T) {
 	login := f.enrollClaude(t, "a@example.com", "access-a-0", f.clk.now().Add(time.Hour))
 	write := func(age time.Duration, headers string) {
 		t.Helper()
-		if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, login.ID, f.acct, 200, headers, f.clk.now().Add(-age)); err != nil {
+		if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, login.ID, f.acct, 200, headers, f.clk.now().Add(-age), f.clk.now().Add(-age), "{}"); err != nil {
 			t.Fatal(err)
 		}
 	}

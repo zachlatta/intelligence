@@ -754,6 +754,11 @@ func TestWebSocketAccountingBoundaries(t *testing.T) {
 	if len(recs) != 2 {
 		t.Fatalf("%d records %+v, want two responses", len(recs), recs)
 	}
+	for _, r := range recs {
+		if got := observedAt(r); !got.Equal(t0) {
+			t.Errorf("cached quota frame observed at %v, want %v", got, t0)
+		}
+	}
 	if r := recs[0]; r.ErrorType != "rate_limited" || !r.StartedAt.Equal(at(1)) || *r.Duration != 1000 || r.Quota["x-codex-primary-used-percent"] != "20" {
 		t.Errorf("first %+v, want the rate-limited response with the quota sent before it", r)
 	}

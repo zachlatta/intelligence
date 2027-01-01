@@ -1111,10 +1111,14 @@ each CLI behaves behind it.
   5 minutes (`ClaudeMeter`), and writes its `7d` and model-scoped weeks (`fable/7d`) the same way:
   a login the router sends nothing to, or one every run waits on, keeps a current week. A login
   whose token ended or was refused is refreshed by the broker and read once more. Claude's 5-hour
-  window stays in the headers. The `plan_windows` function includes it for explicitly
-  limited logins. The gateway records `headers_at` separately from `last_seen_at` so
-  a response without quota headers cannot make older usage look fresh. Rows are written
-  in batches every second; while the database is unreachable they wait in a spool file on local
+  window stays in gateway state. The `plan_windows` function includes it for explicitly
+  limited logins. In `gateway_login_state`, `last_seen_at` tracks completed responses and
+  `headers_at` dates the last raw quota headers. `quota_windows` keeps the latest usage,
+  reset and observation time independently for each five-hour and weekly window.
+  The observation time comes from the HTTP response headers or WebSocket quota frame.
+  A partial response leaves other windows alone, even when streams finish out of order
+  or records are replayed. Rows are written in batches every second. While the database
+  is unreachable they wait in a spool file on local
   disk (`-spool-dir`, bounded by `-spool-max-bytes`; past it, new records are dropped and logged)
   and are replayed once it is back, by this process or the next. A row the database refuses on
   replay (its account deleted meanwhile) is dropped. No token reaches a log, a row, an error or a

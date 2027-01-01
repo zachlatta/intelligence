@@ -1,11 +1,31 @@
--- schema-growth: columns +2, functions +1 (per-login ceiling and quota observation time are independent of fees and response timestamps; share the effective windows across readers)
+-- deploy: overlap (old writers omit quota_windows and its empty object default satisfies the object check)
+-- schema-growth: columns +3, functions +2 (per-login ceiling and quota observation time are independent of fees and response timestamps; share the effective windows across readers)
 ALTER TABLE plan_fees ADD COLUMN limit_pct smallint CHECK (limit_pct BETWEEN 0 AND 100);
 COMMENT ON COLUMN plan_fees.limit_pct IS
     'Maximum percent used in each applicable quota window. NULL keeps the default reserve. Zero pauses selection.';
 
-ALTER TABLE gateway_login_state ADD COLUMN headers_at timestamptz;
+ALTER TABLE gateway_login_state ADD COLUMN headers_at timestamptz,
+    ADD COLUMN quota_windows jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(quota_windows) = 'object');
+COMMENT ON COLUMN gateway_login_state.quota_windows IS
+    'Latest quota by window length, with percent used, reset (Unix seconds) and observation time.';
 COMMENT ON COLUMN gateway_login_state.headers_at IS
     'Observation time of last_headers. A response without headers advances only last_seen_at.';
+
+-- Before per-window observations, only Claude's five-hour value had no
+-- usage_readings row. Carry it forward on the first write, even when
+-- that response reports only the week or comes from an older spool.
+CREATE FUNCTION gateway_quota_windows(s gateway_login_state) RETURNS jsonb LANGUAGE sql STABLE AS $$
+ SELECT CASE WHEN s.quota_windows ? '5h' OR seen IS NULL OR fraction IS NULL
+                  OR fraction !~ '^[0-9]{1,4}([.][0-9]{1,16})?$'
+             THEN s.quota_windows
+             ELSE s.quota_windows || jsonb_build_object('5h', jsonb_build_object(
+                  'used', round(fraction::numeric*100,2), 'at', seen,
+                  'reset', CASE WHEN epoch ~ '^[0-9]{1,11}$' THEN epoch::bigint ELSE 0 END))
+        END
+ FROM (SELECT coalesce(s.headers_at,s.last_seen_at) AS seen,
+              btrim(s.last_headers->>'anthropic-ratelimit-unified-5h-utilization') AS fraction,
+              btrim(s.last_headers->>'anthropic-ratelimit-unified-5h-reset') AS epoch) h
+$$;
 
 -- Claude's five-hour meter is only in gateway headers. Fold it into
 -- explicitly limited plans without making default suggestions depend on
@@ -13,19 +33,15 @@ COMMENT ON COLUMN gateway_login_state.headers_at IS
 -- observations. SQL callers keep their own row-level permissions.
 CREATE FUNCTION plan_windows(owner_id bigint) RETURNS SETOF usage_current LANGUAGE sql STABLE AS $$
  WITH headers AS (
-    SELECT l.provider, l.login,
-           coalesce(s.headers_at,s.last_seen_at) AS seen,
-           btrim(s.last_headers->>'anthropic-ratelimit-unified-5h-utilization') AS fraction,
-           btrim(s.last_headers->>'anthropic-ratelimit-unified-5h-reset') AS epoch
+    SELECT l.provider, l.login, gateway_quota_windows(s)->'5h' AS reading
     FROM plan_fees f
     JOIN broker_provider_logins l USING (account_id,provider,login)
     JOIN gateway_login_state s ON s.login_id=l.id AND s.account_id=l.account_id
     WHERE f.account_id=owner_id AND f.limit_pct IS NOT NULL AND f.provider='claude'
  ), short AS (
-    SELECT provider,login,seen,
-           CASE WHEN fraction ~ '^[0-9]{1,4}([.][0-9]{1,16})?$'
-                THEN round(fraction::numeric*100,2)::double precision END AS used,
-           CASE WHEN epoch ~ '^[0-9]{1,11}$' AND epoch <> '0' THEN to_timestamp(epoch::double precision) END AS reset_at
+    SELECT provider,login,(reading->>'at')::timestamptz AS seen,
+           (reading->>'used')::double precision AS used,
+           to_timestamp(nullif(reading->>'reset','0')::double precision) AS reset_at
     FROM headers
  )
  SELECT DISTINCT ON (provider,account,window_id) w.*

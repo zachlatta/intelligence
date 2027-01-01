@@ -336,7 +336,7 @@ func (f *paceFixture) headers(t *testing.T, name string, ws ...window) {
 		h[pre+"reset"] = reset
 	}
 	b, _ := json.Marshal(h)
-	if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, f.id[name], f.acct, 200, b, f.clk.now()); err != nil {
+	if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, f.id[name], f.acct, 200, b, f.clk.now(), f.clk.now(), "{}"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1182,7 +1182,7 @@ func TestPlanLimitHeaderAge(t *testing.T) {
 	f.reading(t, "a", window{"7d", 30, time.Hour * 24}, f.clk.now())
 	f.wantPick(t, "one", "", "b", "newer meter")
 	f.clk.add(time.Minute)
-	if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, f.id["a"], f.acct, 200, "{}", f.clk.now()); err != nil {
+	if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, f.id["a"], f.acct, 200, "{}", f.clk.now(), f.clk.now(), "{}"); err != nil {
 		t.Fatal(err)
 	}
 	f.wantPick(t, "two", "", "b", "response without quota headers should not undo 30% meter")
