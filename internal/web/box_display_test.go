@@ -77,7 +77,7 @@ func TestBoxDisplay(t *testing.T) {
 
 func TestBoxDisplaySlowReader(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	client, host, _, _ := openBoxDisplay(t, ctx, "exec", `{"generation":1,"args":["cat","big"]}`)
 	// As in the host, keep reading input (and answering control frames) during output.
@@ -98,7 +98,8 @@ func TestBoxDisplaySlowReader(t *testing.T) {
 		}
 		_ = boxwire.Send(ctx, host, boxwire.Number(boxwire.Exit, 7))
 	}()
-	// Drain over more than two real heartbeat periods with TCP buffers full.
+	// At 250 kB/s a multi-megabyte TCP buffer can hide progress for an entire
+	// write deadline. Keep draining over eight real heartbeat periods.
 	start := time.Now()
 	for got := 0; ; {
 		p, err := boxwire.Receive(ctx, client, true)
@@ -115,7 +116,7 @@ func TestBoxDisplaySlowReader(t *testing.T) {
 			t.Fatalf("unexpected frame %d", p[1])
 		}
 		got += len(p) - 2
-		time.Sleep(time.Duration(got)*time.Second/(800<<10) - time.Since(start))
+		time.Sleep(time.Duration(got)*time.Second/250000 - time.Since(start))
 	}
 }
 

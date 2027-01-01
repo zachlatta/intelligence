@@ -101,12 +101,11 @@ func (a *app) display(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "display ended", http.StatusConflict)
 		return
 	}
-	conn, err := websocket.Accept(w, r, nil)
+	conn, err := boxwire.Accept(w, r)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
-	conn.SetReadLimit(boxwire.Max + 2)
 	if d.pair != nil {
 		select {
 		case d.pair <- conn:
