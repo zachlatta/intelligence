@@ -200,8 +200,8 @@ var (
 	missingRelation = regexp.MustCompile(`^relation "(?:public\.)?([^".]+)" does not exist$`)
 )
 
-// sqlHint is what a query that named a missing column or table could have named: the columns of the
-// public tables and views it reads, where the table's rows went, or the names most like the table's.
+// sqlHint is what a query that named a missing column or table, or a column that no query may read, could
+// have named: the columns of the public tables and views it reads, where the table's rows went, or the names most like the table's.
 // "" for any other error, or when nothing fits. Without it a caller asks for the columns, and then again.
 func sqlHint(ctx context.Context, p *pgxpool.Pool, query string, err error) string {
 	var pg *pgconn.PgError
@@ -222,13 +222,13 @@ func sqlHint(ctx context.Context, p *pgxpool.Pool, query string, err error) stri
 		return head + strings.Join(found, "\n")
 	}
 	switch pg.Code {
-	case "42703": // undefined_column
+	case "42703", "42501": // undefined_column, insufficient_privilege
 		var names []string
 		for _, n := range sqlNames.FindAllString(sqlNotNames.ReplaceAllString(query, " "), -1) {
 			names = append(names, strings.ToLower(n))
 		}
 		return lines("The tables and views it reads have these columns:\n", `SELECT c.relname || ': ' || string_agg(a.attname, ', ' ORDER BY a.attnum)
-			FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege(c.oid, a.attnum, 'SELECT')
 			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p') AND c.relname = ANY ($1)
 			GROUP BY c.relname ORDER BY array_position($1, c.relname::text) LIMIT $2`, names, maxHintRelations)
 	case "42P01": // undefined_table

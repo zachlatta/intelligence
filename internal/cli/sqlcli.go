@@ -261,13 +261,13 @@ func schemaSQL(filter string) string {
 		`WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'm', 'p')` + where + ` ORDER BY c.relname`
 }
 
-// describeSQL lists name's columns; name is relationNameRe's: no quote.
+// describeSQL lists name's columns that a query can read; name is relationNameRe's: no quote.
 func describeSQL(name string) string {
 	return `SELECT a.attname AS column, format_type(a.atttypid, a.atttypmod) AS type, NOT a.attnotnull AS nullable, ` +
 		`pg_get_expr(d.adbin, d.adrelid) AS default, col_description(a.attrelid, a.attnum) AS description ` +
 		`FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace ` +
 		`LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum ` +
-		`WHERE n.nspname = 'public' AND c.relname = '` + name + `' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`
+		`WHERE n.nspname = 'public' AND c.relname = '` + name + `' AND a.attnum > 0 AND NOT a.attisdropped AND has_column_privilege(c.oid, a.attnum, 'SELECT') ORDER BY a.attnum`
 }
 
 // serverError is the message in an error answer: {"error"} from /api/sql, {"message"} from the

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
@@ -250,6 +251,72 @@ func TestAnAccountReadsOnlyItsOwnRows(t *testing.T) {
 		if got := strings1(t, d.Readonly, q); len(got) != 0 {
 			t.Errorf("read-only role: %s = %v, want none", q, got)
 		}
+	}
+}
+
+// The hash of a password can be guessed from, so no query shows it, not even to its own account: every agent that may
+// read with SQL would have it. The rest of the row stays readable. Each start of the
+// server grants again, so look after a second one too.
+func TestNoQueryReadsAPasswordHash(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	_, ann, _ := twoAccounts(t, d)
+	for _, start := range []string{"first", "second"} {
+		for who, p := range map[string]*pgxpool.Pool{"ann": ann, "the read-only role": d.Readonly} {
+			for _, q := range []string{
+				"SELECT password_hash FROM accounts",
+				"SELECT * FROM accounts",
+				"SELECT to_jsonb(a) FROM accounts a",
+				"SELECT username FROM accounts WHERE password_hash LIKE '$argon2id$%'",
+				"SELECT username FROM accounts ORDER BY password_hash",
+			} {
+				_, err := p.Exec(ctx, q)
+				if pg := new(pgconn.PgError); !errors.As(err, &pg) || pg.Code != "42501" {
+					t.Errorf("%s start, %s: %s: %v, want permission denied", start, who, q, err)
+				}
+			}
+		}
+		if got := strings1(t, ann, "SELECT concat_ws(' ', id, username, role_name IS NOT NULL, created_at <= now(), password_changed_at <= now()) FROM accounts"); len(got) != 1 || got[0] != "1 ann t t t" {
+			t.Errorf("%s start: ann reads %v of ann's row", start, got)
+		}
+		if got := strings1(t, ann, "SELECT column_name::text FROM information_schema.columns WHERE table_name = 'accounts' ORDER BY ordinal_position"); strings.Join(got, " ") != "id username role_name created_at password_changed_at" {
+			t.Errorf("%s start: accounts has the columns %v for ann", start, got)
+		}
+		if err := db.CheckContract(ctx, d.Owner, d.Readonly); err != nil {
+			t.Errorf("%s start: %v", start, err)
+		}
+		if err := db.EnsureReadonlyRole(ctx, d.Owner, d.Role, d.Readonly.Config().ConnConfig.Password); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestContractFailsWhenAPasswordHashIsReadable(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	if _, err := d.Owner.Exec(ctx, "GRANT SELECT ON accounts TO "+d.Role); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err == nil || !strings.Contains(err.Error(), "can read accounts.password_hash") {
+		t.Fatalf("err = %v, want a failure naming the column", err)
+	}
+}
+
+// Only the columns named in the code are hidden: another of the same table that the role cannot read breaks the contract.
+func TestContractFailsForAnotherColumnTheReadonlyRoleCannotRead(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	if _, err := d.Owner.Exec(ctx, "ALTER TABLE accounts ADD COLUMN nickname text"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err == nil || !strings.Contains(err.Error(), "cannot read accounts") {
+		t.Fatalf("err = %v, want a failure naming the table", err)
+	}
+	if err := db.EnsureReadonlyRole(ctx, d.Owner, d.Role, d.Readonly.Config().ConnConfig.Password); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err != nil {
+		t.Fatalf("after the next start: %v", err)
 	}
 }
 
