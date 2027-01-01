@@ -303,14 +303,6 @@ func TestUsageViews(t *testing.T) {
 	if err := r.p.QueryRow(ctx, "SELECT count(*) FROM usage_pace WHERE account = 'linus@example.com'").Scan(&n); err != nil || n != 0 {
 		t.Errorf("elapsed window has pace: %d %v", n, err)
 	}
-	var logins, read int
-	var weeks float64
-	if err := r.p.QueryRow(ctx, "SELECT logins, logins_read, weeks_left FROM usage_totals WHERE provider = 'claude'").Scan(&logins, &read, &weeks); err != nil {
-		t.Fatal(err)
-	}
-	if logins != 3 || read != 1 || weeks != 0.7 {
-		t.Errorf("totals = %d logins, %d read, %v weeks", logins, read, weeks)
-	}
 	var peak float64
 	recordUsage(t, r, "host-1", claudeRead(now.Add(time.Minute), ada(true, week(35, now.Add(84*time.Hour)))))
 	if err := r.p.QueryRow(ctx, "SELECT peak_used_pct FROM usage_cycles WHERE account = 'ada@example.com' AND window_id = '7d'").Scan(&peak); err != nil || peak != 35 {

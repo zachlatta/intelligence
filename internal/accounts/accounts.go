@@ -650,7 +650,7 @@ func (s *Store) RemoveHost(ctx context.Context, id int64, host string) error {
 			(SELECT count(*) FROM agents WHERE host = $1),
 			(SELECT count(*) FROM workspaces WHERE host = $1),
 			(SELECT count(*) FROM commands WHERE host = $1),
-			(SELECT count(*) FROM schedules WHERE host = $1)`, host).
+			coalesce((SELECT jsonb_array_length(engine_schedules) FROM hosts WHERE name = $1), 0)`, host).
 			Scan(&transcripts, &transcriptEntries, &agents, &workspaces, &commands, &schedules); err != nil {
 			return err
 		}

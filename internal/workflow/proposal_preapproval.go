@@ -800,7 +800,7 @@ func (e *Engine) startProposedRunWithTokenTx(ctx context.Context, tx pgx.Tx, cur
 			return "", err
 		}
 	}
-	runCtx := withAgentLaunch(withOwnerBot(withProposal(WithInitialSummary(ctx, normalizeProposalSummary(p.summary)), p.id), p.ownerBotID, p.ownerBotSlug), cur.ID, p.input)
+	runCtx := withLaunchToken(withOwnerBot(withProposal(WithInitialSummary(ctx, normalizeProposalSummary(p.summary)), p.id), p.ownerBotID, p.ownerBotSlug), cur.ID)
 	return e.startRunWithDepsAndSecretsTx(runCtx, tx, cur.Account, p.workflowID(), p.input, p.host, p.repo, time.Time{}, deps, nil)
 }
 

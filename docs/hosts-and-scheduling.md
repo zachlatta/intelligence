@@ -273,7 +273,7 @@ open, dialing again 5 seconds after it drops. Each frame is a JSON `hostclient.F
 - host to server: `report` (on each new stream, and within a second of a change; the host re-reads
   the daemon's status every 15 seconds and sends a full snapshot every 30 seconds), `transcript`
   batches, `usage` (every 5 minutes), `host` (every minute), `capacity` (on each new stream and when
-  it changed, Host capacity below), `schedules` (when they changed, below), `diff` (a workspace's diff, when it
+  it changed, Host capacity below), `schedules` (when they changed, [Schedules on a host](workflows.md#schedules-on-a-host)), `diff` (a workspace's diff, when it
   changed, below) and `command_update`s. Each carries an `id`, and the server answers each with an
   `ack` once it is stored (or with why not), transcript batches on their own so a large one holds up
   nothing else.
@@ -347,8 +347,8 @@ Every host measures itself (`internal/resources`) and sends each finished minute
 
 The server keeps 90 days of minutes (OOM kills are kept). `host_current` is each host's newest
 minute (with `load1_per_cpu`, `cpu_steal_avg_pct`, `cpu_steal_max_pct`, and `cpu_exec_avg_pct`);
-`host_days` and `agent_days` sum days (`host_days` has the day's executing and stolen CPU, highest
-load, fullest home filesystem, busiest disk and bytes read and written).
+`host_days` sums days (the day's executing and stolen CPU, highest load, fullest home filesystem,
+busiest disk and bytes read and written).
 
 ### Host capacity
 
@@ -466,9 +466,7 @@ subscribing), and pushed `workspace_update` and `agent_update` messages. Command
 `workspace.create`, `agent.create`, `workspace.title.set`, `archive_workspace`, `update_agent`,
 `send_agent_message`, `cancel_agent` and `archive_agent`, diffs with `checkout.diff.get`, live
 agents' timeline pushes with `agent.timeline.set_subscription` (`agent_stream`, released with
-`subscription.release`), and for schedules `schedule/list`,
-`inspect`, `create`, `update`, `pause`, `resume`, `delete` and `run-once` (which the daemon answers
-only when the run ends, so the host watches `inspect` for the run instead); a refusal comes back as
+`subscription.release`), and for schedules `schedule/list`, `pause` and `delete`; a refusal comes back as
 the daemon's error. The hello opts in to
 explicit subscriptions; without that the daemon streams every running agent's timeline. It decodes
 only the fields stored here: agent records can carry credentials in other fields. The protocol is

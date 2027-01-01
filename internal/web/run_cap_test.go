@@ -41,7 +41,8 @@ func TestAnAgentRaisesTheTokenCapOfItsRun(t *testing.T) {
 	}
 	capOf := func() int64 {
 		t.Helper()
-		return needsValue[int64](t, g.d, `SELECT cap_tokens FROM run_gateway_budgets WHERE run_id = '`+run+`'`)
+		return needsValue[int64](t, g.d, `SELECT d.cap_tokens FROM derived_credentials d JOIN run_credentials c ON c.id = d.run_credential_id
+			WHERE c.run_id = '`+run+`' AND d.kind = 'gateway' ORDER BY d.minted_at DESC LIMIT 1`)
 	}
 	first := capOf()
 

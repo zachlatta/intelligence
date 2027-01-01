@@ -66,9 +66,9 @@ func TestAuditEndToEndHostRemovalTodayCase(t *testing.T) {
 	if keyRec.Code != http.StatusOK {
 		t.Fatalf("collect key: %d %s", keyRec.Code, keyRec.Body)
 	}
-	// Seed hosts + 2 saved transcripts and a broker_lease_hosts entry.
+	// Seed hosts with 3 schedules of its own, 2 saved transcripts and a broker_lease_hosts entry.
 	ctx := t.Context()
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen) VALUES ('host-alpha', now())`); err != nil {
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen, engine_schedules) VALUES ('host-alpha', now(), '[{"id": "s1"}, {"id": "s2"}, {"id": "s3"}]')`); err != nil {
 		t.Fatal(err)
 	}
 	for _, agentID := range []string{"agent-chat-1", "agent-chat-2"} {
@@ -140,7 +140,7 @@ func TestAuditEndToEndHostRemovalTodayCase(t *testing.T) {
 		t.Errorf("created_at = %v (%v), want now", removal["created_at"], err)
 	}
 	counts, _ := json.Marshal(removal["deleted_counts"])
-	for _, want := range []string{`"transcripts":2`, `"broker_lease_hosts":1`, `"host_keys":1`} {
+	for _, want := range []string{`"transcripts":2`, `"schedules":3`, `"broker_lease_hosts":1`, `"host_keys":1`} {
 		if !strings.Contains(strings.ReplaceAll(strings.ReplaceAll(string(counts), " ", ""), `\"`, `"`), want) {
 			t.Errorf("deleted_counts = %s, want %s", counts, want)
 		}

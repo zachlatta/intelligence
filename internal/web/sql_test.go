@@ -132,7 +132,7 @@ func TestSQLNamesTheColumnsThereAre(t *testing.T) {
 		{"through an alias", "SELECT m.nope FROM bots b JOIN bot_messages m ON m.bot_id = b.id", []string{"bots: id, ", "bot_messages: id, ", "created_at"}, nil},
 		{"a view", `SELECT nope FROM public."host_status"`, []string{"host_status: ", "running_agents"}, nil},
 		{"names in text and comments", "SELECT nope /* agents */ FROM bots -- hosts\nWHERE slug <> 'x''workspaces'", []string{"bots: "}, []string{"agents: ", "hosts: ", "workspaces: "}},
-		{"a table", "SELECT * FROM workflow_run_steps", []string{"workflow_run_step_times"}, []string{": id"}},
+		{"a table", "SELECT * FROM workflow_run_steps", []string{"workflow_run_step_visits"}, []string{": id"}},
 		{"a table like none", "SELECT * FROM zzqqxx", nil, []string{"zz"}},
 		{"another mistake", "SELECT slug FROM bots WHERE", nil, []string{"bots"}},
 		{"another schema's table", "SELECT nope FROM pg_catalog.pg_authid", nil, []string{"rolpassword"}},

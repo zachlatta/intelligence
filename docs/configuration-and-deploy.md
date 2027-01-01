@@ -263,9 +263,6 @@ Server:
   `WORKFLOW_QUEUE_HEAVY_START_CHECKS`: `on` (or `1`) holds heavy runs that come together to three
   more checks (Many runs at once, above); default `off` (or `0`), which only logs what they would
   have held.
-  `WORKFLOW_QUEUE_REPOSITORY_LIMIT`: `on` (or `1`) makes new runs that agents launch wait while their
-  repository has as many open runs as it lands in a day (Open runs per repository, above); default
-  `off` (or `0`), which only records in `repository_limit_holds` which it would have held.
   `WORKFLOW_QUEUE_DYNAMIC_ADMISSION`: `on` (or `1`) lets the dynamic check decide whether a host has
   room (Room by what the host reports, above); default `off` (or `0`), which only records in
   `admission_checks` what it would say. It changes no host's overrides.

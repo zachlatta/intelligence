@@ -14,8 +14,6 @@ func TestFailureNoticePolicy(t *testing.T) {
 			t.Run(kind+"/"+policy, func(t *testing.T) {
 				t.Parallel()
 				f := newEngineFixture(t)
-				// Keep noon in the audit's rolling day.
-				f.clock.Add(time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour).Sub(f.clock.Now()))
 				b := f.bot(f.ann, "helper")
 				f.exec(`UPDATE bots SET notify_policy=$2, quiet_hours='{"start":"11:00","end":"13:00","tz":"UTC"}' WHERE id=$1`, b.ID, policy)
 				if kind == "retry" {
@@ -53,7 +51,10 @@ func TestFailureNoticePolicy(t *testing.T) {
 					if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id=$1 AND kind='bot_alert'`, f.ann); n != events {
 						t.Fatalf("%s: %d events, want %d", state, n, events)
 					}
-					if n := f.count(`SELECT count(*) FROM bot_turn_audit_24h WHERE turn_id=$1 AND bot_id=$2 AND failure_notice_kind=$3 AND failure_notice_state=$4 AND failure_notice_recorded_at IS NOT NULL AND (alert_event_id IS NOT NULL)=($4='sent')`, id, b.ID, kind, state); n != 1 {
+					if n := f.count(`SELECT count(*) FROM bot_turns t LEFT JOIN bot_goal_events g ON g.turn_id=t.id AND g.pause_notice_state IS NOT NULL
+						WHERE t.id=$1 AND t.bot_id=$2 AND CASE WHEN $3='goal_pause' THEN g.id IS NOT NULL ELSE g.id IS NULL AND t.retry_of_turn_id IS NOT NULL END
+						AND coalesce(g.pause_notice_state,t.failure_notice_state)=$4 AND coalesce(g.pause_notice_recorded_at,t.failure_notice_recorded_at) IS NOT NULL
+						AND (coalesce(g.pause_event_id,t.failure_event_id) IS NOT NULL)=($4='sent')`, id, b.ID, kind, state); n != 1 {
 						t.Fatalf("missing %s receipt", state)
 					}
 				}
@@ -86,7 +87,6 @@ func TestStartFailureReceipt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newEngineFixture(t)
-			f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now()))
 			f.bot(f.ann, "helper")
 			f.exec("UPDATE bots SET notify_policy=$1", tc.policy)
 			if tc.name == "quiet" {
@@ -99,9 +99,9 @@ func TestStartFailureReceipt(t *testing.T) {
 			f.finish(cmd, hostclient.CommandFailed, nil, "deadline exceeded")
 			check := func(state string) {
 				t.Helper()
-				if f.count(`SELECT count(*) FROM bot_turn_audit_24h a LEFT JOIN notification_events e ON e.id=a.alert_event_id
-					WHERE a.turn_id=$1 AND a.start_failed AND a.failure_notice_state=$2 AND a.failure_notice_recorded_at=a.finished_at
-					AND CASE WHEN $2='sent' THEN e.kind='bot_alert' AND a.alert_at=e.created_at ELSE a.alert_event_id IS NULL END`, id, state) != 1 {
+				if f.count(`SELECT count(*) FROM bot_turns t LEFT JOIN notification_events e ON e.id=coalesce(t.failure_event_id,t.start_event_id)
+					WHERE t.id=$1 AND t.start_failed AND t.failure_notice_state=$2 AND t.failure_notice_recorded_at=t.finished_at
+					AND CASE WHEN $2='sent' THEN e.kind='bot_alert' ELSE coalesce(t.failure_event_id,t.start_event_id) IS NULL END`, id, state) != 1 {
 					t.Errorf("missing %s start receipt", state)
 				}
 			}
@@ -121,9 +121,8 @@ func TestStartFailureReceipt(t *testing.T) {
 			f.pass()
 			f.run(id, "fresh")
 			f.done(id)
-			if f.count(`SELECT count(*) FROM bot_turn_audit_24h WHERE turn_id=$1 AND status='succeeded'
-				AND failure_notice_state IS NULL AND failure_notice_recorded_at IS NULL AND start_event_id IS NULL
-				AND alert_event_id IS NULL AND alert_at IS NULL`, id) != 1 {
+			if f.count(`SELECT count(*) FROM bot_turns WHERE id=$1 AND status='succeeded'
+				AND failure_notice_state IS NULL AND failure_notice_recorded_at IS NULL AND start_event_id IS NULL AND failure_event_id IS NULL`, id) != 1 {
 				t.Error("retry retained a previous start receipt")
 			}
 		})
@@ -136,7 +135,6 @@ func TestGoalPauseReceipt(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			t.Parallel()
 			f := newEngineFixture(t)
-			f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now()))
 			f.bot(f.ann, "helper")
 			b := f.ownerMain("helper", state == "sent")
 			g, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.ID, CreateGoalInput{Objective: "Check the list", StallLimit: 1, ThreadID: b.BackgroundThreadID})
@@ -148,13 +146,12 @@ func TestGoalPauseReceipt(t *testing.T) {
 					f.exec("UPDATE bot_turns SET notify_count=1 WHERE id=$1", id)
 				}
 			}, "No progress")
-			if f.count(`SELECT count(*) FROM bot_turn_audit_24h a JOIN bot_goal_events g ON g.turn_id=a.turn_id
+			if f.count(`SELECT count(*) FROM bot_turns t JOIN bot_goal_events g ON g.turn_id=t.id
 				LEFT JOIN notification_events e ON e.id=g.pause_event_id
-				WHERE a.turn_id=$1 AND g.goal_id=$2 AND a.failure_notice_kind='goal_pause' AND a.failure_notice_state=$3
-				AND a.failure_notice_recorded_at=g.pause_notice_recorded_at
-				AND CASE WHEN $3='sent' THEN e.id=a.alert_event_id AND e.created_at=a.alert_at
-				AND EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id=a.turn_id AND reason='asked')
-				ELSE a.alert_event_id IS NULL END`, turn.ID, g.ID, state) != 1 {
+				WHERE t.id=$1 AND g.goal_id=$2 AND g.pause_notice_state=$3 AND g.pause_notice_recorded_at IS NOT NULL
+				AND CASE WHEN $3='sent' THEN e.id IS NOT NULL
+				AND EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id=t.id AND reason='asked')
+				ELSE g.pause_event_id IS NULL AND t.failure_event_id IS NULL END`, turn.ID, g.ID, state) != 1 {
 				t.Fatalf("missing %s goal pause receipt", state)
 			}
 		})

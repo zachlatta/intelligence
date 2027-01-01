@@ -188,6 +188,11 @@ func TestAffectedRealDiff(t *testing.T) {
 	f.write("internal/shell/shell_test.go", `package shell; const env = "TEST_DATABASE_URL"`)
 	f.write("internal/leaf/leaf.go", "package leaf")
 	f.write("internal/leaf/gone.go", "package leaf")
+	f.write("internal/old/old.go", "package old")
+	f.write("internal/old/old_test.go", "package old")
+	f.write("internal/old/rules.json", "{}")
+	f.write("cmd/tool/main.go", "package main")
+	f.write("scripts/use-tool", "go run ./cmd/tool")
 	f.write("internal/bot/a.go", `package bot; import _ "example.com/app/internal/leaf"`)
 	f.write("internal/workflow/b.go", `package workflow; import _ "example.com/app/internal/bot"`)
 	f.write("internal/web/a.go", `package example; import _ "example.com/app/internal/workflow"`)
@@ -248,6 +253,13 @@ func TestAffectedRealDiff(t *testing.T) {
 	f.git("mv", "internal/leaf/gone.go", "internal/runner/new.go")
 	f.write("internal/runner/new.go", "package example")
 	check([]string{"leaf", "runner", "bot", "workflow", "web"}, nil)
+	f.git("rm", "-qr", "internal/old") // nothing imports or names it, so nothing can miss it
+	check([]string{"leaf", "runner"}, nil)
+	f.git("rm", "-qr", "cmd/tool") // no import tells that a script runs it
+	if err := g.checkAffected(nil); err == nil || !strings.Contains(f.log.String(), "removed cmd/tool, which scripts/use-tool still names") {
+		t.Fatalf("lost command passed: %v, %s", err, &f.log)
+	}
+	f.git("restore", "--staged", "--worktree", "cmd/tool")
 	if err := os.Remove(filepath.Join(f.root, "internal/leaf/leaf.go")); err != nil {
 		t.Fatal(err)
 	}

@@ -95,10 +95,9 @@ func TestPlanSubscriptionScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := runSQLAPI(t, h, nil, `select s.login,v.est_cost_usd::text,v.est_cost_usd is not distinct from h.est_cost_usd
- from plan_subscriptions s left join plan_hour_value v using(provider,login)
- left join login_llm_usage_hourly h using(provider,login) order by s.login`).Rows
-	if len(rows) != 3 || rows[0][1] != "3.000000" || rows[0][2] != true || rows[1][0] != "grace@example.com" || rows[2][0] != "only@example.com" || rows[2][1] != nil || rows[2][2] != true {
+	rows := runSQLAPI(t, h, nil, `select s.login,v.est_cost_usd::text
+ from plan_subscriptions s left join plan_hour_value v using(provider,login) order by s.login`).Rows
+	if len(rows) != 3 || rows[0][1] != "3.000000" || rows[1][0] != "grace@example.com" || rows[2][0] != "only@example.com" || rows[2][1] != nil {
 		t.Fatalf("subscriptions: %v", rows)
 	}
 }

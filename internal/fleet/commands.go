@@ -201,7 +201,7 @@ func enqueueByTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.Ra
 	if err != nil {
 		return Command{}, &BadCommandError{err}
 	}
-	if err := checkCommandProvider(ctx, tx, host, kind, parsed); err != nil {
+	if err := checkCommandProvider(ctx, tx, host, parsed); err != nil {
 		var disabled *DisabledProviderError
 		if errors.As(err, &disabled) {
 			return Command{}, &BadCommandError{err}

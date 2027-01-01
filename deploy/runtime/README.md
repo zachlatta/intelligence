@@ -128,12 +128,13 @@ intelligence runtime-image publish .factory-scratch/runtime/out/intelligence-run
 takes only from a permanent host named in `RUNTIME_IMAGE_PUBLISHERS`. The server checks the
 manifest again (pushed, a registry digest, a gateway CA, the pins, agy's sha256, the catalog
 contract) and records it in `runtime_images`, keyed by digest. Publishing the same manifest again
-is a no-op; another manifest under a published digest is a 409. The catalog reads like a host's
-`provider_models`, by digest:
+is a no-op; another manifest under a published digest is a 409. `catalog` lists the image's
+providers as `hosts.providers` does a host's:
 
 ```sql
-SELECT provider, id, thinking, default_thinking FROM runtime_image_models
-WHERE digest = 'sha256:...' ORDER BY provider, position;
+SELECT p ->> 'name' AS provider, m ->> 'id' AS id, m -> 'thinking' AS thinking, m ->> 'defaultThinking' AS default_thinking
+FROM runtime_images, jsonb_array_elements(catalog) p, jsonb_array_elements(p -> 'models') m
+WHERE digest = 'sha256:...' ORDER BY 1, 2;
 ```
 
 New run containers start from the newest published image (`runtime_images` by `published_at`), so

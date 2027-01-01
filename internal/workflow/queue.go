@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
-	"github.com/zachlatta/intelligence/internal/repolimit"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 )
 
@@ -86,10 +85,6 @@ type Limits struct {
 	// A minute is short of memory when programs waited for memory PressurePct of its worst ten
 	// seconds, or when swap grew by SwapGrowthPct of the host's memory within pressureWindow.
 	PressurePct, SwapGrowthPct float64
-	// RepositoryLimit makes new runs that agents launch wait while their repository has as many open
-	// runs as it lands in a day (repository_limit.go). Off (the default), the queue only records which
-	// it would have held, in repository_limit_holds (WORKFLOW_QUEUE_REPOSITORY_LIMIT).
-	RepositoryLimit bool
 	// DynamicAdmission lets the dynamic check (dynamic.go) decide whether a host has room, by what the
 	// host reports of itself. Off (the default), the static check (fitsStatic) decides as it always
 	// did, and admission_checks records what each says (WORKFLOW_QUEUE_DYNAMIC_ADMISSION).
@@ -1370,12 +1365,6 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	if err != nil {
 		return "", "", false, err
 	}
-	if why, err := e.repositoryHold(ctx, tx, candidateID, workflowID, host, repo); err != nil || why != "" {
-		if why != "" {
-			e.logAdmission(host, candidateID, "queue", why, c.overrides.logSummary())
-		}
-		return why, "", false, err
-	}
 	k := candidate{ID: candidateID, Created: queuedAt, Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo, Scheduled: scheduledStart(ctx)}
 	if candidateID != "" {
 		if err := tx.QueryRow(ctx, `SELECT schedule_id IS NOT NULL, start_retry_at IS NOT NULL AND (project_agent_id <> '' OR orchestrator_id <> '')
@@ -1385,9 +1374,6 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	}
 	queue, created, ranks, err := queuedRuns(ctx, tx, host)
 	if err != nil {
-		return "", "", false, err
-	}
-	if queue, created, ranks, _, err = e.withoutHeld(ctx, tx, queue, created, ranks); err != nil {
 		return "", "", false, err
 	}
 	queue, created, ranks, err = applyScheduledBurstFairness(ctx, tx, host, c.limits.ScheduledBurstCap, queue, created, ranks)
@@ -1506,9 +1492,6 @@ func (e *Engine) StartQueued(ctx context.Context) error {
 	if err := e.ReconcileDependencies(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	if err := repolimit.Settle(ctx, e.p, e.Limits.RepositoryLimit, e.Now()); err != nil {
-		errs = append(errs, fmt.Errorf("repository limit holds: %w", err))
-	}
 	// Re-place first, so the runs it moves start on their new hosts in this pass.
 	if err := e.replaceQueued(ctx); err != nil {
 		errs = append(errs, err)
@@ -1603,21 +1586,6 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	c, err := e.admissionCapacity(ctx, tx, host, "")
 	if err != nil {
 		return false, err
-	}
-	whole := queue
-	queue, created, ranks, waiting, err := e.withoutHeld(ctx, tx, queue, created, ranks)
-	if err != nil {
-		return false, err
-	}
-	for _, r := range whole {
-		h, ok := waiting[r.ID]
-		if !ok {
-			continue
-		}
-		e.logAdmission(host, r.ID, "hold", h.Reason(), c.overrides.logSummary())
-		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", r.ID, h.Reason()); err != nil {
-			return false, err
-		}
 	}
 	queue, created, ranks, err = applyScheduledBurstFairness(ctx, tx, host, c.limits.ScheduledBurstCap, queue, created, ranks)
 	if err != nil {

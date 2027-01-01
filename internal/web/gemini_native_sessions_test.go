@@ -87,11 +87,4 @@ func TestGeminiNativeSessionsReconcileThroughTheRoute(t *testing.T) {
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("gateway_request_agents\n got %v\nwant %v", got, want)
 	}
-	var total, usage, ckpt int64
-	if err := f.d.Owner.QueryRow(ctx, `SELECT (SELECT sum(total_tokens) FROM gateway_attribution_totals WHERE run_id = $1),
-		(SELECT sum(total_tokens) FROM run_gateway_agent_usage WHERE run_id = $1),
-		(SELECT sum(tokens_checkpoint) FROM gateway_attribution_totals WHERE run_id = $1)`, l.id).Scan(&total, &usage, &ckpt); err != nil ||
-		total != 11+21+41+81+161+321 || usage != total || ckpt != 41 {
-		t.Fatalf("totals %d, usage %d, checkpoints %d (%v)", total, usage, ckpt, err)
-	}
 }

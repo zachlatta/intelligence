@@ -119,9 +119,7 @@ func historyETA(ctx context.Context, tx pgx.Tx, r run, at time.Time) (*time.Time
 
 // stepMedians is, for each of ids, the median time a visit to that step took in r's workflow's
 // runs that succeeded in the 30 days before at: only this repository's, when it has any for the
-// step. A step without samples is missing. It is workflow_run_step_times's answer, computed in one
-// query from those runs' own events: that view aggregates every run's visits before it can filter
-// on a step's id (about 0.7 s a step in production).
+// step. A step without samples is missing. One query reads it from those runs' own events.
 func stepMedians(ctx context.Context, tx pgx.Tx, r run, at time.Time, ids []string) (map[string]float64, error) {
 	rows, err := tx.Query(ctx, `WITH h AS MATERIALIZED (
  SELECT id, repo=$3 AS same_repo, version FROM workflow_runs

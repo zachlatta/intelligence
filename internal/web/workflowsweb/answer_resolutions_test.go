@@ -15,7 +15,7 @@ import (
 )
 
 // answerRuns starts n email-triggered runs (each expects an answer), requested an hour ago and
-// finished, so each shows in workflow_runs_unanswered until answered or resolved.
+// finished, so each is unanswered until answered or resolved.
 func answerRuns(t *testing.T, n int) (h http.Handler, runs []string, key string, d dbtest.DB) {
 	t.Helper()
 	srv, d := dbServer(t)
@@ -39,9 +39,11 @@ func resolve(t *testing.T, h http.Handler, key, run, body string) *httptest.Resp
 	return call(t, anon(h), "POST", "/api/workflow-runs/"+run+"/answer-resolution", body, map[string]string{"Authorization": "Bearer " + key})
 }
 
+// unanswered is the runs that owe an answer and have no checked one.
 func unanswered(t *testing.T, h http.Handler) []string {
 	t.Helper()
-	code, r := sqlPost(t, h, q(`SELECT id::text FROM workflow_runs_unanswered ORDER BY id`))
+	code, r := sqlPost(t, h, q(`SELECT id::text FROM workflow_run_answer_status
+ WHERE answer_expected AND answered_at IS NULL AND coalesce(resolution, '') NOT IN ('not_needed', 'legacy') ORDER BY id`))
 	if code != 200 {
 		t.Fatalf("unanswered: %d %+v", code, r)
 	}
@@ -86,11 +88,11 @@ func TestSteeredRunIsAnsweredByTheRunItWasHandedTo(t *testing.T) {
 	if rec := steer(c, a, "2026-11-12T18:20:00Z"); rec.Code != 400 {
 		t.Fatalf("accepted a steering loop: %d", rec.Code)
 	}
-	// Until c answers, all three still owe an answer, and the view says where a and b went.
+	// Until c answers, all three still owe an answer, and a's status says where it went.
 	if got := unanswered(t, h); !slices.Equal(got, sorted(a, b, c, other)) {
 		t.Fatalf("before c answers: %v", got)
 	}
-	code, r := sqlPost(t, h, q(`SELECT steered_to::text FROM workflow_runs_unanswered WHERE id='`+a+`'`))
+	code, r := sqlPost(t, h, q(`SELECT steered_to::text FROM workflow_run_answer_status WHERE id='`+a+`'`))
 	if code != 200 || len(r.Rows) != 1 || r.Rows[0][0] != b {
 		t.Fatalf("steered_to: %+v", r)
 	}
@@ -125,7 +127,7 @@ func TestSteeredRunIsAnsweredByTheRunItWasHandedTo(t *testing.T) {
 	}
 }
 
-func TestNotNeededNeedsAReasonAndLeavesTheView(t *testing.T) {
+func TestNotNeededNeedsAReasonAndOwesNoAnswer(t *testing.T) {
 	t.Parallel()
 	h, runs, key, _ := answerRuns(t, 2)
 	for _, body := range []string{`{"kind":"not_needed"}`, `{"kind":"not_needed","reason":"   "}`, `{"kind":"not_needed","reason":"` + strings.Repeat("a", 2001) + `"}`, `{"kind":"other","reason":"x"}`} {
@@ -173,7 +175,7 @@ func TestRunsFromBeforeAnswerRecordingAreMarkedLegacyOnce(t *testing.T) {
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET answer_expected=false WHERE id=$1`, oldTask); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_runs_unanswered; DROP VIEW workflow_runs_ended_unanswered; DROP VIEW workflow_run_answer_status; DROP TABLE workflow_run_answer_resolutions;
+	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_runs_ended_unanswered; DROP VIEW workflow_run_answer_status; DROP TABLE workflow_run_answer_resolutions;
  DROP TABLE workflow_run_claims;
  DELETE FROM schema_migrations WHERE version IN ('0050_workflow_answer_resolutions', '20261113T1617_workflow_run_claims', '20261220T2137_workflow_runs_ended_unanswered')`); err != nil {
 		t.Fatal(err)

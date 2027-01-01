@@ -214,24 +214,11 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   `GET /hosts/{host}/idle-workspaces`: a host's workspaces without agents. Each comes as the HTML list that
   the Hosts page puts in when the reader opens it. Signed-in session only; 404 for a host or
   workspace that is not the account's.
-- `GET /schedules`: every schedule on each of the account's hosts: what it runs, when (in words for
-  common cron expressions), its next run in its own time zone, its newest run and run counts, with
-  Pause or Resume, Run now and Delete, and a link to make one on each host.
-- `GET /schedules` also lists the account's workflow schedules first (Workflow schedules, above):
+- `GET /schedules`: the account's workflow schedules (Workflow schedules, above):
   each one's workflow, cadence in words, where it runs, next slot, newest firing and run, with
   Approve, Pause or Resume, Run now and Delete. `GET /schedules/{id}`: one workflow schedule, its
   firings and runs, and the form that edits it. `GET /schedules/new[?workflow=<id>]`: the form that
   makes one. A run's page links the schedule that started it.
-- `GET /hosts/{host}/schedules/{id}`: one schedule: its agent, directory, isolation, cadence,
-  limits and prompt, every run kept (status, start, duration, error, output, and the transcript
-  while its agent is on the host), and the form that edits it (sending only what changed). Its
-  prompt takes dictation, which only puts words in: the edit is saved with Save.
-- `GET /hosts/{host}/schedules/new`: the form that makes a schedule: a name, the prompt, cron (with
-  the browser's time zone) or every, the directory (the host's repositories and its schedules'
-  directories), the agent (the newest Opus the host lists, medium thinking, `bypassPermissions` by
-  default), a new git worktree each run or the directory, archive on finish, a run limit, an end, and run once now.
-  The prompt takes dictation as the new agent form does.
-  Each of these pages sends its commands to the commands API and follows them through `/api/sql`.
 - `GET /usage?days=7` opens Plans (⌘5). Choose 1 to 365 days of history. Each login shows
   quota left, resets, host and refresh health, sign-in actions, a chart of usage by window and
   weekly peaks (four recent weeks, with older weeks folded). Interrupted agents, login setup,
@@ -263,8 +250,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   which start as the newest Opus the host's Paseo lists for `claude` (such as `claude-opus-5-6`;
   Opus 5.5 when it lists none newer), medium thinking, `bypassPermissions`. Model and mode are
   picked from the provider's catalog, with "other…" for a name it does not list, and thinking offers the chosen
-  model's levels; a provider whose daemon lists no catalog takes free text. The schedule forms do the
-  same. The page sends a command to the
+  model's levels; a provider whose daemon lists no catalog takes free text. The page sends a command to the
   commands API, follows it through `/api/sql`, then opens the new agent's transcript; a failure
   shows Paseo's reason. The prompt takes dictation as the chat box does (below): ⌘D or Enter again
   in an empty prompt starts the agent.
@@ -391,9 +377,8 @@ origin (another site's request is refused with 403), and those with a body must 
   a gate on another host, 404 for none in the account, 409 for one that is not running or has no container.
 - `GET /api/host/binary/{os}/{arch}`: the host binary at the server's version.
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
-- `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new
-  and edit schedule forms, the new task box, the workflow run dialog, the reply to a waiting run
-  and workflow proposal questions. Each uses the small row; `large: true` gives a composer-wide
+- `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new task
+  box, the workflow run dialog, the reply to a waiting run and workflow proposal questions. Each uses the small row; `large: true` gives a composer-wide
   action bar instead. It loads `GET /dictation_tap.js`, its AudioWorklet, as a file of its own, since the
   pages' strict policy (`docs/bots.md`, PDW's review app) runs no script from a `blob:`.
 - `GET /app-signin/pdw`: where PDW's sign-in returns to, with its script `GET /pdw_signin.js`

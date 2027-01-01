@@ -181,7 +181,6 @@ func TestAutomaticStartRetryKeepsOutageAlert(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			t.Parallel()
 			f := newEngineFixture(t)
-			f.clock.Add(time.Now().UTC().Truncate(time.Second).Sub(f.clock.Now()))
 			f.bot(f.ann, "helper")
 			id := f.post("helper", "Check the list").TurnID
 			f.pass()
@@ -202,10 +201,9 @@ func TestAutomaticStartRetryKeepsOutageAlert(t *testing.T) {
 			}
 			f.pass()
 			f.alerts(1, "after automatic retry")
-			if f.count(`SELECT count(*) FROM bot_turn_audit_24h a JOIN notification_events e ON e.id=a.start_event_id
-				WHERE a.turn_id=$1 AND a.status=$2 AND e.kind='bot_alert' AND a.start_alert_at=e.created_at
-				AND CASE WHEN a.start_failed THEN a.failure_notice_state='sent' AND a.alert_event_id=e.id
-				ELSE a.failure_notice_state IS NULL AND a.alert_event_id IS NULL END`, id, outcome) != 1 {
+			if f.count(`SELECT count(*) FROM bot_turns t JOIN notification_events e ON e.id=t.start_event_id
+				WHERE t.id=$1 AND t.status=$2 AND e.kind='bot_alert' AND t.failure_event_id IS NULL
+				AND t.failure_notice_state IS NOT DISTINCT FROM CASE WHEN t.start_failed THEN 'sent' END`, id, outcome) != 1 {
 				t.Fatal("automatic retry lost or misattributed the outage alert")
 			}
 		})

@@ -30,7 +30,7 @@ func TestQueueCreationUpgradeDoesNotRelabelLegacyFinder(t *testing.T) {
 		SELECT id,account_id,now(),'queued','capacity' FROM workflow_runs WHERE id=$1`, legacy); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_memory_estimate_history, workflow_memory_estimate, workflow_repository_memory, workflow_run_memory;
+	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_memory_estimate_history, workflow_memory_estimate, workflow_run_memory;
 		ALTER TABLE workflow_runs DROP COLUMN queued_at_creation, DROP COLUMN project_selected, DROP COLUMN estimated_memory_bytes;
 		DELETE FROM schema_migrations WHERE version IN ('0040_workflow_repository_memory', '0048_workflow_memory_estimate', '20261117T0539_recent_memory_estimates', '20261128T2249_recency_capped_memory_estimates', '20261129T1825_median_capped_memory_estimates')`); err != nil {
 		t.Fatal(err)
@@ -71,7 +71,7 @@ func TestRepositoryHistoryIgnoresIncompleteAndUnselectedRuns(t *testing.T) {
 			if got := runField(t, h, id, "estimated_memory_bytes"); got != float64(4<<30) {
 				t.Fatalf("incomplete history lowered fallback: %v", got)
 			}
-			code, result := sqlPost(t, h, q(`SELECT count(*) FROM workflow_repository_memory`))
+			code, result := sqlPost(t, h, q(`SELECT count(*) FROM workflow_memory_estimate WHERE workflow_id IS NULL`))
 			if code != http.StatusOK || result.Rows[0][0] != float64(0) {
 				t.Fatalf("invalid learning evidence: %+v", result)
 			}

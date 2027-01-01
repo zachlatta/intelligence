@@ -15,8 +15,6 @@
 //   onstart() optional: clears a previous warning when a new dictation session starts
 //   onstop(action) optional: called immediately when the user stops dictation (not programmatic stop)
 //   active()  optional: whether keyboard shortcuts should act on this box (e.g. an open dialog)
-//   insertOnly optional: always put the words in at the cursor and never send, even into an empty
-//             box (a form that saves only on its own button, like a schedule's edit form)
 // It answers { stop, destroy }, for a page whose boxes come and go: stop() ends a session that is
 // listening and keeps its words in the box, and destroy() also removes the bar and every listener.
 //   large     optional: a composer-wide action bar instead of the small row: Cancel (X) on
@@ -24,7 +22,7 @@
 //             (pencil) and Send (arrow) on the right. It always offers Edit and Send, even over a
 //             draft (the words go in at the cursor; Send sends the whole box). A failure keeps the
 //             bar open with Retry and Cancel, and keeps the box as it is.
-window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, active = () => true, onstart = () => {}, onstop = () => {}, insertOnly = false, large = false }) => {
+window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, active = () => true, onstart = () => {}, onstop = () => {}, large = false }) => {
   const bar = document.createElement('div');
   bar.className = large ? 'dictation large' : 'dictation';
   bar.hidden = true;
@@ -157,7 +155,7 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
   async function start() {
     onstart();
     failed = null;
-    const mode = insertOnly || (!large && text.value.trim()) ? 'append' : 'send';
+    const mode = !large && text.value.trim() ? 'append' : 'send';
     const s = session = /** @type {any} */ ({ mode, original: text.value, before: text.value.slice(0, text.selectionStart),
       after: text.value.slice(text.selectionEnd), turns: new Map(), queue: [], sent: [], accepted: false, ws: null, stopping: false });
     let closed; s.closed = new Promise(r => closed = r);

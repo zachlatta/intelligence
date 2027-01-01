@@ -503,7 +503,7 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
 			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v') AND a.attnum > 0 AND a.attname ~ 'box'
               AND NOT (a.attname='box_id' AND c.relname IN ('shell_sessions','box_placements','box_containers','box_terminals','box_events'))
               AND NOT (c.relname='hosts' AND a.attname='box_ready_at')
-			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_status', 'devbox_spend_limit_history')
+			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')
 		UNION ALL SELECT 'constraint ' || conname FROM pg_constraint
 			WHERE connamespace = 'public'::regnamespace AND conname ~ 'box'
               AND conrelid NOT IN ('boxes'::regclass,'box_placements'::regclass,'box_containers'::regclass,'box_terminals'::regclass,'box_events'::regclass)
@@ -513,7 +513,7 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
 			WHERE polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box'
 		UNION ALL SELECT 'comment ' || d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid
 			WHERE c.relnamespace = 'public'::regnamespace AND d.description ~ 'box'
-			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_status', 'devbox_spend_limit_history')`)
+			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')`)
 	if err != nil {
 		t.Fatal(err)
 	}

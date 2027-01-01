@@ -1653,7 +1653,6 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 // orchestrator in it: a worktree of repo on the run's branch, or the home directory.
 func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo string) error {
 	r.Repo = repo
-	e.recordRepositoryHold(ctx, tx, r)
 	// A run started before clean titles has its raw first line; upgrade that to taskName while
 	// preserving an explicit title (such as one supplied via POST /api/workflow-api/runs).
 	if r.Title == "" || r.Title == firstLine(r.Input) {

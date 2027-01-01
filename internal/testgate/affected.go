@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -308,6 +309,65 @@ func (g gate) listPackages() (string, []PackageInfo, error) {
 	return module, pkgs, nil
 }
 
+// withoutRemoved leaves out the files of packages whose directory is gone and that nothing misses: what
+// imported one is in the diff too, and it has no tests left. One that is still imported, or that a file
+// other than a document still names (`go run ./cmd/x`), stays, and stops the selection.
+func (g gate) withoutRemoved(paths []string, module string, pkgs []PackageInfo) ([]string, error) {
+	imported := map[string]bool{}
+	for _, p := range pkgs {
+		for _, dep := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
+			imported[dep] = true
+		}
+	}
+	removed := map[string]bool{}
+	for _, p := range paths {
+		dir := path.Dir(p)
+		if _, known := removed[dir]; known || path.Ext(p) != ".go" || imported[module+"/"+dir] {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(g.root, dir)); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		named, err := g.git("ls-files", "-z", "--", ".", ":!*.md")
+		if err != nil {
+			return nil, err
+		}
+		removed[dir] = true
+		for f := range strings.SplitSeq(strings.TrimRight(named, "\x00"), "\x00") {
+			if b, err := os.ReadFile(filepath.Join(g.root, f)); err == nil && names(string(b), "./"+dir) {
+				removed[dir] = false
+				fmt.Fprintf(g.out, "removed %s, which %s still names\n", dir, f)
+				break
+			}
+		}
+		if removed[dir] {
+			fmt.Fprintf(g.out, "removed %s: nothing imports or names it\n", dir)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			if removed[d] {
+				return true
+			}
+		}
+		return false
+	}), nil
+}
+
+// names is whether text has the path dir, and not only a longer one that begins with it.
+func names(text, dir string) bool {
+	for rest := text; ; {
+		_, after, found := strings.Cut(rest, dir)
+		if !found {
+			return false
+		}
+		if after == "" || !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", rune(after[0])) {
+			return true
+		}
+		rest = after
+	}
+}
+
 func (g gate) selectAffected() (selection, error) {
 	paths, err := g.changes()
 	if err != nil {
@@ -317,7 +377,11 @@ func (g gate) selectAffected() (selection, error) {
 	if err != nil {
 		return selection{}, err
 	}
-	s, err := selectPackages(paths, module, pkgs)
+	left, err := g.withoutRemoved(paths, module, pkgs)
+	if err != nil {
+		return selection{}, err
+	}
+	s, err := selectPackages(left, module, pkgs)
 	if err != nil {
 		return s, err
 	}

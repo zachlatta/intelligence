@@ -849,13 +849,6 @@ func TestARunShowsHowLongEachStepTook(t *testing.T) {
 		}
 	}
 
-	code, r = sqlPost(t, h, q(`SELECT step, step_id, title, visits, extract(epoch FROM time_spent)::int, current
-		FROM workflow_run_step_times WHERE run_id = '`+run+`' AND step < 2 ORDER BY step`))
-	if code != http.StatusOK || len(r.Rows) != 2 || r.Rows[0][1] != "build" || r.Rows[0][2] != "Do the work" || r.Rows[0][3] != float64(2) ||
-		r.Rows[0][4] != float64(435) || r.Rows[0][5] != false || r.Rows[1][4] != float64(4020) {
-		t.Errorf("step times = %d %v", code, r.Rows)
-	}
-
 	page := get(t, h, "/workflow-runs/"+run, nil).Body.String()
 	for _, want := range []string{
 		`<span class="spent" title="2 visits: 5m 0s, 2m 15s">7m 15s</span>`,
@@ -1060,7 +1053,7 @@ func TestFinishedWorkflowRetainsAgentsTranscriptsAndDiffAfterArchiveReport(t *te
 	if ack := b.call(hostclient.Frame{Type: hostclient.TranscriptFrame, Transcript: &late}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	code, diffs := sqlPost(t, h, q(`SELECT path FROM workspace_diff_files WHERE workspace_id = 'w-app'`))
+	code, diffs := sqlPost(t, h, q(`SELECT f->>'path' FROM workspace_diffs, jsonb_array_elements(files) f WHERE workspace_id = 'w-app'`))
 	if code != http.StatusOK || len(diffs.Rows) != 1 || diffs.Rows[0][0] != "login.go" {
 		t.Fatalf("lost run diff: %+v", diffs)
 	}

@@ -22,28 +22,6 @@ type SitePages struct {
 	Workflow, Run, Proposal, Schedule string
 }
 
-var SampleSchedules = hostclient.ScheduleReport{CollectedAt: SampleTime, Schedules: []hostclient.Schedule{
-	{ID: "sch-nightly", Name: "Nightly <tidy>", Prompt: "tidy the <repo>", Status: "active", Cron: "0 2 * * *", Timezone: "America/New_York",
-		Target: "new-agent", Provider: "claude", Cwd: "/w/app", Model: "claude-opus-5-5", Mode: "bypassPermissions", Thinking: "medium",
-		Isolation: "worktree", ArchiveOnFinish: true, CreatedAt: SampleTime.Add(-48 * time.Hour), UpdatedAt: SampleTime, NextRunAt: SampleTime.Add(14 * time.Hour),
-		LastRunAt: SampleTime.Add(-time.Hour), RunsIncluded: true, Runs: []hostclient.ScheduleRun{
-			{ID: "run-1", Status: "succeeded", StartedAt: SampleTime.Add(-25 * time.Hour), EndedAt: SampleTime.Add(-24 * time.Hour), AgentID: AgentA1,
-				Output: "All **tidy**: 3 files"},
-			{ID: "run-2", Status: "failed", StartedAt: SampleTime.Add(-time.Hour), EndedAt: SampleTime.Add(-time.Hour + time.Minute),
-				Error: "Working directory /w/gone no longer exists"},
-		}},
-	{ID: "sch-ping", Prompt: "ping the service", Status: "paused", EveryMs: 30 * 60 * 1000, Target: "new-agent", Provider: "claude",
-		Cwd: "/w/app", PausedAt: SampleTime, RunsIncluded: true},
-}}
-
-func SendSchedules(t *testing.T, h http.Handler, rep hostclient.ScheduleReport) {
-	t.Helper()
-	b := OpenStream(t, h, "host-1")
-	if ack := b.Call(hostclient.Frame{Type: hostclient.SchedulesFrame, Schedules: &rep}); ack.Error != "" {
-		t.Fatal(ack.Error)
-	}
-}
-
 func SendBatch(t *testing.T, h http.Handler, b hostclient.TranscriptBatch) hostclient.Frame {
 	t.Helper()
 	s := OpenStream(t, h, b.Host)
@@ -87,7 +65,6 @@ func SeedSitePages(t *testing.T, h http.Handler) SitePages {
 	}
 	Decode(t, topicRec.Body.Bytes(), &posted)
 
-	SendSchedules(t, h, SampleSchedules)
 	SendBatch(t, h, TranscriptBatch(true, "ep1", TranscriptEntry(1, `{"type":"user_message","text":"go"}`)))
 
 	pages := map[string]string{
@@ -106,32 +83,30 @@ func SeedSitePages(t *testing.T, h http.Handler) SitePages {
 		"/hosts/{host}/workspaces/{ws}/agents/new":   NewAgentPath,
 		"/hosts/{host}/agents/{agent}":               "/hosts/host-1/agents/" + AgentA1,
 		"/hosts/{host}/agents/{agent}/entries/{seq}": "/hosts/host-1/agents/" + AgentA1 + "/entries/1",
-		"/hosts/{host}/schedules/new":                "/hosts/host-1/schedules/new",
-		"/hosts/{host}/schedules/{id}":               "/hosts/host-1/schedules/sch-nightly",
-		"/schedules":                                 "/schedules",
-		"/schedules/new":                             "/schedules/new",
-		"/schedules/{id}":                            "/schedules/" + schedule,
-		"/workflow-proposals":                        "/workflow-proposals",
-		"/workflow-proposals/{id}":                   "/workflow-proposals/" + prop.ID,
-		"/workflows":                                 "/workflows",
-		"/workflows/email":                           "/workflows/email",
-		"/workflows/voice-memos":                     "/workflows/voice-memos",
-		"/workflows/{id}":                            "/workflows/" + wf,
-		"/workflows/{id}/versions/{version}":         "/workflows/" + wf + "/versions/1",
-		"/workflow-runs/{id}":                        "/workflow-runs/" + run,
-		"/credentials":                               "/credentials",
-		"/ssh-targets":                               "/ssh-targets",
-		"/ended-runs/{day}":                          "/ended-runs/2026-12-25",
-		"/usage":                                     "/usage",
-		"/resources":                                 "/resources",
-		"/bots":                                      "/bots",
-		"/bots/{slug}":                               "/bots/chief",
-		"/bots/{slug}/pages/{name}":                  "/bots/chief/pages/weekly-plan",
-		"/bots/channels":                             "/bots/channels",
-		"/bots/channels/{channel}":                   "/bots/channels/general",
-		"/bots/{slug}/{channel}/{topic}":             "/bots/channels/general/" + posted.Topic.ID,
-		"/bots-next":                                 "/bots-next",
-		"/bots-next/{rest...}":                       "/bots-next/chief",
+		"/schedules":                         "/schedules",
+		"/schedules/new":                     "/schedules/new",
+		"/schedules/{id}":                    "/schedules/" + schedule,
+		"/workflow-proposals":                "/workflow-proposals",
+		"/workflow-proposals/{id}":           "/workflow-proposals/" + prop.ID,
+		"/workflows":                         "/workflows",
+		"/workflows/email":                   "/workflows/email",
+		"/workflows/voice-memos":             "/workflows/voice-memos",
+		"/workflows/{id}":                    "/workflows/" + wf,
+		"/workflows/{id}/versions/{version}": "/workflows/" + wf + "/versions/1",
+		"/workflow-runs/{id}":                "/workflow-runs/" + run,
+		"/credentials":                       "/credentials",
+		"/ssh-targets":                       "/ssh-targets",
+		"/ended-runs/{day}":                  "/ended-runs/2026-12-25",
+		"/usage":                             "/usage",
+		"/resources":                         "/resources",
+		"/bots":                              "/bots",
+		"/bots/{slug}":                       "/bots/chief",
+		"/bots/{slug}/pages/{name}":          "/bots/chief/pages/weekly-plan",
+		"/bots/channels":                     "/bots/channels",
+		"/bots/channels/{channel}":           "/bots/channels/general",
+		"/bots/{slug}/{channel}/{topic}":     "/bots/channels/general/" + posted.Topic.ID,
+		"/bots-next":                         "/bots-next",
+		"/bots-next/{rest...}":               "/bots-next/chief",
 	}
 	return SitePages{Pages: pages, Workflow: wf, Run: run, Proposal: prop.ID, Schedule: schedule}
 }

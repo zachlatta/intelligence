@@ -17,8 +17,7 @@ func TestMain(m *testing.M) {
 }
 
 // TestPublishStoresTheCatalogUnderTheDigest: a published image is a runtime_images row keyed by
-// its digest, and its catalog reads like a host's provider_models through runtime_image_models,
-// for every account's read-only role.
+// its digest, and every account's read-only role reads the models in its catalog.
 func TestPublishStoresTheCatalogUnderTheDigest(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -68,8 +67,9 @@ func TestPublishStoresTheCatalogUnderTheDigest(t *testing.T) {
 	if ref != m.Ref() || version != m.Version || by != "builder-1" || ca != m.GatewayCA || !at.Equal(s.Now()) || claude != "2.1.332" {
 		t.Errorf("row = %s %s %s %s %s %s", ref, version, by, ca, at, claude)
 	}
-	rows, err := r.Query(ctx, `SELECT provider, id, thinking, default_thinking FROM runtime_image_models
-		WHERE digest = $1 ORDER BY provider, position`, m.Digest)
+	rows, err := r.Query(ctx, `SELECT p ->> 'name', m ->> 'id', ARRAY(SELECT jsonb_array_elements_text(m -> 'thinking')), coalesce(m ->> 'defaultThinking', '')
+		FROM runtime_images, jsonb_array_elements(catalog) p, jsonb_array_elements(p -> 'models') m
+		WHERE digest = $1 ORDER BY 1`, m.Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestPublishStoresTheCatalogUnderTheDigest(t *testing.T) {
 	}
 	want := "antigravity/gemini-4-neon/high/ claude/claude-opus-5-5/low,high/high codex/gpt-5.5//"
 	if strings.Join(lines, " ") != want {
-		t.Errorf("runtime_image_models = %v, want %s", lines, want)
+		t.Errorf("the catalog's models = %v, want %s", lines, want)
 	}
 	if _, err := r.Exec(ctx, `DELETE FROM runtime_images`); err == nil {
 		t.Error("the read-only role deleted runtime_images")

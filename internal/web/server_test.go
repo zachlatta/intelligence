@@ -374,7 +374,7 @@ func TestHomePageSurfacesBranchDiffAndSubAgents(t *testing.T) {
 	}
 }
 
-// TestDurationsReadAlike: a step's time, a schedule run's and an agent's CPU read the same way.
+// TestDurationsReadAlike: a step's time and an agent's CPU read the same way.
 func TestDurationsReadAlike(t *testing.T) {
 	t.Parallel()
 	for d, want := range map[time.Duration]string{
@@ -384,16 +384,6 @@ func TestDurationsReadAlike(t *testing.T) {
 		if got := humanDuration(d); got != want {
 			t.Errorf("humanDuration(%v) = %q, want %q", d, got, want)
 		}
-	}
-	start := time.Date(2026, 11, 9, 9, 0, 0, 0, time.UTC)
-	if got := runDuration(start.Add(time.Hour+4*time.Minute), hostclient.ScheduleRun{StartedAt: start}); got != "1h 4m" {
-		t.Errorf("runDuration so far = %q", got)
-	}
-	if got := runDuration(start, hostclient.ScheduleRun{StartedAt: start, EndedAt: start.Add(2*time.Minute + 15*time.Second)}); got != "2m 15s" {
-		t.Errorf("runDuration = %q", got)
-	}
-	if got := runDuration(start, hostclient.ScheduleRun{}); got != "" {
-		t.Errorf("runDuration not started = %q", got)
 	}
 	for secs, want := range map[float64]string{4.25: "4.2s", 180: "3m 0s", 3725: "1h 2m"} {
 		if got := dur(secs); got != want {

@@ -735,22 +735,29 @@ all there is.
   line says so, with **Try again**; it also loads by itself once the phone is back online.
 
 
-### Schedules
+### Schedules on a host
 
-A Paseo schedule runs a prompt on a cadence, each time in a new agent (or, for schedules made from
-inside an agent, in that agent). The daemon pushes nothing when a schedule changes, so the host
-lists them with every status read (every 15 seconds), on each new stream and right after each
-schedule command, and sends a `schedules` frame when they changed: the schedules whole, and the
-newest 50 runs of each schedule that changed (a run's output and error cut at 64 KB). A host sends a
-schedule command's change before its result, so a page that reloads when the command succeeds
-shows it.
+Recurring work runs as workflow schedules (below). A host's own Paseo daemon can still have schedules:
+each runs a prompt on a cadence on that host alone. Intelligence makes, edits, resumes and runs none of
+them. It keeps what shows that none runs, in `hosts.engine_schedules`: the `id`, `name`, `status`
+(`active`, `paused` or `completed`), `provider` and `next_run_at` of each. This lists the active ones,
+and should find none:
 
-The server replaces the host's schedules with each frame and adds to the runs it keeps, so the run
-history outlives what the host sends; a schedule's runs go with it. A daemon that cannot list
-schedules (one older than 0.15) is recorded in `hosts.schedules_error` and the last schedules are
-kept. A schedule's agent settings can hold MCP servers (with credentials), a system prompt and
-provider options: those are never read. A run's agent is usually archived when it finishes, and
-with it its transcript, so a run keeps the agent's id and its last message (`output`).
+```sql
+SELECT name AS host, s->>'id' AS id, s->>'name' AS schedule, s->>'provider' AS provider, s->>'next_run_at' AS next_run_at
+FROM hosts, jsonb_array_elements(engine_schedules) s WHERE s->>'status' = 'active'
+```
+
+The daemon pushes nothing when a schedule changes, so the host lists them with every status read (every
+15 seconds), on each new stream and right after a command to pause or delete one, and sends a `schedules`
+frame when any of those fields changed. The frame takes the place of the last one. An older host client
+sends more of each schedule and its runs, which the server ignores. A daemon that cannot list schedules (one
+older than 0.15) is recorded in `hosts.schedules_error`, and the last list is kept. A schedule's agent settings can hold
+MCP servers (with credentials), a system prompt and provider options: those are never read.
+
+When a provider's plan is off, its active schedules are paused: as it is turned off, and when a host
+reports one later. `pause_schedule` and `delete_schedule` are the two commands for them
+([Commands](architecture.md#commands)).
 
 ### Workflow schedules
 
@@ -847,8 +854,7 @@ names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces
 `"runsMayEnd"` lets its V2 runs end it, `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
 only, with `{"version"}`: Approved as read, above) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Create and update accept a browser session or a host key.
 Pause, resume, run and delete require the owner's browser session. A host key gets 403 and
-directions for filing the corresponding proposal. `/schedules` lists them above the Paseo daemon
-schedules.
+directions for filing the corresponding proposal. `/schedules` lists them.
 
 #### Slots that did not run
 
@@ -1226,25 +1232,22 @@ spawning an LLM orchestrator (`orchestrator_id` stays empty, zero orchestrator t
 
 #### Test observations (V2)
 
-`workflow_test_results` is an account-scoped SQL view of diagnostic evidence.
-A row identifies a run and its zero-based step, an invocation (`attempt`), a
-`try_no` within it, a check and, when available, a top-level Go test. For example,
-to find failures and reruns of a particular test on a run, replace the UUID and
-the package path and function name below.
+`workflow_test_attempts` has one row for each invocation that ran tests (`attempt`), with its run
+and zero-based step: diagnostic evidence, readable with SQL. `checks` is a JSON array of its checks, each with its
+`verdict`, its `try` within the invocation, and the top-level Go tests it named. A test's key is the
+SHA-256 of its package path, a slash and its name. For example, a run's results:
 
 ```sql
-SELECT run_id, step, source, recorded_at, attempt, try_no, check_no, test_no,
-       check_key, check_result, test_key, result, reason, coverage
-FROM workflow_test_results
-WHERE account_id = (SELECT current_account_id())
-  AND run_id = '11111111-1111-4111-8111-111111111111'
-  AND step BETWEEN 2 AND 6
-  AND recorded_at >= now() - interval '7 days'
-  AND (test_key IS NULL OR test_key = encode(sha256(convert_to(
-      'example.org/demo/TestRead', 'UTF8')), 'hex'))
-ORDER BY recorded_at DESC, attempt, try_no, check_no, test_no
-LIMIT 200;
+SELECT a.recorded_at, a.source, a.step, c ->> 'check' AS check_key, c ->> 'verdict' AS check_result,
+       t ->> 'key' AS test_key, coalesce(t ->> 'result', c ->> 'state', 'missing') AS result
+FROM workflow_test_attempts a
+LEFT JOIN LATERAL jsonb_array_elements(a.checks) c ON true
+LEFT JOIN LATERAL jsonb_array_elements(c -> 'tests') t ON true
+WHERE a.run_id = '11111111-1111-4111-8111-111111111111'
+ORDER BY a.recorded_at DESC LIMIT 200;
 ```
+
+A merge train's row has no `run_id`: it is of the members in `train_requests` (`repo_land_requests.id`).
 
 - **Agent tests.** In new V2 containers for this repository, the agent PATH
   wraps `go test`. It reports the start through the run socket before starting
@@ -1261,25 +1264,23 @@ LIMIT 200;
 - **Automatic work.** A gate uses the command's step, a land the request's
   step and a container train each member's step at assignment. Attempts use
   command IDs, including on redelivery. A land retains earlier tries even
-  when the base moves. A train shares one observation among members. Count
-  it once by attempt, try, check and test position. Try 1 is the train, 2 the
+  when the base moves. A train has one row for all its members. Try 1 is the train, 2 the
   base probe and later probes test prefixes. Probes do not attribute failures
   to individual changes. A replacement train gets a new command ID.
-- **Interpretation.** `check_result` is the enclosing process or check status.
+- **Interpretation.** `verdict` is the enclosing process or check status.
   Only a paired Go run and terminal event in a finished package yields a
   test result. Automatic commands keep their existing arguments. A direct
   `go test -json` check with simple arguments can provide named results.
-  Shell scripts, ordinary text and truncated tails cannot. A null test key
-  means no individual evidence. `missing`, `unknown`, `cached`, `skipped`,
-  `truncated` and `no_tests` never imply a passing test. Coverage applies to
+  Shell scripts, ordinary text and truncated tails cannot. A check without
+  `tests` has no individual evidence. `missing`, `unknown`, `cached`, `skipped`,
+  `truncated` and `no_tests` never imply a passing test. A check's `state` applies to
   the whole invocation, so a truncated report may contain some complete
-  results. A repeated test within a command has a separate `test_no`.
+  results. A test repeated within a command is listed again.
 - **Bounds and trust.** Each run accepts up to 256 agent attempts with 8192
   results apiece. Automatic checks keep up to 48 results per check, favoring
-  failures. Test keys hash the full package path, slash and top-level name.
-  Subtest names are discarded. Check keys use fixed labels or a digest.
-  Reasons are fixed categories. No command, output, session transcript or
-  assertion message goes into `workflow_test_attempts`. The view supplies
+  failures. Subtest names are discarded. Check keys use fixed labels or a digest.
+  No command, output, session transcript or
+  assertion message goes into `workflow_test_attempts`. It supplies
   no evidence for sign-off or permission to land. There is no backfill.
 
 #### Gate attestations (V2)
@@ -3148,9 +3149,9 @@ Read all sends through `workflow_run_answers`, scoped to the run’s account. Wo
 run page measure asked-to-answered minutes to the first **checked** answer, with the earlier
 unchecked send time shown separately when it differs. Both pages visibly mark runs with only
 unchecked sends. Succeeded/failed runs expecting an answer are flagged when none is checked.
-`workflow_runs_unanswered` lists expected requests older than 30 minutes without a checked
-answer, including queued/starting runs, excluding canceled runs. Its `has_unchecked_sends` column
-distinguishes silence from unchecked sends. Unsent drafts never count as sends.
+A run owes an answer while `workflow_run_answer_status` has no `answered_at` for it and it expected one;
+the MCP guide (`intelligence readme`) has the query for those overdue, which tells silence from
+unchecked sends. Unsent drafts never count as sends.
 
 A run can also settle its answer without a send of its own, once, in
 `workflow_run_answer_resolutions` (an identical retry is accepted, a different one refused):
@@ -3163,13 +3164,12 @@ intelligence workflow answer --run <UUID> --not-needed '<why no answer is due>'|
 - **Steered**: the run handed its request to another run of the account (for example, a voice memo
   that steers a running deck run's agent). The other run's first checked answer sent at or after
   the handover (`--sent-at`, default now) answers it too, following chains of steers; a steer that
-  would loop is refused. Until then the run stays in `workflow_runs_unanswered`, whose
-  `steered_to` column names the run it waits on.
+  would loop is refused. Until then the run is unanswered, and `steered_to` names the run it waits on.
 - **Not needed**: the input was not a request (a recorded meeting, a retracted or duplicate
-  request). The reason is required; the run leaves the view.
+  request). The reason is required; the run owes no answer.
 - **Legacy**: migration 0050 marked, once, every run that expected an answer, was created before
   migration 0047 ran (when runs were first told to record answers) and has no checked answer. They
-  can never be answered, so they leave the view. Agents cannot record this kind.
+  can never be answered, so they owe none. Agents cannot record this kind.
 
 **Ended without an answer.** `workflow_runs_ended_unanswered` lists runs that expected an answer
 and ended `failed` or `canceled` with no checked answer, no resolution (steered, not needed or
@@ -4473,8 +4473,7 @@ The fortnight covers less frequent work while ninety-day fallback prevents a qui
 from losing useful evidence after a week. Samples themselves expire after ninety days.
 `workflow_memory_estimate` exposes the fourteen-day estimates (`repo IS NULL`: the workflow
 across repositories; `workflow_id IS NULL`: the repository across workflows).
-`workflow_memory_estimate_history` exposes the ninety-day fallback, and
-`workflow_repository_memory` retains the repository-only projection. These views and
+`workflow_memory_estimate_history` exposes the ninety-day fallback. These views and
 `workflow_runs.estimated_memory_bytes` expose the evidence and charged estimate through SQL.
 Queued selected runs refresh `estimated_memory_bytes` when `StartQueued` evaluates the queue so
 already-queued runs pick up improved estimates; running and completed runs keep their charged
@@ -4786,51 +4785,6 @@ its runs in tier 6, back in line by age, for background work such as an audit.
   the next turn, ahead of tier 4 (reason `fairness`). It takes it only if it fits now: one that needs
   more room is passed over, and the scheduled runs go on. `workflow_run_queue` shows the order without
   the turn.
-
-**Open runs per repository.** A repository lands its runs one at a time. With more open on it than it
-lands, each one that lands makes the others rebase and test again. So a new run that an agent launches
-waits while its repository has as many open runs as it lands in a day (`internal/repolimit`). **For now
-it only records**: `WORKFLOW_QUEUE_REPOSITORY_LIMIT=on` makes runs wait, for every host, when the
-server starts. While it is off, the default, every run starts as before.
-
-- **The limit** is the runs that landed on the repository in the last three days, a day, rounded up,
-  and at least 4. Runs that another run landed for them count. A repository on which none has landed in
-  14 days has no limit. Each repository is counted alone, by its origin, whichever hosts its checkouts
-  are on. Only runs of workflows with a land step (id `land`, or `land-...`) count, on both sides.
-- **Open** is a run that began and has neither landed nor ended. A run that waits for another run
-  (approved and held for it at its sign-off, or `status --waiting-on <run id>`) takes no place, so runs
-  that wait cannot fill the limit against the run they wait for. A run that nothing has touched for
-  three days takes none either. One that waits for a person does.
-- **Only the start of new work waits.** What began goes on: answered, signed, landing or tried again.
-  With the queue's order above, what is closest to landing so still goes first.
-- **Never held:** a run the owner started, or whose proposal they approved themselves; one started by
-  hand or of immediate priority; one whose blocked dependency they overrode (**Start anyway**); a
-  scheduled one; one that a live run waits for; and one that carries a
-  release train, a rollback or a fix of something broken live. Such a run says so in its brief, on a
-  line of its own: `Carries: release train`, `Carries: rollback` or `Carries: live fix`. Its title or
-  summary saying so in words does too (`workflow_run_carries`).
-- **Why it waits** is its queue reason: “example-org/app already has 9 open runs still to land, and
-  takes 8 at a time because it landed 23 in the last 3 days: this new run waits until enough of them
-  land or end”. It holds no one behind it, no other host takes it, and no burst devbox is rented for
-  it. **Start now** starts it. A V1 run whose finder is still to choose the repository waits once it has.
-  Two hosts that start runs at the same moment may each start one, so a repository may briefly have one
-  more than its limit.
-- **V2 runs** whose repository is known when they are launched wait in their pool in the same way. One
-  whose finder chooses it has begun by then, in its container: it is neither held nor recorded, and
-  counts as open from its choice on.
-
-`repository_open_runs` shows each repository now: its open runs, how many landed, its limit and whether
-it is `full`. `repository_limit_holds` has a row for each time a run was held (`enforced`), or with the
-switch off would have been: from when (`held_at`, when it started instead) until when (`released_at`),
-and why. A run that would still be waiting is not counted as open, for it would not have begun; as the
-record cannot know when a run that started too early would have ended, its waits are estimates.
-
-```sql
-SELECT h.repository, coalesce(nullif(r.task_summary, ''), r.title) AS run, h.open_runs, h.run_limit, h.held_at,
-       round(extract(epoch FROM coalesce(h.released_at, now()) - h.held_at) / 60) AS minutes, h.release_reason
-FROM repository_limit_holds h JOIN workflow_runs r ON r.id = h.run_id
-WHERE NOT h.enforced AND h.held_at > now() - interval '3 days' ORDER BY h.held_at;
-```
 
 **Room by what the host reports.** The limits above guess twice: a run whose workflow has no CPU
 history is charged a fixed 10% CPU and 0.15 load, and a host that takes too many runs is given a cap by

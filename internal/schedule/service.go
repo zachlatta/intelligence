@@ -462,7 +462,7 @@ var cronDays = map[string]string{"*": "daily", "1-5": "weekdays", "0,6": "weeken
 	"1": "Mondays", "2": "Tuesdays", "3": "Wednesdays", "4": "Thursdays", "5": "Fridays", "6": "Saturdays"}
 
 // CronText is a cron expression in words where it is a common shape ("weekdays at 10:00",
-// "hourly at :30"), else "cron <expr>". The Paseo daemon schedules' page says theirs the same way.
+// "hourly at :30"), else "cron <expr>".
 func CronText(cron string) string {
 	f := strings.Fields(cron)
 	if len(f) == 5 && f[2] == "*" && f[3] == "*" {

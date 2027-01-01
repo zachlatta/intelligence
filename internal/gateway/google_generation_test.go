@@ -514,9 +514,9 @@ func (f *geminiFixture) seedAttribution(t *testing.T) {
 	}
 }
 
-// The views reconcile an agent call with the run agent that reported its native session (guest
-// reported, never trusted), keep a checkpoint's own charge with no agent, and keep every row,
-// so the run's and the login's totals stay whole.
+// gateway_request_agents reconciles an agent call with the run agent that reported its native session (guest
+// reported, never trusted), keeps a checkpoint's own charge with no agent, and keeps every row,
+// so the run's total stays whole.
 func TestGeminiAttributionKeepsCheckpointChargesUnassigned(t *testing.T) {
 	t.Parallel()
 	f := newGeminiFixture(t)
@@ -542,20 +542,10 @@ func TestGeminiAttributionKeepsCheckpointChargesUnassigned(t *testing.T) {
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("gateway_request_agents\n got %v\nwant %v", got, want)
 	}
-	var requests, guest, unknown, ckptReq, total, guestTok, unknownTok, ckptTok, raw int64
-	if err := f.d.Owner.QueryRow(ctx, `SELECT requests, requests_guest_reported, requests_unknown, requests_checkpoint,
-		total_tokens, tokens_guest_reported, tokens_unknown, tokens_checkpoint,
-		(SELECT sum(input_tokens + cache_write_tokens + cache_read_tokens + output_tokens) FROM gateway_requests)
-		FROM gateway_attribution_totals WHERE run_id = $1`, f.runID).Scan(&requests, &guest, &unknown, &ckptReq, &total, &guestTok, &unknownTok, &ckptTok, &raw); err != nil {
-		t.Fatal(err)
-	}
-	if requests != 3 || guest != 1 || unknown != 2 || ckptReq != 1 || total != raw || total != 15+107+1009 ||
-		guestTok != 15 || unknownTok != 1116 || ckptTok != 107 {
-		t.Fatalf("totals: %d %d %d %d tokens %d %d %d %d (raw %d)", requests, guest, unknown, ckptReq, total, guestTok, unknownTok, ckptTok, raw)
-	}
-	var usage int64
-	if err := f.d.Owner.QueryRow(ctx, `SELECT sum(total_tokens) FROM run_gateway_agent_usage WHERE run_id = $1`, f.runID).Scan(&usage); err != nil || usage != raw {
-		t.Fatalf("run_gateway_agent_usage sums to %d, want %d (%v)", usage, raw, err)
+	var total, raw int64
+	if err := f.d.Owner.QueryRow(ctx, `SELECT (SELECT sum(total_tokens) FROM gateway_request_agents WHERE run_id = $1),
+		(SELECT sum(input_tokens + cache_write_tokens + cache_read_tokens + output_tokens) FROM gateway_requests)`, f.runID).Scan(&total, &raw); err != nil || total != raw {
+		t.Fatalf("the run's calls sum to %d, want %d (%v)", total, raw, err)
 	}
 }
 

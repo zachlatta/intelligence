@@ -127,7 +127,7 @@ func TestASecondRunOnTheSameDeliverableSteersIntoTheFirst(t *testing.T) {
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET requested_at=now()-interval '1 hour'`); err != nil {
 		t.Fatal(err)
 	}
-	code, unanswered := sqlPost(t, h, q(`SELECT id::text, coalesce(steered_to::text, '') FROM workflow_runs_unanswered ORDER BY steered_to NULLS FIRST`))
+	code, unanswered := sqlPost(t, h, q(`SELECT id::text, coalesce(steered_to::text, '') FROM workflow_run_answer_status WHERE answered_at IS NULL ORDER BY steered_to NULLS FIRST`))
 	if code != http.StatusOK || len(unanswered.Rows) != 2 || unanswered.Rows[0][0] != mapRun || unanswered.Rows[1][0] != quoteRun || unanswered.Rows[1][1] != mapRun {
 		t.Fatalf("unanswered: %+v", unanswered)
 	}
@@ -237,7 +237,7 @@ func TestASteeredRunIsAnsweredOnlyThroughItsTarget(t *testing.T) {
 	}
 	unanswered := func() map[string]bool {
 		t.Helper()
-		code, r := sqlPost(t, h, q(`SELECT id::text FROM workflow_runs_unanswered`))
+		code, r := sqlPost(t, h, q(`SELECT id::text FROM workflow_run_answer_status WHERE answered_at IS NULL`))
 		if code != http.StatusOK {
 			t.Fatalf("unanswered: %d", code)
 		}

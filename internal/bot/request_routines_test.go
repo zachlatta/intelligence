@@ -61,20 +61,20 @@ func TestRequestSetForLater(t *testing.T) {
 	t.Parallel()
 	f, m, id := scheduledRequest(t, true)
 	f.requestState(m.ID, "open")
-	if f.count(`SELECT count(*) FROM bot_requests_set_for_later l JOIN bot_routines r ON r.id=l.routine_id
+	if f.count(`SELECT count(*) FROM bot_pending_requests l JOIN bot_routines r ON r.id=l.routine_id
  WHERE l.asked_message_id=$1 AND l.routine_id=$2 AND l.set_for_later_at=r.run_at`, m.ID, id) != 1 ||
 		f.count(`SELECT count(*) FROM bot_open_requests`) != 0 {
 		t.Fatal("scheduled answer must be separate from the open count")
 	}
 	f.exec(`UPDATE bot_requests SET historical=true`)
 	f.exec(`UPDATE bot_routines SET run_at=now()-interval '59 minutes' WHERE id=$1`, id)
-	if f.count(`SELECT count(*) FROM bot_requests_set_for_later`) != 1 {
+	if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL`) != 1 {
 		t.Fatal("still within the hour")
 	}
 	f.exec(`UPDATE bot_routines SET run_at=now()-interval '61 minutes' WHERE id=$1`, id)
 	f.wantRoutineAttention(m.ID)
 	f.exec(`UPDATE bot_routines SET run_at=now()+interval '1 day' WHERE id=$1`, id)
-	if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE set_for_later_at>now()`) != 1 {
+	if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at>now()`) != 1 {
 		t.Fatal("moving the time must clear overdue")
 	}
 	f.exec(`UPDATE bot_routines SET status='paused',next_at=NULL WHERE id=$1`, id)
@@ -105,7 +105,7 @@ func TestRequestQuietGateFinishesAnsweredCheck(t *testing.T) {
 			f.finish(gate, hostclient.CommandFailed, nil, "Host stopped")
 			gate = f.sent(Routine{ID: id}, "host-1")
 		}
-		if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE asked_message_id=$1`, m.ID) != 1 {
+		if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL AND asked_message_id=$1`, m.ID) != 1 {
 			t.Fatal("lost the schedule while its gate was running")
 		}
 		f.answers(gate, quietGate)
@@ -235,7 +235,7 @@ func TestRequestUnprovedGateGetsAnHour(t *testing.T) {
 				f.exec(`INSERT INTO bot_routine_firings(account_id,bot_id,routine_id,kind,slot,status)
  SELECT account_id,bot_id,id,'scheduled',run_at,$2 FROM bot_routines WHERE id=$1`, id, status)
 			}
-			if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE asked_message_id=$1`, m.ID) != 1 {
+			if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL AND asked_message_id=$1`, m.ID) != 1 {
 				t.Fatal("lost the schedule before the hour")
 			}
 			f.exec(`WITH moved AS (UPDATE bot_routines SET run_at=now()-interval '61 minutes' WHERE id=$1 RETURNING *)
@@ -253,7 +253,7 @@ func TestRequestScheduleNeedsAnAnswerAndNoOtherWork(t *testing.T) {
 			f.launched(m, 1)
 		}
 		if f.count(`SELECT count(*) FROM bot_open_requests WHERE asked_message_id=$1`, m.ID) != 1 ||
-			f.count(`SELECT count(*) FROM bot_requests_set_for_later`) != 0 {
+			f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL`) != 0 {
 			t.Fatalf("answer=%v: lost ordinary open work", answered)
 		}
 	}
@@ -339,7 +339,7 @@ func TestRequestLaterRoutineResult(t *testing.T) {
 			}
 			f.exec(`UPDATE bot_turns SET status='running',host='host-1',started_at=$2 WHERE id=$1`, turn, f.clock.Now())
 			if outcome == "running" {
-				if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE asked_message_id=$1`, m.ID) != 1 {
+				if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL AND asked_message_id=$1`, m.ID) != 1 {
 					t.Fatal("a running turn is not overdue")
 				}
 				return
@@ -497,7 +497,7 @@ func TestRequestCheckDeletesItself(t *testing.T) {
 			if err := f.s.HostDeleteRoutine(f.ctx, f.ann, "host-1", turn, id); err != nil {
 				t.Fatal(err)
 			}
-			if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE routine_id=$1`, id) != 1 {
+			if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL AND routine_id=$1`, id) != 1 {
 				t.Error("lost the running check")
 			}
 			f.finishRequestCheck(turn, result)
@@ -534,7 +534,7 @@ func TestRequestPostedBeforeScheduleInSameTurn(t *testing.T) {
 	f.requestPost(m.ID, m.TurnID)
 	id := f.nextRequestCheck(m.TurnID)
 	f.says(m.TurnID, "")
-	if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE routine_id=$1 AND set_for_later_at>now()`, id) != 1 {
+	if f.count(`SELECT count(*) FROM bot_pending_requests WHERE routine_id=$1 AND set_for_later_at>now()`, id) != 1 {
 		t.Fatal("same-turn result lost")
 	}
 }
@@ -546,7 +546,7 @@ func TestRequestChainOfQuietChecks(t *testing.T) {
 		turn := f.beginRequestCheck(id)
 		id = f.nextRequestCheck(turn)
 		f.finishRequestCheck(turn, "no_change")
-		if f.count(`SELECT count(*) FROM bot_requests_set_for_later l JOIN bot_routines r ON r.id=l.routine_id
+		if f.count(`SELECT count(*) FROM bot_pending_requests l JOIN bot_routines r ON r.id=l.routine_id
  WHERE r.id=$1 AND l.set_for_later_at=r.run_at`, id) != 1 {
 			t.Fatal("lost the answer or the new schedule time")
 		}
@@ -595,7 +595,7 @@ func TestRequestLostCheckBesideAnother(t *testing.T) {
 			if loss == "answered" {
 				f.clock.Add(time.Second)
 				f.requestPost(m.ID, m.TurnID)
-				if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE routine_id=$1`, second) != 1 {
+				if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL AND routine_id=$1`, second) != 1 {
 					t.Fatal("a later answer should allow the remaining check")
 				}
 			}
@@ -626,7 +626,7 @@ func TestRequestArchiveWithPendingCheck(t *testing.T) {
 		}
 		if carried {
 			f.requestState(m.ID, "open")
-			if f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE carrier_bot_id=$1 AND routine_id=$2`, worker.ID, id) != 1 {
+			if f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL AND carrier_bot_id=$1 AND routine_id=$2`, worker.ID, id) != 1 {
 				t.Fatal("lost the live carrier")
 			}
 			continue
@@ -667,7 +667,7 @@ func TestRequestCommsResultBeforeTurnEnd(t *testing.T) {
 			f.exec(`UPDATE workflow_runs SET status='succeeded',finished_at=$2 WHERE id=$1`, run, f.clock.Now())
 		}
 		f.finishRequestCheck(turn, "notified")
-		if marked := f.count(`SELECT count(*) FROM bot_requests_set_for_later WHERE routine_id=$1`, id) == 1; marked == otherWork {
+		if marked := f.count(`SELECT count(*) FROM bot_pending_requests WHERE set_for_later_at IS NOT NULL AND routine_id=$1`, id) == 1; marked == otherWork {
 			t.Fatalf("other work ended after post=%v, marked=%v", otherWork, marked)
 		}
 		f.finishRequestCheck(f.beginRequestCheck(id), "no_change")
@@ -736,7 +736,7 @@ func TestRequestRunningCheckWithSuccessor(t *testing.T) {
 	f, m, id := scheduledRequest(t, true)
 	parent := f.beginRequestCheck(id)
 	child := f.nextRequestCheck(parent)
-	if f.count(`SELECT count(*) FROM bot_requests_set_for_later l JOIN bot_routines r ON r.id=l.routine_id
+	if f.count(`SELECT count(*) FROM bot_pending_requests l JOIN bot_routines r ON r.id=l.routine_id
  WHERE l.asked_message_id=$1 AND r.id=$2 AND l.set_for_later_at=r.run_at`, m.ID, child) != 1 ||
 		f.count(`SELECT count(*) FROM bot_open_requests`) != 0 {
 		t.Fatal("scheduling the next check interrupted the mark")

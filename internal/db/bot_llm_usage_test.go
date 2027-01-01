@@ -115,13 +115,4 @@ func TestBotLLMUsageViewAndObservabilityFolding(t *testing.T) {
 	if scope != "bot_turn" || gBotID != botID || gTurnID != routineTurnID || gRoutineID == nil || *gRoutineID != routineID {
 		t.Fatalf("gateway_request_agents got scope=%q bot=%q turn=%q routine=%v", scope, gBotID, gTurnID, gRoutineID)
 	}
-
-	// Folded into login_llm_usage_hourly (bot_turns = 2).
-	var botTurns int64
-	if err := ann.QueryRow(ctx, `SELECT bot_turns FROM login_llm_usage_hourly WHERE login_id = $1`, loginID).Scan(&botTurns); err != nil {
-		t.Fatalf("login_llm_usage_hourly: %v", err)
-	}
-	if botTurns != 2 {
-		t.Fatalf("login_llm_usage_hourly.bot_turns = %d, want 2", botTurns)
-	}
 }

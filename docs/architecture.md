@@ -238,7 +238,7 @@ The hierarchy is hosts > workspaces > agents:
   why in `paseo_error`), the daemon's version, listen address, pid, start and providers. Each
   provider carries its catalog, the models (with the thinking levels each takes) and permission
   modes the daemon lists for it (`get_providers_snapshot`, re-read with the status; a provider still
-  loading keeps the last), read one row each through the views `provider_models` and `provider_modes`.
+  loading keeps the last). The view `provider_models` has one row a model.
 - `workspaces`: each host's Paseo workspaces: a directory, local checkout or git worktree that agents
   run in (`kind`), with its status, project and its repository's main checkout (`project_root`),
   branch, diff, directory and `tags`. `listed = false` is a
@@ -261,24 +261,22 @@ The hierarchy is hosts > workspaces > agents:
   (`intelligence describe transcript_entries` says where the rest is). NUL characters,
   which Postgres cannot store, become U+FFFD.
 - `workspace_diffs`: each git workspace's diff (below): its files, each with its hunks of lines, as
-  `files` (jsonb), its totals, and why the daemon could not read it (`error`); the view
-  `workspace_diff_files` reads one changed file a row.
+  `files` (a jsonb array), its totals, and why the daemon could not read it (`error`).
 - `commands`: what the server asked a host to do (below): its kind, args, status, result or error,
   and when it was created, sent, started, finished and when it expires.
-- `schedules` and `schedule_runs`: each host's Paseo schedules and their runs (below), with the view
-  `schedule_status` (each schedule's run counts and newest run). `hosts.schedules_at` and
-  `schedules_error` say when the host last listed them, and why it could not.
+- `hosts.engine_schedules`: the schedules each host's own Paseo daemon has
+  ([Schedules on a host](workflows.md#schedules-on-a-host)). `hosts.schedules_at` and `schedules_error` say
+  when the host last listed them, and why it could not.
 - `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes`, `host_filesystems` and
   `host_admission_overrides` (optional per-host workflow queue admission limits and reserved memory/CPU
   floors, readable by the host's account via RLS): each host's resources over time, its filesystems
-  now (below), and any per-host admission overrides, with the views `host_current`, `host_days` and
-  `agent_days`.
+  now (below), and any per-host admission overrides, with the views `host_current` and `host_days`.
 - `host_gpus` and the capacity columns of `hosts` (`runtime`, `lifecycle`, `pool`, `labels`, `arch`,
   `cpus`, `mem_total`, `disk_*`, `docker_version`, `runtimes`, `gpu_error`, `run_slots`,
   `system_reserved`, `capacity_at`): what each host has to give, from its `capacity` frame, with the
   view `host_capacity` (what of it is free now). Host capacity, below.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
-  over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
+  over time (below), with the views `usage_current`, `usage_pace` and `usage_cycles`.
 - `plan_fees` (what the owner says each subscription costs a month, its currency and renewal date),
   with the views `plan_subscriptions` (the logins the Plans summary counts) and `plan_hour_value`
   (each login's gateway use in the last full hour at API prices): Plans summary, below.
@@ -392,9 +390,8 @@ The hierarchy is hosts > workspaces > agents:
   when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
   with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing) and
   `workflow_run_secret_fetches` (each time an agent fetched one: which, from which host, when; never
-  the value; Temporary secrets, below), with the views
-  `workflow_run_step_visits` (each time a run was on a step, from its moves) and
-  `workflow_run_step_times` (each step's visits and time spent, the current one to now): Workflows, below.
+  the value; Temporary secrets, below), with the view
+  `workflow_run_step_visits` (each time a run was on a step, from its moves): Workflows, below.
 - `workflow_fixed_actions` (each CI retry that a bot had made by a run with no agent: the request, who
   asked and by what authority, its times, receipt and outcome): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
 - `agent_approval_tokens` (each agent's request for a temporary approval token: the host and
@@ -436,10 +433,10 @@ The hierarchy is hosts > workspaces > agents:
   who asks, what changes in plain words and the group of equal changes it is in: Needs you, below),
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
-  whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`;
+  whether it is talk `between_bots`; the function `search_bot_messages` searches it) and `bot_routine_status`;
   `bot_requests` (the state and carrier of each owner message) and `bot_request_removed_routines` (one-time routines
   that were removed while they were for one), with the views `bot_request_facts` (linked work and endings),
-  `bot_pending_requests` (all that are open, which is `bot_open_requests` and `bot_requests_set_for_later` together),
+  `bot_pending_requests` (all that are open), `bot_open_requests` (those of them not set for later, by `set_for_later_at`),
   `bot_unseen_request_drops` (drops the owner has not seen) and `bot_request_run_stops` (stopped runs and quiet
   reasons): Bots, Still open, below;
   `bot_request_steps` (what the owner was told of the parts of a request) and `bot_run_restarts` (new runs that do
@@ -599,22 +596,19 @@ The hierarchy is hosts > workspaces > agents:
   client gateway token's `client_name`, and `workflow_runs.status`
   may be `waiting_budget`, `waiting_gateway` or `waiting_quota` (V2 runs only; V2 workflow runs). Views: `run_llm_usage` (per run, provider and model),
   `succeeded_run_costs` (a succeeded run's median and highest tokens and cost over the last 7 days, per workflow,
-  provider, model and agent role, with `outlier`) and `ended_run_spend` (where ended runs' tokens and cost went, per
-  workflow, runtime and `window_hours`), both in [What ended runs cost](runtime-and-security.md#agent-api-gateway-v2),
-  `workflow_llm_usage` (per workflow), `bot_llm_usage` (per bot and turn, provider and model:
+  provider, model and agent role, with `outlier`: [What ended runs cost](runtime-and-security.md#agent-api-gateway-v2)),
+  `bot_llm_usage` (per bot and turn, provider and model:
   `bot_id`, `bot_slug`, `bot_name`, `bot_turn_id`, `turn_kind`, `routine_id`, `runtime`, `provider`,
   `model`, `requests`, `errors`, `rate_limited`, `input_tokens`, `cache_write_tokens`,
   `cache_read_tokens`, `output_tokens`, `reasoning_tokens`, `bytes_up`, `bytes_down`, `first_at`,
   `last_at`, `turn_started_at`, `turn_finished_at`, `est_cost_usd`, `cache_write_5m_tokens` and
   `cache_write_1h_tokens`),
-  `login_llm_usage_hourly` (per login and hour, with distinct `runs` and `bot_turns`),
   `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling, and
   `holds`, the models and quota groups held on it now), `gateway_holds` (each model's or group's
   hold with its login; `held` says it is in force now),
   `gateway_token_budgets` (each gateway token's use against its cap: `scope` `run` or
   `credential`, `cap_tokens`, `used_tokens`, `remaining_tokens`, `used_fraction`, `over_cap`),
-  `run_gateway_budgets` (each V2 run's use against its newest token's cap, its live gateway tokens
-  and its newest gateway revocation: what the run page reads) and `workflow_token_baselines` (each
+  `workflow_token_baselines` (each
   workflow's median gateway tokens per succeeded run, and three times it once there are three,
   which is a new run's cap when above the server's default) and `client_gateway_tokens` (each client gateway token: `name`, `host`,
   `providers`, `cap_tokens`, `budget_usd`, `minted_at`, `last_used_at`, `used_tokens`,
@@ -647,9 +641,7 @@ The hierarchy is hosts > workspaces > agents:
   which the test command reads: Test capacity).
 - Room on a host (The run queue): `admission_checks` (what the static and the dynamic check each say
   of a run, and what they read).
-- Open runs per repository (The run queue): `repository_limit_holds` (each new run that its
-  repository's limit held, or with the switch off would have held: from when, until when and why) and
-  the view `repository_open_runs` (each repository's open runs, landings and limit now).
+- Nothing uses `repository_limit_holds`: a repository's open runs have no limit.
 - Landings (V1 and V2): `repo_land_requests` (each change handed to the merge queue, with its `handover`
   and `train_id`; each V2 run's ask to the land service; and each push that a V1 run makes itself, from when it is
   told to push. `direct_why` is why one did not go through the queue: Workflows, Where a landing goes). It
@@ -685,8 +677,7 @@ The hierarchy is hosts > workspaces > agents:
   ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
 - `devbox_spend_limits` (what an account's owner saved in Settings: `monthly_usd`, `box_usd` and
   `max_active`, NULL for the server's value) and `devbox_spend_limit_server` (the server's own values,
-  which the reconciler writes when they change). The view `devbox_spend_limit_status` has the limits in
-  force, this month's spend and how many devboxes are active (`active_now`); the view
+  which the reconciler writes when they change). The view
   `devbox_spend_limit_history` has every change (`unit` `usd` or `count`, old and new value, who, when),
   from `devbox_spend_limit_changes` for the two in dollars and `audit_events` for `max_active`.
   Settings, below.
@@ -985,17 +976,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   branches. It refuses a commit that is not on that branch, or whose blob at `path` differs from
   the blob at the branch's tip. The result is `{"content"}`, the blob as UTF-8 text, up to 512 KiB.
   A mapped project with `treeSource` (Workflows, below) sends it before a run starts.
-- `create_schedule`: `prompt`, a cadence (`every`, a duration of at least `1m` such as `30m` or
-  `1h30m`; or `cron`, five fields, with an optional `timezone`), and `agent`: `provider`, `cwd`, and
-  optionally `model`, `thinking`, `mode`, `title`, `isolation` (`worktree`, a new git worktree each
-  run, or `local`, the directory itself) and `archiveOnFinish` (default true). Optionally `name`,
-  `maxRuns`, `expiresAt` (RFC 3339) and `runNow` (run it once now too; else an `every` schedule
-  first runs one interval from now). The result names the schedule (`scheduleId`).
-- `update_schedule`: `scheduleId` and whatever changes, as for `create_schedule`; a cadence replaces
-  the old one whole, and the agent's fields change one by one (not its title). `name: ""`,
-  `maxRuns: 0` and `expiresAt: ""` clear them.
-- `pause_schedule`, `resume_schedule`, `delete_schedule` and `run_schedule`: `scheduleId`.
-  `run_schedule` succeeds once the run has started, with its `runId`; the run goes on after.
+- `pause_schedule` and `delete_schedule`: `scheduleId`, one of the host's own
+  (`hosts.engine_schedules`). Nothing makes, changes, resumes or runs one: recurring work is a
+  [workflow schedule](workflows.md#workflow-schedules).
 - `devbox_header_wipe`: no arguments. A devbox host (`HOST_DEVBOX_WIPE=on`) destroys the LUKS
   header under `/` (`devbox-wipe header --live`); any other host refuses it. Only devbox teardown
   queues it: the commands API refuses it (`deploy/devbox/README.md`).
@@ -1006,11 +989,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
 
 Delivery is at least once: a command sent down a stream that dropped before its result arrived is
 sent again when the host reconnects. Creations and messages carry the command id to Paseo as their
-idempotency key; renames, archives and schedule changes are idempotent (deleting a schedule that is
+idempotency key; renames, archives and stopping a schedule are idempotent (deleting a schedule that is
 gone succeeds); and a host remembers its last 1000 results, so a repeat gets the first result again
-without running twice. Paseo takes no idempotency key for creating or running a schedule, so those
-two rely on that memory alone: a repeat that reaches a host which restarted in between (an update)
-makes a second schedule or run. A
+without running twice. A
 command not finished by its expiry (10 minutes by default) is `expired`: never delivered, or
 delivered with no result (it may have run). A host does not start an expired command, and a result
 that arrives after expiry replaces it. One with a `deliver_by` (a bot's one-time routine with a
@@ -1184,8 +1165,7 @@ host's tool used, and when (cswap switches Claude logins).
 The views: `usage_current` (each window's latest value; `remaining_pct` is null once the window
 has reset with no reading since, and `stale` after 15 minutes without one), `usage_pace` (% left
 minus % of the window still to run: positive is under-spending), `usage_cycles` (the most of each
-window used before each reset, so how much of each week each login used), `usage_totals`
-(logins, and weeks of quota left across them, per provider), and `plan_host_auth` (each host's
+window used before each reset, so how much of each week each login used), and `plan_host_auth` (each host's
 auth status for every login: `active`, `standby`, `expiring`, `broken`, `error` or `stale`, with
 its per-host slot, `auth_source` and `login_expires_at`, shown as badges on Plans and `/`).
 
@@ -1193,8 +1173,7 @@ The Plans summary reads `plan_subscriptions` and account-local `plan_fees`. It i
 broker logins and local logins reported by a host within seven days. It excludes disabled
 providers and logins, anonymous defaults, free plans and inactive plans. Fees are optional,
 added separately for each currency. **API prices** reads `plan_hour_value` on demand for the
-previous complete hour of gateway requests. It uses the same calculation as
-`login_llm_usage_hourly.est_cost_usd` with bounds on the indexed request time. An unpriced
+previous complete hour of gateway requests, at the list price in effect at each. An unpriced
 request makes that login's hour unknown.
 
 The weekly percentage weights each fresh main `7d` window equally. Separate weekly groups
@@ -1220,7 +1199,7 @@ of a login's weekly allowance and has no fixed token or dollar equivalent.
 The workflow status command records the activity timestamp. Activity lines contain no clock
 annotations or “since” suffix; old suffixes are also removed when displayed. With no agent ETA,
 the server sums the median duration of each remaining non-signoff step from successful runs of
-the same workflow completed in the last 30 days (`workflow_run_step_times`). It prefers the same
+the same workflow completed in the last 30 days. It prefers the same
 repository for each step, falls back to that workflow in other repositories, and subtracts time
 already spent on the current visit to the step. Missing history for any remaining step leaves ETA unknown.
 These estimates exclude human sign-off time and appear as “about HH:MM (estimate)” in the runs

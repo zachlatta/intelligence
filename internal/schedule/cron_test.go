@@ -159,7 +159,7 @@ func TestCadenceText(t *testing.T) {
 	}
 }
 
-// TestCronAndEveryText: the words both schedule pages (workflow and Paseo daemon) give a cadence.
+// TestCronAndEveryText: the words that the schedule pages give a cadence.
 func TestCronAndEveryText(t *testing.T) {
 	t.Parallel()
 	for cron, want := range map[string]string{"0 7 * * *": "daily at 07:00", "30 17 * * 1-5": "weekdays at 17:30",

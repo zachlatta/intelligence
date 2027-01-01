@@ -447,7 +447,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.QueueInterval == 0 {
 		cfg.QueueInterval = workflow.QueueEvery
 	}
-	a.sched = &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now, Changes: changes, RepositoryLimit: a.wf.Limits.RepositoryLimit, QueueFailure: a.wf.ContainerQueueFailure}
+	a.sched = &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now, Changes: changes, QueueFailure: a.wf.ContainerQueueFailure}
 	if cfg.WorkflowContainerRuntime {
 		a.sched.Launch = a.wf.LaunchContainer
 	}
@@ -673,8 +673,6 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /schedules/new", a.page(func(v viewer) http.HandlerFunc { return newWorkflowSchedulePage(cfg, v) }))
 	mux.HandleFunc("GET /schedules/{id}", a.page(func(v viewer) http.HandlerFunc { return workflowSchedulePage(cfg, v) }))
 	a.routeWorkflowSchedules(mux)
-	mux.HandleFunc("GET /hosts/{host}/schedules/new", a.page(func(v viewer) http.HandlerFunc { return newSchedulePage(cfg, v.reg) }))
-	mux.HandleFunc("GET /hosts/{host}/schedules/{id}", a.page(func(v viewer) http.HandlerFunc { return schedulePage(cfg, v.reg) }))
 	// workflows: written through the API, read through the account's role; a host's agents move runs with its key
 	mux.HandleFunc("POST /api/workflow-proposals", a.hostWrite(a.proposeWorkflow))
 	mux.HandleFunc("POST /api/workflow-proposals/{id}/comments", a.write(a.reviewerComment))

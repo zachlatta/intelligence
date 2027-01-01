@@ -53,9 +53,8 @@ func TestRunAnswersAndUnansweredRequests(t *testing.T) {
 	if code != 200 || len(result.Rows) != 2 || result.Rows[0][0] != "draft-send" || result.Rows[1][1] != true {
 		t.Fatalf("answers: %d %+v", code, result)
 	}
-	code, result = sqlPost(t, h, q(`SELECT id FROM workflow_runs_unanswered`))
-	if code != 200 || len(result.Rows) != 4 {
-		t.Fatalf("unanswered: %d %+v", code, result)
+	if got := unanswered(t, h); len(got) != 4 {
+		t.Fatalf("unanswered: %v", got)
 	}
 	for _, path := range []string{"/workflows", "/workflow-runs/" + runs[3]} {
 		page := get(t, h, path, nil)
@@ -65,11 +64,9 @@ func TestRunAnswersAndUnansweredRequests(t *testing.T) {
 	}
 	ts := h.(*testServer)
 	bob := extraAccountFor(t, ts, "other-reader")
-	for _, table := range []string{"workflow_run_answers", "workflow_runs_unanswered"} {
-		rec := call(t, h, "GET", "/api/sql?q=SELECT+count(*)+FROM+"+table, "", nil, sessionFor(t, ts.Store, bob))
-		if !strings.Contains(rec.Body.String(), `"rows":[[0]]`) {
-			t.Fatalf("cross-account read: %s", rec.Body)
-		}
+	rec := call(t, h, "GET", "/api/sql?q=SELECT+count(*)+FROM+workflow_run_answers", "", nil, sessionFor(t, ts.Store, bob))
+	if !strings.Contains(rec.Body.String(), `"rows":[[0]]`) {
+		t.Fatalf("cross-account read: %s", rec.Body)
 	}
 	page := get(t, h, "/workflow-runs/"+runs[4], nil).Body.String()
 	if !strings.Contains(page, "checked-send") || !strings.Contains(page, "draft-send") {
@@ -108,8 +105,7 @@ func TestRequestTimeMigrationBackfillsAndToleratesBadDates(t *testing.T) {
 	voice := startRun(t, h, voiceWF, "Voice memo: Example\nRecorded: 2026-11-11T12:00:00Z\n")
 	bad := startRun(t, h, wf, "Example email\nDate: invalid date\n")
 	// later migrations build on 0047's answers: they are undone and run again too
-	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_runs_unanswered;
- DROP VIEW workflow_runs_ended_unanswered;
+	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_runs_ended_unanswered;
  DROP VIEW workflow_run_answer_status;
  DROP VIEW workflow_run_reply_threads;
  DROP TABLE workflow_run_answer_resolutions;

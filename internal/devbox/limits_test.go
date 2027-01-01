@@ -3,7 +3,6 @@ package devbox_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -357,40 +356,37 @@ func TestRaisingTheMonthlyLimitRearmsBudgetAlerts(t *testing.T) {
 	}
 }
 
-// devbox_spend_limit_status says in SQL what the server enforces, the server's own values included.
-func TestSpendLimitStatusViewMatchesTheServer(t *testing.T) {
+// SQL can read what the server enforces: what the account saved (devbox_spend_limits), else the
+// server's own value (devbox_spend_limit_server).
+func TestSpendLimitTablesMatchTheServer(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	now := time.Now().UTC()
 	rec, _ := newTestDetector(f, devbox.NewFakeProvider("hetzner_auction"), &fakePush{}, &now)
-	rec.MonthlyBudgetUSD, rec.BoxSpendCapUSD = 75, 5
+	rec.MonthlyBudgetUSD, rec.BoxSpendCapUSD, rec.MaxActiveBoxes = 75, 5, 2
 	ctx := context.Background()
-	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, state, created_at, hard_expires_at, accrued_usd)
-		VALUES ($1, 'devbox-now', 'hetzner_auction', 1, 'deleted', $2, $2, 4.5), ($1, 'devbox-old', 'hetzner_auction', 1, 'deleted', $3, $3, 7)`,
-		f.accountID, now, now.AddDate(0, -2, 0))
-	row := func() string {
+	check := func(step string, want devbox.SpendLimits) {
 		t.Helper()
 		if err := rec.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
-		var monthly, box, spent float64
-		var savedMonthly *float64
-		if err := f.d.Owner.QueryRow(ctx, `SELECT monthly_usd, box_usd, saved_monthly_usd, month_spent_usd FROM devbox_spend_limit_status WHERE account_id = $1`, f.accountID).
-			Scan(&monthly, &box, &savedMonthly, &spent); err != nil {
+		var got devbox.SpendLimits
+		if err := f.d.Owner.QueryRow(ctx, `SELECT coalesce(l.monthly_usd, s.monthly_usd), coalesce(l.box_usd, s.box_usd), coalesce(l.max_active, s.max_active)
+			FROM devbox_spend_limit_server s LEFT JOIN devbox_spend_limits l ON l.account_id = $1`, f.accountID).
+			Scan(&got.MonthlyUSD, &got.BoxUSD, &got.MaxActive); err != nil {
 			t.Fatal(err)
 		}
-		l, err := rec.SpendLimits(ctx, f.accountID)
-		if err != nil || l.MonthlyUSD != monthly || l.BoxUSD != box {
-			t.Errorf("view says $%v and $%v, the server enforces %+v (%v)", monthly, box, l, err)
+		if got.MonthlyUSD != want.MonthlyUSD || got.BoxUSD != want.BoxUSD || got.MaxActive != want.MaxActive {
+			t.Errorf("%s: the tables say %+v, want %+v", step, got, want)
 		}
-		return fmt.Sprintf("%v %v %v %v", monthly, box, savedMonthly != nil, spent)
+		l, err := rec.SpendLimits(ctx, f.accountID)
+		if err != nil || l.MonthlyUSD != got.MonthlyUSD || l.BoxUSD != got.BoxUSD || l.MaxActive != got.MaxActive {
+			t.Errorf("%s: the tables say %+v, the server enforces %+v (%v)", step, got, l, err)
+		}
 	}
-	if got := row(); got != "75 5 false 4.5" {
-		t.Errorf("with nothing saved: %s", got)
-	}
+	check("nothing saved", devbox.SpendLimits{MonthlyUSD: 75, BoxUSD: 5, MaxActive: 2})
 	saveLimit(t, rec, f, devbox.LimitMonthly, ptr(12.0))
-	rec.BoxSpendCapUSD = 4 // a deploy changed the env
-	if got := row(); got != "12 4 true 4.5" {
-		t.Errorf("after saving $12 and a new server value: %s", got)
-	}
+	saveMaxActive(t, rec, f, ptr(4))
+	rec.BoxSpendCapUSD, rec.MaxActiveBoxes = 4, 3 // a deploy changed the env
+	check("$12 and 4 saved, and new server values", devbox.SpendLimits{MonthlyUSD: 12, BoxUSD: 4, MaxActive: 4})
 }

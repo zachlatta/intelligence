@@ -34,19 +34,13 @@ func TestExpectedAnswersRequireCheckedSendsAndExcludeCanceledAndTasks(t *testing
 			if code != 200 || len(r.Rows) != 1 || r.Rows[0][0] != expected {
 				t.Fatalf("expectation %s: %+v", trigger, r)
 			}
-			overdue := expected && status != "canceled"
-			checkView := func(unchecked bool) {
+			checkAnswered := func(want bool) {
 				t.Helper()
-				code, r := sqlPost(t, h, q("SELECT has_unchecked_sends FROM workflow_runs_unanswered WHERE id='"+run+"'"))
-				n := 0
-				if overdue {
-					n = 1
-				}
-				if code != 200 || len(r.Rows) != n || (n == 1 && r.Rows[0][0] != unchecked) {
-					t.Fatalf("view %s/%s: %+v", trigger, status, r)
+				code, r := sqlPost(t, h, q("SELECT answered_at IS NOT NULL FROM workflow_run_answer_status WHERE id='"+run+"'"))
+				if code != 200 || len(r.Rows) != 1 || r.Rows[0][0] != want {
+					t.Fatalf("answered %s/%s: %+v", trigger, status, r)
 				}
 			}
-			checkView(false)
 			page := get(t, h, "/workflow-runs/"+run, nil).Body.String()
 			terminal := status == "succeeded" || status == "failed"
 			if strings.Contains(page, "No answer recorded") != (expected && terminal) {
@@ -68,7 +62,7 @@ func TestExpectedAnswersRequireCheckedSendsAndExcludeCanceledAndTasks(t *testing
 			if code != 200 || len(r.Rows) != 1 || r.Rows[0][1] != true {
 				t.Fatalf("server time: %+v", r)
 			}
-			checkView(true)
+			checkAnswered(false)
 			for _, path := range []string{"/workflows", "/workflow-runs/" + run} {
 				page := get(t, h, path, nil).Body.String()
 				if !strings.Contains(page, "Only unchecked sends") {
@@ -76,8 +70,7 @@ func TestExpectedAnswersRequireCheckedSendsAndExcludeCanceledAndTasks(t *testing
 				}
 			}
 			post(`{"channel":"email","messageId":"checked-example","sentAt":"2026-11-12T20:00:00Z","checked":true}`)
-			overdue = false
-			checkView(true)
+			checkAnswered(true)
 		}
 	}
 }
