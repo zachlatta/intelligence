@@ -127,6 +127,9 @@ func IsImage(mediaType string) bool {
 	return false
 }
 
+// Dir has the delivery copies of an agent's attachments, in its working directory.
+const Dir = ".factory-scratch/attachments"
+
 // Path is where the host writes i's delivery copy, relative to the agent's working directory.
 func (i Image) Path() string {
 	ext := ""
@@ -142,7 +145,7 @@ func (i Image) Path() string {
 	if ext == "" {
 		ext = "bin"
 	}
-	return ".factory-scratch/attachments/" + i.ID + "." + ext
+	return Dir + "/" + i.ID + "." + ext
 }
 
 // SafeDisplayName returns a single-line, prompt-safe basename for display in agent prompts.

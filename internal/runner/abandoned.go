@@ -320,8 +320,8 @@ func isRuntimeWorkSkip(workDir, name, repoName string) bool {
 }
 
 // preserveAbandonedWork moves ALL non-credential work entries under runDir/work/ (primary
-// checkout, second clones, linked worktrees, loose files including *.tmp or guest recovery.json)
-// into <StateDir>/recovered/<run12>-g<gen>/work/, keeping cleanup metadata separately in
+// checkout, second clones, linked worktrees, loose files including *.tmp or guest recovery.json),
+// without their attachments, into <StateDir>/recovered/<run12>-g<gen>/work/, keeping cleanup metadata separately in
 // <StateDir>/recovered/<run12>-g<gen>/recovery.json so no guest filename can collide with or be
 // overwritten by cleanup metadata.
 func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, containerID string, gen int) (recoveryInfo, error) {
@@ -334,6 +334,9 @@ func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, contai
 	dstWork := filepath.Join(dstRoot, recoveredWorkSubdir)
 
 	workDir := filepath.Join(runDir, "work")
+	if err := dropAttachments(workDir); err != nil {
+		return recoveryInfo{}, err
+	}
 	entries, err := os.ReadDir(workDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return recoveryInfo{}, err

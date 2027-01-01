@@ -1271,7 +1271,9 @@ references in the prompt with those file paths. Workflows deliver copies to both
 and the orchestrator in its new workspace, and to the orchestrator's working directory on replies
 and additional input; the prompt tells it to pass the paths to sub-agents. Files are written to disk
 for the agent's file- and image-reading tools, rather than base64 in the model prompt. Host copies
-and uploaded files currently remain until their directory or account is removed.
+and uploaded files currently remain until their directory or account is removed. A V2 run's agents get
+theirs under the same paths, in the container ([Run containers](runtime-and-security.md#run-containers-v2),
+Attachments), and those copies go with it.
 
 Session chat supports images with Steer, Interrupt, and Queue, including images without text.
 After the server accepts the message, its previews clear; a failed submission keeps them for retry.

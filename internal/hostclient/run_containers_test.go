@@ -27,6 +27,14 @@ type fakeRunContainers struct {
 	verifies   []string
 	verifyCmds []string
 	failNext   error
+	work       string // RunWorkDir's answer
+}
+
+func (f *fakeRunContainers) RunWorkDir(string) (string, error) {
+	if f.work == "" {
+		return "", runner.ErrNoRun
+	}
+	return f.work, nil
 }
 
 func (f *fakeRunContainers) Land(_ context.Context, q runner.LandRequest) (runner.LandResult, error) {

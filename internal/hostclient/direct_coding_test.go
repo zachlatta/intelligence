@@ -41,6 +41,7 @@ func (f *fakeDirectRunner) Verify(context.Context, string, string, string, strin
 	return runner.VerifyResult{}, nil
 }
 func (f *fakeDirectRunner) Paseo(context.Context, string) (*paseo.Client, error) { return nil, nil }
+func (f *fakeDirectRunner) RunWorkDir(string) (string, error)                    { return "", runner.ErrNoRun }
 func (f *fakeDirectRunner) DirectTurn(_ context.Context, spec runner.DirectTurnSpec) (runner.DirectTurnResult, error) {
 	f.turnSpec = spec
 	return runner.DirectTurnResult{AgentID: "ag-direct-1", Status: "idle", Head: strings.Repeat("a", 40), Ahead: 1}, nil

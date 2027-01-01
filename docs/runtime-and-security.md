@@ -1730,6 +1730,13 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `ws://localhost/ws` (`runner.PaseoSockURL`): the socket carries the connection, but the daemon
   sees the URL's host as `Host` and its DNS-rebinding guard answers a non-loopback one with 403.
   `paseotest` refuses one the same way.
+- **Attachments.** The files given with a run or with a message to it are written before the agent starts or gets
+  the message, at `.factory-scratch/attachments/<uuid>.<ext>` in the agent's working directory (`/work/home` or the
+  checkout), as on a V1 host. The host writes them through the run's `work/` directory (`Manager.RunWorkDir`) and
+  opens everything in it through an `os.Root`, as the run's agents can put a link anywhere: one that leads out of
+  `work/`, or an agent that works outside `/work`, fails the command, and nothing is started or sent. A `.gitignore`
+  beside the files has Git ignore them, so no checkpoint or sign-off has them. They go with the container's directory,
+  and work that stays on the host without its container (a kept checkout, `recovered/`) stays without them.
 - **Claude models.** Paseo's built-in Claude list is fixed per release, and a permanent host may have
   newer models added by hand to its Paseo config (`agents.providers.claude.additionalModels`), which
   a run can then be given. So the create command carries `claudeModels`: every Claude model the
