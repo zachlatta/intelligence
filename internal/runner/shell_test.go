@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -856,9 +857,18 @@ func TestAttachArgs(t *testing.T) {
 func TestDockerAttach(t *testing.T) {
 	t.Parallel()
 	docker := filepath.Join(t.TempDir(), "docker")
-	if err := os.WriteFile(docker, []byte("#!/bin/sh\nread code; [ \"$code\" != wait ] || exec sleep 20; echo \"got $code\"; exit \"$code\"\n"), 0o755); err != nil {
-		t.Fatal(err)
+	// A parallel fork can inherit a writable descriptor until exec,
+	// leaving this fixture temporarily busy when Attach starts it.
+	writeDocker := func(script string) {
+		t.Helper()
+		syscall.ForkLock.RLock()
+		err := os.WriteFile(docker, []byte("#!/bin/sh\n"+script+"\n"), 0o755)
+		syscall.ForkLock.RUnlock()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
+	writeDocker(`read code; [ "$code" != wait ] || exec sleep 20; echo "got $code"; exit "$code"`)
 	var out bytes.Buffer
 	code, err := Docker{Command: docker}.Attach(t.Context(), "c", "1:1", WorkDir, nil, ShellSpec{Stdin: strings.NewReader("5\n"), Stdout: &out})
 	if err != nil || code != 5 || out.String() != "got 5\n" {
@@ -870,9 +880,7 @@ func TestDockerAttach(t *testing.T) {
 	if _, err := (Docker{Command: docker}).Attach(ctx, "c", "1:1", WorkDir, nil, ShellSpec{Stdin: strings.NewReader("wait\n")}); !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > 10*time.Second {
 		t.Errorf("Attach = %v after %s", err, time.Since(began))
 	}
-	if err := os.WriteFile(docker, []byte("#!/bin/sh\nkill -PIPE $$\n"), 0o755); err != nil { // its reader went away
-		t.Fatal(err)
-	}
+	writeDocker("kill -PIPE $$") // its reader went away
 	if code, err := (Docker{Command: docker}).Attach(t.Context(), "c", "1:1", WorkDir, nil, ShellSpec{}); err != nil || code != 141 {
 		t.Errorf("killed by a signal = %d %v", code, err)
 	}
