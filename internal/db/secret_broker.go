@@ -65,8 +65,8 @@ func EnsureSecretBrokerRole(ctx context.Context, p *pgxpool.Pool, role, password
 
 // CheckSecretBrokerRole verifies the pool connects as the broker's role and no more: a member of
 // SecretBrokerGroup, not a superuser, not able to create roles or databases or to bypass row-level
-// security, owning no table, and able to write only derived_credentials, audit and secret_* tables. The
-// broker refuses to start otherwise, so it never runs as the server's owner.
+// security, owning no table, and able to delete nothing and to write only the columns of
+// secretBrokerWrites. The broker refuses to start otherwise, so it never runs as the server's owner.
 func CheckSecretBrokerRole(ctx context.Context, p *pgxpool.Pool) error {
 	var super, createRole, createDB, bypass, member bool
 	if err := p.QueryRow(ctx, `SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls,
@@ -89,30 +89,39 @@ func CheckSecretBrokerRole(ctx context.Context, p *pgxpool.Pool) error {
 	}
 	if !super {
 		rows, err := p.Query(ctx, `SELECT c.relname, pg_get_userbyid(c.relowner) = current_user,
-				has_table_privilege(current_user, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
-				OR has_any_column_privilege(current_user, c.oid, 'INSERT, UPDATE')
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY 1`)
+				has_table_privilege(current_user, c.oid, 'DELETE, TRUNCATE, TRIGGER'),
+				coalesce(array_agg(a.attname::text ORDER BY a.attnum) FILTER (WHERE has_column_privilege(current_user, c.oid, a.attnum, 'INSERT')), '{}'),
+				coalesce(array_agg(a.attname::text ORDER BY a.attnum) FILTER (WHERE has_column_privilege(current_user, c.oid, a.attnum, 'UPDATE')), '{}')
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') GROUP BY c.oid, c.relname, c.relowner ORDER BY 1`)
 		if err != nil {
 			return err
 		}
 		type rel struct {
-			name         string
-			owns, writes bool
+			name           string
+			owns, removes  bool
+			insert, update []string
 		}
 		rels, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (rel, error) {
 			var v rel
-			return v, r.Scan(&v.name, &v.owns, &v.writes)
+			return v, r.Scan(&v.name, &v.owns, &v.removes, &v.insert, &v.update)
 		})
 		if err != nil {
 			return err
 		}
 		for _, r := range rels {
-			switch {
-			case r.owns:
+			may := secretBrokerWrites[r.name]
+			if r.owns {
 				problems = append(problems, "it owns "+r.name)
-			case r.writes && !SecretBrokerWrites(r.name):
-				problems = append(problems, "it can write "+r.name)
+			}
+			if r.removes {
+				problems = append(problems, "it can delete from "+r.name)
+			}
+			if c := beyond(r.insert, may.insert); c != "" {
+				problems = append(problems, "it can insert "+r.name+"."+c)
+			}
+			if c := beyond(r.update, may.update); c != "" {
+				problems = append(problems, "it can change "+r.name+"."+c)
 			}
 		}
 	}
@@ -122,8 +131,31 @@ func CheckSecretBrokerRole(ctx context.Context, p *pgxpool.Pool) error {
 	return nil
 }
 
-// SecretBrokerWrites is whether the broker's role may write table: derived_credentials, audit and the
-// secret_* tables, and nothing else.
-func SecretBrokerWrites(table string) bool {
-	return table == "derived_credentials" || table == "audit" || strings.HasPrefix(table, "secret_")
+// beyond is the first of got that may (names between spaces) does not name.
+func beyond(got []string, may string) string {
+	for _, c := range got {
+		if !strings.Contains(" "+may+" ", " "+c+" ") {
+			return c
+		}
+	}
+	return ""
+}
+
+// secretBrokerWrites is every column the broker's role may fill or change, by table. What is not here it may not write: no
+// column that says who a caller is, how long it is let in or what the owner decided. A release that lets the role write
+// more needs a broker that knows it running first: the one before would not start again.
+var secretBrokerWrites = map[string]struct{ insert, update string }{
+	"derived_credentials": {"account_id run_credential_id kind host upstream_ref delivery minted_at expires_at bot_turn_id",
+		"last_used_at revoked_at revoke_result"},
+	"secret_github_tokens": {"derived_credential_id account_id repo profile installation_id permissions land_lease_id sealed minted_at expires_at", "sealed"},
+	// Where what the broker mints goes next. No migration has made it yet.
+	"issued_credentials": {"id account_id kind parent_id turn_id host upstream_id delivery sealed created_at expires_at state",
+		"sealed last_used_at revoked_at revoke_result"},
+	"secret_approvals": {"account_id catalog_id run_id scope why cost_estimate shell_id", "used_at"},
+	"secret_requests":  {"account_id run_id name delivery source why access", ""},
+	"secret_events":    {"id account_id at kind run_id run_credential_id derived_credential_id host container_id secret_name delivery destination use_count first_use_at last_use_at detail caller", ""},
+	// Its own kinds of row only (the policy broker_records), from the release that drops secret_events on.
+	"audit":                {"account_id at action result actor_kind actor_id grant_id object_kind object_id run_id turn_id host data", ""},
+	"secret_broker_roots":  {"account_id name sealed created_at updated_at", "sealed updated_at"},
+	"secret_broker_status": {"account_id version capabilities started_at seen_at", "account_id version capabilities started_at seen_at"},
 }

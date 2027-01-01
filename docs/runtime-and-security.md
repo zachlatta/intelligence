@@ -537,7 +537,8 @@ moved grant as live, so runs keep their per-run approval (it fails closed); one 
 access gives read, and so does a new one before the migration, or to a run that a server which
 predates full access admitted (it records no `admitted_access`). Each broker that knows them
 writes its version and capabilities (`standing_v2_read`, `standing_v2_full`) to
-`secret_broker_status` every minute for each account with PDW; PDW settings says each is enforced
+`secret_broker_status` every minute for each account with PDW (`role_by_column` there says it checks
+its database role by column, `deploy/secret-broker/README.md`); PDW settings says each is enforced
 only when a broker that knows it reported in the last 5 minutes, and otherwise that it is saved but
 not confirmed. Deploy order: the server (which applies the migration) first, then the broker; the
 gateway is unchanged. Nothing turns on with an upgrade: each is off until the owner confirms it.

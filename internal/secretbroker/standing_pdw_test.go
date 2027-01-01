@@ -651,6 +651,11 @@ func TestStandingPDWReadBrokerSupportAndIssuerReach(t *testing.T) {
 	if s := f.standing(t, 1); !s.BrokerEnforcesStanding || s.BrokerVersion == nil || *s.BrokerVersion != "v-test" {
 		t.Fatalf("reported: %+v", s)
 	}
+	// A migration that lets the role write more asks for this first.
+	var byColumn bool
+	if err := f.d.Owner.QueryRow(ctx, `SELECT 'role_by_column' = ANY (capabilities) FROM secret_broker_status`).Scan(&byColumn); err != nil || !byColumn {
+		t.Fatalf("the broker does not say that it checks its role by column: %v", err)
+	}
 	if _, err := f.d.Owner.Exec(ctx, `UPDATE secret_broker_status SET seen_at = now() - interval '10 minutes'`); err != nil {
 		t.Fatal(err)
 	}
