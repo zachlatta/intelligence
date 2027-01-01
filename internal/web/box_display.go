@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -148,6 +149,7 @@ func (a *app) copyDisplay(ctx context.Context, d *displayEnd, client, remote *we
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ended := make(chan *int, 2)
+	var progress atomic.Bool
 	pump := func(from, to *websocket.Conn, host bool) {
 		var exit *int
 		defer func() { ended <- exit }()
@@ -163,6 +165,7 @@ func (a *app) copyDisplay(ctx context.Context, d *displayEnd, client, remote *we
 			if boxwire.Send(ctx, to, p) != nil || exit != nil || p[1] == boxwire.Detach {
 				return
 			}
+			progress.Store(true)
 		}
 	}
 	go pump(client, remote, false)
@@ -182,13 +185,20 @@ func (a *app) copyDisplay(ctx context.Context, d *displayEnd, client, remote *we
 			if _, err := a.cfg.DB.Exec(ctx, "UPDATE box_terminals SET last_activity_at=$2 WHERE id=$1 AND state='attached'", d.request.ID, a.cfg.Now()); err != nil {
 				return nil
 			}
+			// A forwarded frame proves progress on both sockets. A pong can
+			// sit behind output when the client is draining slowly. Probe
+			// only quiet relays and allow traffic to resume during a probe.
+			// A blocked send still has its own deadline in boxwire.Send.
+			if progress.Swap(false) {
+				continue
+			}
 			ping, stop := context.WithTimeout(ctx, 5*time.Second)
 			err := client.Ping(ping)
 			if err == nil {
 				err = remote.Ping(ping)
 			}
 			stop()
-			if err != nil {
+			if err != nil && !progress.Load() {
 				return nil
 			}
 		}
