@@ -56,9 +56,8 @@ type RouteKey struct {
 	Host      string
 	Session   string
 	Expires   time.Time
-	// Model is what an Antigravity generation generates with, and Group the quota group it spends
-	// (Provider.generationOf), so a pick skips the logins either is held on. Both are "" for any other
-	// request, and Group for a model the gateway cannot place.
+	// Model identifies an Antigravity generation for model holds and affinity.
+	// Group selects the quota pool for Antigravity or Claude Fable.
 	Model, Group string
 	Unclassified bool // generation whose model cannot be read
 }
@@ -119,8 +118,8 @@ func (e *ThrottledError) Error() string { return "throttled for " + e.Wait.Strin
 //     (subbroker.ReservePct) while another is not. When all are, it stays, so it cannot flap.
 //   - Choice: an unbound session gets the eligible login whose quota would expire unused first: the
 //     highest pace (subbroker.Quota, the rule of usage_pace), from the login's newest quota headers
-//     (gateway_login_state) and usage_pace. A login at the reserve comes after every other, but
-//     still serves when no other can.
+//     (gateway_login_state) and usage_pace. A login at the default reserve can still serve
+//     as a last resort. An explicit limit rules it out even for a bound session.
 //     Eligible: enabled, not needs_enroll, a live access token, not cooling.
 //   - Cooling: Cool marks a login rate-limited until the provider's reset; a session bound to it is
 //     rebound to the next best login on its next pick.
@@ -241,7 +240,7 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 	}
 	// Keep default affinity while the login's latest quota observations
 	// show room. Explicit limits always require a meter comparison.
-	if held != nil && held.headers.LimitPct == nil && !held.headers.Quota(key.Provider, now).Spent() {
+	if held != nil && held.headers.LimitPct == nil && !held.headers.HeaderQuota(key.Provider, now).Spent() {
 		return r.open(key, held)
 	}
 	if len(eligible) == 0 {

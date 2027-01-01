@@ -61,7 +61,7 @@ func TestHeaderQuota(t *testing.T) {
 		{"codex: the week as primary, an unused secondary", Codex, codex("primary-used-percent", "10", "primary-window-minutes", "10080", "primary-reset-at", unix(now.Add(7*day)),
 			"secondary-used-percent", "0", "secondary-window-minutes", "0", "secondary-reset-at", ""), Quota{Left: 90, Pace: -10}, false},
 	} {
-		got := HeaderQuota(c.provider, c.h, now)
+		got := QuotaHeaders{Headers: c.h}.HeaderQuota(c.provider, now)
 		if !near(got.Left, c.want.Left) || !near(got.Pace, c.want.Pace) || got.Spent() != c.spent {
 			t.Errorf("%s: %+v spent %v, want %+v %v", c.name, got, got.Spent(), c.want, c.spent)
 		}

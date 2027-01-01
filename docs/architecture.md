@@ -1219,7 +1219,9 @@ its per-host slot, `auth_source` and `login_expires_at`, shown as badges on Plan
 On Plans, open **Edit** next to a login’s limit to set the percentage used in each
 applicable quota window. **Use default** clears the override. `plan_fees.limit_pct` is
 keyed by owner, provider and login, like the other settings on the card. A missing row
-or null keeps the existing defaults. A limit can be saved before the first reading
+or null keeps the existing defaults. Model groups reserve 5%, and the gateway can
+still use that reserve as a last resort. Setting 95% explicitly stops routing at 95%.
+A limit can be saved before the first reading
 and survives later readings, fee edits and re-enrollment with the same identity.
 Zero pauses selection even without a reading. For positive limits the latest known
 usage blocks selection at or above the limit until reset or a lower reading.

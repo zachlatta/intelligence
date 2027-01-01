@@ -35,7 +35,8 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
 - **Plans** (`/usage`) reads broker metadata and plan usage through the same account's read-only
   role. A card matches the provider and exact email ID in `usage_accounts.account` to
   `broker_login_health.login`. A display name, slot or anonymous meter cannot establish a match.
-  Unmatched logins remain visible. Changes still use the signed-in `/api/broker/*` routes.
+  Unmatched logins remain visible. Login changes use the signed-in `/api/broker/*` routes.
+  The owner can set a limit for either kind of login through `PUT /api/usage/limit`.
 - **Alerts.** `login_alerts` shows a broker login (host `broker`) as broken when it needs enrolling
   again, or is failing with its access token gone, and as expiring when its sign-in ends within 5
   days (Claude's refresh token lasts about 30 days: `refreshTokenExpiresAt`, else 30 days from
@@ -43,8 +44,13 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   so they add no alert of their own.
 - **Leases.** `POST /api/broker/leases` (signed in; a host cannot lease itself anything) leases
   every usable broker login to one of the account's hosts for up to 24 hours. Claude logins get
-  slots 1, 2, …. A devbox starts on the Claude and the Codex login the gateway would give a new
-  session (Which login, in Agent API gateway, below); its `codex-auth.json` is that Codex login's.
+  slots 1, 2, …. The broker uses the gateway's quota ranking to choose the initial Claude
+  and Codex logins (Which login, in Agent API gateway, below). Because a default credential
+  has no model yet, the broker checks every pool on a login with a custom limit. If all
+  logins for a provider are capped, the broker skips that provider on the first lease.
+  On later syncs, a capped lease marked `noDefault` keeps its per-login files and any
+  numbered Claude slot for metering and other pools. The devbox excludes it from the
+  default credentials.
   The devbox (one where `/run/devbox-secrets` exists, `HOST_BROKER_SECRETS_DIR`) pulls
   `POST /api/broker/leases/sync` every minute with its key and writes exactly what it gets: the
   provider's own credential file with the current access token and an empty refresh token
@@ -1025,23 +1031,21 @@ each CLI behaves behind it.
   the token ends, so its prompt cache and server-side state stay on one account. An unbound session
   gets the eligible login whose quota would expire unused first: the highest pace, percent left
   minus percent of the window still to run, the lower of its 5-hour and 7-day windows (the rule of
-  `usage_pace` and `model_group_candidates`; `subbroker.Quota`). Each window is read from the
-  login's newest quota headers (`gateway_login_state.last_headers`), or from `usage_pace` where the
-  headers lack it, its reset has passed, or the reading is newer; newer headers that lack only the
-  reset take just the time to run from it. `usage_pace` gets 0.3 s: if it cannot be read, the
-  headers alone decide, and a bound session stays, so it never costs a request. A login nothing has
+  `usage_pace` and `model_group_candidates`; `subbroker.Quota`). For each window the gateway
+  compares the latest header observation (`gateway_login_state.quota_windows`, with
+  `last_headers` for older records) with the meter. It uses the meter if the header is
+  missing, expired or older. A newer header without a reset can still use the meter's
+  time remaining. If the meter query fails or exceeds 0.3 seconds, only logins without
+  custom limits can serve, using headers alone. A login nothing has
   read counts as exactly on pace (0), and equal paces go to the most left. A login with 5% or less
   left in either window (the reserve; a window that has reset is full) comes after every other, but
   still serves when no other can. An explicit usage limit on Plans overrides this fallback.
   Once any applicable window reaches that limit, even a bound session must move, and
   a request blocked by plan limits gets 429 with the earliest retry time across logins.
   Each login waits for all its limiting windows to reset. A paused plan or an unknown
-  reset gets a one-minute retry. A failed meter query excludes logins with custom limits.
+  reset gets a one-minute retry.
   A generation whose model cannot be identified checks all pools with a custom limit.
   Identifiable models check only their own and shared pools.
-  The broker also checks all pools when choosing a devbox default. On sync, a lease
-  marked `noDefault` remains available by login for metering and other pools, but
-  the devbox leaves it out of the top-level credential files.
   A bound session does not move because another login ranks higher,
   only when its own is no longer eligible, or is at the reserve while another eligible one is not.
   Eligible: enabled, not `needs_enroll`, a live access token, and not cooling. A rate-limit or
@@ -1075,8 +1079,9 @@ each CLI behaves behind it.
 
   The model is the request body's top-level `model`, read in the copy already kept for a second try;
   no body is stored. A generation whose model cannot be read (a body over 32 MiB, encoded or not
-  plain JSON, or a name over 200 characters or with odd ones), or is of neither group, goes upstream
-  whatever is held, and a 429 to one holds only such generations, for a minute at most. The gateway
+  plain JSON, or a name over 200 characters or with odd ones), or is of neither group, ignores
+  holds on named models and groups. Custom plan limits still apply across all pools.
+  A 429 to one holds only such generations, for a minute at most. The gateway
   logs, once an hour at most, that a model could not be read, and why. A 429 to a call that is no
   generation cools the whole login, as for Claude and Codex.
   A 401 asks the broker to refresh the login if the refused token is still its current one (under

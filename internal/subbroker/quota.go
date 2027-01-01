@@ -108,13 +108,9 @@ func quotaOf(windows map[string]quotaWindow) Quota {
 	return q
 }
 
-// HeaderQuota is a login's quota by its headers alone.
-func HeaderQuota(provider string, headers map[string]string, now time.Time) Quota {
-	return QuotaHeaders{Headers: headers}.Quota(provider, now)
-}
-
-// Quota is the login's quota before consulting usage_pace.
-func (h QuotaHeaders) Quota(provider string, now time.Time) Quota {
+// HeaderQuota checks the default reserve from headers alone. Logins with
+// explicit limits need the meter comparison in Quotas.
+func (h QuotaHeaders) HeaderQuota(provider string, now time.Time) Quota {
 	return quotaOf(h.windows(provider, now))
 }
 
@@ -205,8 +201,8 @@ func AntigravityGroup(model string) string {
 
 // DefaultQuotaWait is the longest a choice of login waits for usage_pace. The read normally takes
 // tens of milliseconds, so this leaves a busy database several times that, and yet is a delay
-// nobody notices in front of a model's answer. It only refines what the headers say, so past it the
-// headers do.
+// nobody notices in front of a model's answer. Past it, only logins without a custom
+// limit can serve from headers alone.
 const DefaultQuotaWait = 300 * time.Millisecond
 
 // Quotas reads the quota of provider's logins, by login name, window by window: from the login's
@@ -214,9 +210,9 @@ const DefaultQuotaWait = 300 * time.Millisecond
 // window, where its reset has passed, or where the reading is newer. Newer headers that lack only
 // the reset keep what they say is left, and take from usage_pace how much of the window is to run.
 //
-// The quotas are good whatever happens: an error only says usage_pace could not be read within wait
-// (zero: DefaultQuotaWait), so they are by the headers alone. It takes the pool, never a caller's
-// transaction, which a failed or cancelled read would end.
+// If the meter read fails or exceeds wait (zero uses DefaultQuotaWait), Quotas returns
+// header readings and the error. Callers must exclude logins with custom limits on error.
+// Use the pool because a failed or cancelled read would end the caller's transaction.
 func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[string]QuotaHeaders, now time.Time, wait time.Duration) (map[string]Quota, error) {
 	windows := make(map[string]map[string]quotaWindow, len(logins)) // by login, then window id
 	var limited []string
@@ -282,7 +278,8 @@ type paceReading struct {
 	reset         *time.Time
 }
 
-// usagePace reads the logins' 5h and 7d rows of usage_pace: all of them within wait, or none.
+// usagePace reads the usual 5h and 7d meters plus all current windows for
+// explicitly limited logins. The caller selects the applicable model pools.
 func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins, limited []string, wait time.Duration) ([]paceReading, error) {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
