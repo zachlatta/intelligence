@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -320,6 +322,64 @@ func TestRefreshIsSerialized(t *testing.T) {
 	}
 	if f.claudeA.calls != 1 || f.codex.calls != 1 || f.google.calls != 1 {
 		t.Fatalf("calls: claude %d codex %d google %d", f.claudeA.calls, f.codex.calls, f.google.calls)
+	}
+}
+
+// The gateway records a login's requests while the broker refreshes that login: a refresh keeps the
+// login's row locked until the provider answers, and the gateway's rows have foreign keys to it.
+func TestRefreshLetsTheGatewayRecord(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	asked, answer := make(chan struct{}), make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(asked)
+		<-answer
+		f.claudeA.serve(w, r)
+	}))
+	t.Cleanup(slow.Close)
+	release := sync.OnceFunc(func() { close(answer) })
+	t.Cleanup(release)
+	f.broker.Endpoints.ClaudeTokenURL = slow.URL
+	var id string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM broker_provider_logins WHERE provider = 'claude' AND login = $1`, claudeA).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	var refreshed bool
+	var refreshErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		refreshed, refreshErr = f.broker.RefreshIfStale(ctx, f.acct, id, "claude-access-0")
+	}()
+	select {
+	case <-asked:
+	case <-done:
+		t.Fatalf("the refresh never reached the provider: %v %v", refreshed, refreshErr)
+	}
+	for table, insert := range map[string]string{
+		"gateway_requests": `INSERT INTO gateway_requests (account_id, host, provider, login_id, status, started_at)
+			VALUES ($1, 'devbox-1', 'claude', $2, 200, now())`,
+		"gateway_affinity": `INSERT INTO gateway_affinity (account_id, host, provider, login_id, session_key, expires_at)
+			VALUES ($1, 'devbox-1', 'claude', $2, 'session-1', now() + interval '1 hour')`,
+	} {
+		if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, insert, f.acct, id)
+			return err
+		}); err != nil {
+			t.Errorf("%s during a refresh: %v", table, err)
+		}
+	}
+	release()
+	<-done
+	if !refreshed || refreshErr != nil {
+		t.Fatalf("refresh: %v %v", refreshed, refreshErr)
+	}
+	if c, err := f.broker.open(ctx, f.d.Owner, Claude, claudeA, f.acct); err != nil || c.AccessToken != "access-1" {
+		t.Fatalf("stored token %q (%v), want the refreshed one", c.AccessToken, err)
 	}
 }
 

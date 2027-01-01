@@ -269,8 +269,9 @@ func (b *Broker) refreshOne(ctx context.Context, id string) (bool, error) {
 		var provider, login string
 		var sealed []byte
 		var failures int
+		// NO KEY: FOR UPDATE would block the gateway's rows that reference this login until the provider answers.
 		err := tx.QueryRow(ctx, `SELECT account_id, provider, login, sealed, refresh_failures FROM broker_provider_logins
-			WHERE id = $1 AND next_refresh_at <= $2 AND status <> 'needs_enroll' FOR UPDATE`, id, now).
+			WHERE id = $1 AND next_refresh_at <= $2 AND status <> 'needs_enroll' FOR NO KEY UPDATE`, id, now).
 			Scan(&account, &provider, &login, &sealed, &failures)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
