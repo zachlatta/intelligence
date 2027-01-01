@@ -84,7 +84,9 @@ func migrateFrom(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
 	return migrateWithin(ctx, p, dir, pace{})
 }
 
-// migrateWithin is migrateFrom, with each migration at pace by (apply).
+// migrateWithin is migrateFrom at pace by (apply). Each migration is a transaction of its own, or all are one
+// (pace.together). On a database with none applied each is always its own: no server was there to step aside, and
+// one transaction of all there are takes more locks than Postgres has room for by default.
 func migrateWithin(ctx context.Context, p *pgxpool.Pool, dir fs.FS, by pace) error {
 	names, err := migrationNames(dir)
 	if err != nil {
@@ -115,6 +117,8 @@ func migrateWithin(ctx context.Context, p *pgxpool.Pool, dir fs.FS, by pace) err
 	for _, v := range appliedList {
 		applied[v] = true
 	}
+	by.together = by.together && len(applied) > 0
+	var pending [][]migration // each list is one transaction
 	for _, name := range names {
 		version := strings.TrimSuffix(name, ".sql")
 		if applied[version] {
@@ -124,10 +128,17 @@ func migrateWithin(ctx context.Context, p *pgxpool.Pool, dir fs.FS, by pace) err
 		if err != nil {
 			return err
 		}
-		if err := apply(ctx, conn, version, string(sql), by); err != nil {
-			return fmt.Errorf("migration %s: %w", version, err)
+		m := migration{version, string(sql)}
+		if by.together && len(pending) > 0 {
+			pending[0] = append(pending[0], m)
+		} else {
+			pending = append(pending, []migration{m})
 		}
-		applied[version] = true
+	}
+	for _, ms := range pending {
+		if err := apply(ctx, conn, ms, by); err != nil {
+			return err
+		}
 	}
 	return nil
 }

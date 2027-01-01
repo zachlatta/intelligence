@@ -110,6 +110,49 @@ func TestMigrateBesideHoldsNoLocksForLong(t *testing.T) {
 	}
 }
 
+// A server that stepped aside goes on when one of them fails, so none of them may stay. What one leaves for its
+// commit is done before the next, which could not alter a table with a trigger that waits.
+func TestMigrateTogetherIsAllOrNothing(t *testing.T) {
+	t.Parallel()
+	p := unmigrated(t)
+	applied := func(want string) {
+		t.Helper()
+		var got string
+		if err := p.QueryRow(ctx, "SELECT coalesce(string_agg(version, ' ' ORDER BY version), '') FROM schema_migrations").Scan(&got); err != nil || got != want {
+			t.Fatalf("applied: %q, %v; want %q", got, err, want)
+		}
+	}
+	dir := fstest.MapFS{
+		"20260101T0000_a.sql": {Data: []byte(`CREATE TABLE deploy_a (n int);
+			CREATE FUNCTION deploy_a_late() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n < 0 THEN RAISE EXCEPTION 'below zero'; END IF; RETURN NULL; END $$;
+			CREATE CONSTRAINT TRIGGER deploy_a_late AFTER INSERT ON deploy_a DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION deploy_a_late();`)},
+		"20260102T0000_b.sql": {Data: []byte("SELECT 1 / 0;")},
+	}
+	// a database without one had no server to step aside
+	if err := db.MigrateTogether(ctx, p, dir); err == nil {
+		t.Fatal("a division by zero went in")
+	}
+	applied("20260101T0000_a")
+
+	dir["20260102T0000_b.sql"] = &fstest.MapFile{Data: []byte("INSERT INTO deploy_a VALUES (1);")}
+	dir["20260103T0000_c.sql"] = &fstest.MapFile{Data: []byte("ALTER TABLE deploy_a ADD COLUMN m int; INSERT INTO deploy_a VALUES (-1);")}
+	dir["20260104T0000_d.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE deploy_d (n int);")}
+	if err := db.MigrateTogether(ctx, p, dir); err == nil || !strings.Contains(err.Error(), "20260103T0000_c") || !strings.Contains(err.Error(), "below zero") {
+		t.Fatalf("a trigger that waits for the commit: %v; want the error of the migration that woke it", err)
+	}
+	applied("20260101T0000_a")
+	var rows int
+	if err := p.QueryRow(ctx, "SELECT count(*) FROM deploy_a").Scan(&rows); err != nil || rows != 0 {
+		t.Errorf("%d rows of the migrations that were undone, %v", rows, err)
+	}
+
+	dir["20260103T0000_c.sql"] = &fstest.MapFile{Data: []byte("ALTER TABLE deploy_a ADD COLUMN m int;")}
+	if err := db.MigrateTogether(ctx, p, dir); err != nil {
+		t.Fatal(err)
+	}
+	applied("20260101T0000_a 20260102T0000_b 20260103T0000_c 20260104T0000_d")
+}
+
 func TestRestartTriedIsForTheSameServerAndVersion(t *testing.T) {
 	t.Parallel()
 	p := dbtest.NewBeforeMigration(t, "_deploy_restarts.sql").Owner

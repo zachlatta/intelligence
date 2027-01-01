@@ -153,6 +153,9 @@ largest tables is not, nor is anything the check cannot judge. Add a mark, on a 
   get a "restarting" answer until the new one is up (`deploy/proxy/README.md`). A new server has the old
   one step aside once: `deploy_restarts` records it, and a container started again after a failure leaves
   the old server alone. Deploy again to try again.
+  Everything pending then goes in as one transaction (`db.MigrateTogether`): when one migration fails, or a
+  dump holds one up, none stays, and the old server goes on with its tables as they were. So several that each
+  copy a table can be one release, and the next try copies what the old server wrote meanwhile.
 - `-- deploy: overlap (why)`: the check is wrong about this one, and the old server can live with it.
 
 `make preflight` refuses a new migration that breaks the rule and has no mark

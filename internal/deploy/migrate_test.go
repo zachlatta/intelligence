@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ type deployRig struct {
 	old    *lead.Lead
 	aside  atomic.Int32 // how often the old server stopped answering
 	onto   func()       // called as it does
+	v      string       // the release's version
 	result chan error
 }
 
@@ -32,7 +34,7 @@ const (
 
 func newDeployRig(t *testing.T) *deployRig {
 	t.Helper()
-	g := &deployRig{t: t, d: dbtest.New(t)}
+	g := &deployRig{t: t, d: dbtest.New(t), v: "abc1234"}
 	g.exec("CREATE TABLE widgets (n int)")
 	g.old = lead.New(dbtest.Pool(t, g.d))
 	g.old.OnAside(func(aside bool) {
@@ -101,19 +103,20 @@ func (g *deployRig) dump(app string) (end func()) {
 	}
 }
 
-func (g *deployRig) release(most time.Duration, sql string) {
+// release starts a server with these migrations, 20990101T0000_m and on.
+func (g *deployRig) release(most time.Duration, sqls ...string) {
 	g.t.Helper()
 	dir := fstest.MapFS{}
-	if sql != "" {
-		dir["20990101T0000_widgets.sql"] = &fstest.MapFile{Data: []byte(sql)}
+	for i, sql := range sqls {
+		dir[fmt.Sprintf("209901%02dT0000_m.sql", i+1)] = &fstest.MapFile{Data: []byte(sql)}
 	}
-	p := dbtest.Pool(g.t, g.d)
+	p, v := dbtest.Pool(g.t, g.d), g.v
 	g.result = make(chan error, 1)
 	ctx := g.t.Context()
 	go func() {
 		leads := lead.New(p)
 		defer leads.Close()
-		g.result <- migrate(ctx, p, leads, "abc1234", dir, db.Patience{Most: most, Poll: 50 * time.Millisecond})
+		g.result <- migrate(ctx, p, leads, v, dir, db.Patience{Most: most, Poll: 50 * time.Millisecond})
 	}()
 }
 
@@ -226,7 +229,7 @@ func TestAReleaseWithoutMigrationsNeverWaits(t *testing.T) {
 	g := newDeployRig(t)
 	end := g.dump("pg_dump")
 	start := time.Now()
-	g.release(time.Minute, "")
+	g.release(time.Minute)
 	if err := g.ends(); err != nil {
 		t.Fatal(err)
 	}
@@ -287,4 +290,58 @@ func TestTheOldServerComesBackForADumpThatStartsAsItStepsAside(t *testing.T) {
 	if n := g.one("SELECT count(*)::text FROM deploy_restarts"); n != "1" {
 		t.Errorf("%s tries on record, want 1", n)
 	}
+}
+
+// The first copies a table that the old server writes, for the second to stop or to wait.
+const copies = restarts + "CREATE TABLE gadgets AS SELECT * FROM widgets;"
+
+// nothingCopied checks that the old server answers on the tables it knows, and has it write there.
+func (g *deployRig) nothingCopied() {
+	g.t.Helper()
+	g.until("the old server answers again", func() bool { return g.old.State() == lead.Leading })
+	if s := g.one("SELECT coalesce(to_regclass('gadgets')::text, 'none') || ' ' || (SELECT count(*) FROM schema_migrations WHERE version LIKE '2099%')"); s != "none 0" {
+		g.t.Errorf("of the migrations that did not all go in, this stayed: %s", s)
+	}
+	g.exec("INSERT INTO widgets VALUES (7)")
+}
+
+func (g *deployRig) copied() {
+	g.t.Helper()
+	g.migrated()
+	if s := g.one("SELECT coalesce(string_agg(n::text, ' '), 'nothing') FROM gadgets"); s != "7" {
+		g.t.Errorf("the copy has %s, want what the old server wrote before this release: 7", s)
+	}
+}
+
+// When one of a release's migrations stops, the old server goes on, so none of them may stay: one that copies a
+// table never runs again, and would miss what the old server writes from then on.
+func TestAReleaseThatStopsHalfwayChangesNothing(t *testing.T) {
+	t.Parallel()
+	g := newDeployRig(t)
+	g.exec("CREATE TABLE bad AS SELECT 1 AS n")
+	second := restarts + addColumn + "DO $$ BEGIN IF EXISTS (SELECT 1 FROM bad) THEN RAISE EXCEPTION 'a difference'; END IF; END $$;"
+	g.release(time.Minute, copies, second)
+	if err := g.ends(); err == nil || !strings.Contains(err.Error(), "20990102T0000_m") || !strings.Contains(err.Error(), "a difference") {
+		t.Fatalf("the release: %v; want the error of the second migration", err)
+	}
+	g.nothingCopied()
+	g.exec("DELETE FROM bad")
+	g.v = "abc1235"
+	g.release(time.Minute, copies, second)
+	g.copied()
+}
+
+// The same for a dump that starts after the first one ran.
+func TestAReleaseThatADumpStopsHalfwayChangesNothing(t *testing.T) {
+	t.Parallel()
+	g := newDeployRig(t)
+	g.release(time.Minute, copies+"SELECT pg_sleep(1);", restarts+addColumn)
+	g.until("the first migration runs", func() bool {
+		return g.one("SELECT count(*)::text FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'") == "1"
+	})
+	end := g.dump("pg_dump")
+	g.waits()
+	g.nothingCopied()
+	end()
+	g.copied()
 }

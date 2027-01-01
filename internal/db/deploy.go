@@ -119,6 +119,7 @@ type pace struct {
 	// lockWait is how long it waits for a table in use. Everything that comes after it on that table
 	// waits behind it, so it gives up soon and tries again, lockTries times in all.
 	lockWait time.Duration
+	together bool // all that is pending is one transaction
 }
 
 const lockTries = 30
@@ -129,6 +130,8 @@ var (
 	beside = pace{limit: 10 * time.Second, lockWait: time.Second}
 	// alone, no request waits, and a dump that began just before is soon found to hold the table.
 	alone = pace{lockWait: 3 * time.Second}
+	// the same, for a server that stepped aside and goes on when one of the migrations fails.
+	together = pace{lockWait: alone.lockWait, together: true}
 )
 
 // MigrateBeside applies dir's migrations while another server answers on the same database. One that
@@ -142,10 +145,19 @@ func MigrateAlone(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
 	return migrateWithin(ctx, p, dir, alone)
 }
 
-// apply runs one migration and records it, at pace by.
-func apply(ctx context.Context, conn *pgxpool.Conn, version, sql string, by pace) error {
+// MigrateTogether is MigrateAlone in one transaction, for when another server stepped aside: all of dir's
+// migrations go in, or none does. That server goes on when one fails, or when a dump holds one up (ErrDump). It
+// then finds its tables as they were, and a migration that copies one takes what it still writes there.
+func MigrateTogether(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
+	return migrateWithin(ctx, p, dir, together)
+}
+
+type migration struct{ version, sql string }
+
+// apply runs migrations in one transaction and records them, at pace by.
+func apply(ctx context.Context, conn *pgxpool.Conn, ms []migration, by pace) error {
 	for try := 1; ; try++ {
-		err := applyOnce(ctx, conn, version, sql, by)
+		err := applyOnce(ctx, conn, ms, by)
 		var pg *pgconn.PgError
 		busy := errors.As(err, &pg) && (pg.Code == "55P03" || pg.Code == "40P01") // lock_not_available, deadlock_detected
 		if by.lockWait == 0 || !busy {
@@ -168,27 +180,42 @@ func apply(ctx context.Context, conn *pgxpool.Conn, version, sql string, by pace
 	}
 }
 
-func applyOnce(ctx context.Context, conn *pgxpool.Conn, version, sql string, by pace) error {
+func applyOnce(ctx context.Context, conn *pgxpool.Conn, ms []migration, by pace) error {
 	bounded := ctx
 	if by.limit > 0 {
 		var cancel context.CancelFunc
 		bounded, cancel = context.WithTimeout(ctx, by.limit)
 		defer cancel()
 	}
+	at := ms[0].version
 	err := pgx.BeginFunc(bounded, conn, func(tx pgx.Tx) error {
 		if by.lockWait > 0 {
 			if _, err := tx.Exec(bounded, fmt.Sprintf("SET LOCAL lock_timeout = %d", by.lockWait.Milliseconds())); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.Exec(bounded, sql); err != nil {
-			return err
+		for _, m := range ms {
+			at = m.version
+			if _, err := tx.Exec(bounded, m.sql); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(bounded, "INSERT INTO schema_migrations (version) VALUES ($1)", m.version); err != nil {
+				return err
+			}
+			if by.together {
+				// what waits for the commit runs now: the next one could not alter a table with a trigger that waits
+				if _, err := tx.Exec(bounded, "SET CONSTRAINTS ALL IMMEDIATE; SET CONSTRAINTS ALL DEFERRED"); err != nil {
+					return err
+				}
+			}
 		}
-		_, err := tx.Exec(bounded, "INSERT INTO schema_migrations (version) VALUES ($1)", version)
-		return err
+		return nil
 	})
-	if err != nil && ctx.Err() == nil && bounded.Err() != nil {
-		return fmt.Errorf("it took more than %v while the server before this one answers, so it was undone: make it shorter, or mark it `-- deploy: restart (why)`: %w", by.limit, err)
+	if err == nil {
+		return nil
 	}
-	return err
+	if ctx.Err() == nil && bounded.Err() != nil {
+		err = fmt.Errorf("it took more than %v while the server before this one answers, so it was undone: make it shorter, or mark it `-- deploy: restart (why)`: %w", by.limit, err)
+	}
+	return fmt.Errorf("migration %s: %w", at, err)
 }
