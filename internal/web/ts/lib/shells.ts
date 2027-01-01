@@ -28,7 +28,20 @@ export interface ShellSession {
   created_at: string;
 }
 
+interface PersonalBox {
+  id: string;
+  repo: string;
+  host: string | null;
+  phase: string;
+  terminals: number;
+  last_activity_at: string;
+  idle_warned_at?: string;
+  reminder_sent_at?: string;
+  queue_reason?: string;
+}
+
 export interface ShellsData {
+  boxes?: PersonalBox[];
   approvals: ShellApproval[];
   open: ShellSession[];
 }
@@ -68,7 +81,18 @@ export function shellsHTML(d: ShellsData, busy: boolean): string {
       .map((a) => `${secretName(a)}: ${statusWords[a.effective_status] ?? a.effective_status}`);
     return `<li data-shell="${esc(s.id)}"><b>${esc(shellName(s.id, s.host, s.repo_url))}</b> <span class="meta">opened ${time(s.created_at)}</span>${has.length ? `<p class="meta">${esc(has.join(" · "))}</p>` : ""}</li>`;
   });
-  return `<h2 class="section-title">Waiting for you</h2>
+  const boxes = (d.boxes ?? []).map((b) => {
+    const action = b.phase === "running" ? "attach" : b.phase === "stopped" ? "resume" : "status";
+    const notice = b.reminder_sent_at ? "Stopped for 30 days or more. Files stay until you remove this box."
+      : b.phase === "running" && b.idle_warned_at ? "Stops after 24 hours of inactivity. Files will be kept."
+      : b.queue_reason;
+    return `<li><b>${esc(b.repo || "Empty workspace")}</b> · ${esc(b.phase)}${b.host ? " on " + esc(b.host) : ""}
+<p class="meta">${b.terminals} ${b.terminals === 1 ? "terminal" : "terminals"} · Last active ${time(b.last_activity_at)}</p>
+${notice ? `<p>${esc(notice)}</p>` : ""}<code>intelligence shell ${action} ${esc(b.id)}</code></li>`;
+  });
+  return `<h2 class="section-title">Personal boxes</h2>
+<ul class="card shell-list" id="personal-boxes">${boxes.join("") || `<li class="meta">Run <code>intelligence shell</code> from a connected computer to open a box.</li>`}</ul>
+<h2 class="section-title">Waiting for you</h2>
 <ul class="card shell-list" id="shells-waiting">${cards.join("") || `<li class="meta">No shell waits for an approval.</li>`}</ul>
 <h2 class="section-title">Open shells</h2>
 <ul class="card shell-list" id="shells-open">${open.join("") || `<li class="meta">No shell is open.</li>`}</ul>`;
@@ -77,7 +101,7 @@ export function shellsHTML(d: ShellsData, busy: boolean): string {
 const objects = <T>(rows: unknown[][]): T[] => rows.map((r) => (typeof r[0] === "string" ? JSON.parse(r[0]) : r[0]) as T);
 
 export async function loadShells(): Promise<ShellsData> {
-  const [approvals, open] = await Promise.all([
+  const [approvals, open, boxes] = await Promise.all([
     // What waits comes first, so no number of decided ones hides it. Then the oldest: a request that comes as
     // the owner reads goes below the one they are about to answer. Of those decided the page shows what a
     // shell has for its life, the newest first; single uses are in the view for who looks.
@@ -85,10 +109,15 @@ export async function loadShells(): Promise<ShellsData> {
       `SELECT to_jsonb(a) FROM (SELECT id::text, shell_id::text, host, repo_url, catalog_name, catalog_engine, proxy_host, proxy_path, proxy_methods, scope, requested_at, effective_status, actionable FROM shell_approval_status WHERE shell_ended_at IS NULL AND (actionable OR scope = 'per_run') ORDER BY actionable DESC, CASE WHEN actionable THEN requested_at END, decided_at DESC, id LIMIT 200) a`,
     ),
     querySQLRows(
-      `SELECT to_jsonb(s) FROM (SELECT id::text, host, repo_url, created_at FROM shell_sessions WHERE ended_at IS NULL ORDER BY created_at DESC LIMIT 100) s`,
+      `SELECT to_jsonb(s) FROM (SELECT id::text, host, repo_url, created_at FROM shell_sessions WHERE ended_at IS NULL AND box_id IS NULL ORDER BY created_at DESC LIMIT 100) s`,
+    ),
+    querySQLRows(
+      `SELECT to_jsonb(x) FROM (SELECT b.id::text, b.repo, b.phase, b.last_activity_at, b.idle_warned_at, b.reminder_sent_at, p.host, p.queue_reason,
+        (SELECT count(*) FROM box_terminals t WHERE t.box_id=b.id AND t.generation=b.generation AND t.state <> 'exited') AS terminals
+        FROM boxes b JOIN box_placements p ON p.box_id=b.id WHERE b.owner_kind='personal' AND b.deleted_at IS NULL ORDER BY b.last_activity_at DESC LIMIT 100) x`,
     ),
   ]);
-  return { approvals: objects<ShellApproval>(approvals), open: objects<ShellSession>(open) };
+  return { boxes: objects<PersonalBox>(boxes), approvals: objects<ShellApproval>(approvals), open: objects<ShellSession>(open) };
 }
 
 function failure(e: unknown): string {

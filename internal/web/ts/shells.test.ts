@@ -53,6 +53,17 @@ describe("the Shells page", () => {
     expect(shellsHTML({ approvals: [approval({ id: A2 }), ...decided], open: [session(S1)] }, false)).toContain(`data-approve="${A2}"`);
   });
 
+  test("shows personal boxes, reattach commands and retention reminders", () => {
+    const html = shellsHTML({ approvals: [], open: [], boxes: [
+      { id: S1, repo: "acme/<app>", host: "host-a", phase: "running", terminals: 2, last_activity_at: "today" },
+      { id: S2, repo: "", host: "host-b", phase: "stopped", terminals: 0, last_activity_at: "yesterday", reminder_sent_at: "today" },
+    ] }, false);
+    expect(html).toContain("intelligence shell attach " + S1);
+    expect(html).toContain("intelligence shell resume " + S2);
+    expect(html).toContain("30 days");
+    expect(html).not.toContain("<app>");
+  });
+
   test("reads only open shells, what waits before what was decided, and the oldest first, so that a new one moves no button", async () => {
     const queries: string[] = [];
     (globalThis as Record<string, unknown>).fetch = async (_url: string, opts: { body?: string }) => {
@@ -72,7 +83,7 @@ describe("the Shells page", () => {
       (globalThis as Record<string, unknown>).fetch = async (url: string, opts: { body?: string }) => {
         if (url === "/api/sql") {
           const q = String((JSON.parse(opts.body || "{}") as { query?: string }).query);
-          const out = q.includes("shell_approval_status") ? rows.approvals : [session(S1), session(S2)];
+          const out = q.includes("shell_approval_status") ? rows.approvals : q.includes("FROM boxes") ? [] : [session(S1), session(S2)];
           return { ok: true, status: 200, text: async () => JSON.stringify({ rows: out.map((x) => [x]) }) };
         }
         calls.push(url);

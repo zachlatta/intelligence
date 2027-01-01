@@ -10,6 +10,7 @@
   .shell-list { list-style: none; margin: 0 0 1rem; padding: 0 1rem; }
   .shell-list li { padding: .8rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
   .shell-list li:first-child { border-top: 0; }
+  .shell-list code { white-space: normal; overflow-wrap: anywhere; }
   .shell-list p { margin: .25rem 0; }
   #shells-note { min-height: 1.2rem; }
 </style>
@@ -18,7 +19,7 @@
 {{template "top" "/settings"}}
 <main class="container page mid" data-page="shells">
 <div class="page-head">
-  <div><h1>Shells</h1><p class="sub">Shells opened with <code>intelligence shell</code> on your computers, and the access they ask you for.</p></div>
+  <div><h1>Shells</h1><p class="sub">Run <code>intelligence shell</code> from any connected computer. Close the terminal and come back to the same files and agents.</p></div>
   <a class="btn sm" href="/settings">Settings</a>
 </div>
 <p id="shells-note" class="progress meta" role="status"></p>

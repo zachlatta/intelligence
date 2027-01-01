@@ -2003,9 +2003,81 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   again from `run.json` in each run's directory, and goes on with a start whose environment was being
   made ready (Repository environments, A replaced host client).
 
+### Personal boxes
+
+Run `intelligence shell --repo acme/app --branch topic` from a connected computer.
+Omit the branch to use the repository default, or omit both flags for an empty home.
+The server picks a permanent container host with room. The client needs a host key
+and HTTPS. It needs no local Docker daemon. A full pool leaves the request queued.
+The Shells page and `intelligence shell list` show where the box is and why it waits.
+
+- Use `intelligence shell status <id>` for generation, image, terminals and retention.
+- Press Ctrl-] to detach. A network drop also detaches. A foreground command and
+  its terminal keep running. Use `intelligence shell attach <id> --terminal <tid>`
+  to reconnect, or omit the terminal for another shell. Exiting ends that terminal.
+  Replay is bounded to the newest 128 KiB and at most 256 frames per terminal.
+- Use `intelligence shell exec <id> -- git status` for a command with piped input,
+  separate output streams and its own exit code. Piping into a new shell runs Bash.
+- Start daemon-managed agents with `paseo run`. The daemon keeps its state in
+  `/work/.paseo`. A standalone interactive CLI lives in its terminal.
+- Use `intelligence shell stop <id>` to revoke access and release compute.
+  This ends processes. Files remain on the assigned host. `intelligence shell resume <id>`
+  waits for that host and requests fresh credentials. Storage has no automatic failover.
+- A connected display, foreground job, active command or busy daemon agent prevents
+  idle stop. A failed activity probe counts as busy. At 23 hours the box records a
+  warning. At 24 hours the controller checks again under the box lock and stops it.
+  After 30 days stopped, the Shells page reminds you that files are still there.
+  Files stay until explicitly removed.
+- Stop first, then run `intelligence shell remove <id>` to review the warning.
+  A separate network-disabled container checks Git on the read-only mount with
+  hooks disabled. That check can miss work, including other checkouts. Treat unknown
+  files as valuable. Copy out anything you need. Only `remove <id> --discard`
+  requests deletion. The runner checks both the generation and the full stopped
+  tree manifest again before discarding it. A change requires a fresh confirmation.
+
+**Trust and transport.** Every permanent host connected to the account can open,
+attach to, stop, resume and remove personal boxes. Protect those host keys like
+owner credentials. Burst machines and container agent sockets cannot use these APIs.
+The opener, caller, target and result are auditable. The control stream delivers
+a one-use invitation. Dedicated WebSockets carry bounded binary terminal frames.
+Tickets expire in seconds and go in headers. Terminal contents and command lines
+stay out of command rows and audit events. A server restart may require reconnecting.
+
+Each generation gets one live shell session. The host relay holds the gateway
+credential in memory. The guest has a loopback address and a placeholder. Every
+command and agent in a personal box can read repositories reachable by the GitHub
+App, read PDW, and use the account's proxy secrets at their configured destinations
+without another prompt. Even a prompt-injected agent can use those permissions.
+Only run trusted code. No raw secret delivery, PDW writes or pushes. Stop, loss
+and owner termination revoke access. The broker must support linked shell epochs
+before relying on this policy. Unlinked sessions and workflow runs keep their policies.
+
+**Following agents on a phone.** On each durable runner, set `HOST_BOX_PHONE_NODE`
+to the phone's stable Tailscale node ID from `tailscale whois --json <phone-address>`
+(the Node object's StableID). Allow that phone to reach TCP port 6768 on the
+runner over the private network. Restart the host client using the normal rollout.
+In Paseo on the phone use Add Host once per runner, direct connection, that
+runner's private address and port 6768. The path is `/ws`. No pairing per box.
+Keep Tailscale connected. Remove the setting and restart the host client to
+disable the listener. Revoke the device in the private network to cut access.
+
+The optional listener binds to the runner's Tailscale address only. It checks the
+peer through the local Tailscale client, rejects browser origins, and builds
+read-only agent lists and timeline updates from each personal daemon. It never
+forwards a phone request to an owner socket. No file, terminal, permission or
+agent control calls are available. Agent messages and tool output may themselves
+contain sensitive information. Reconnect or reload to refresh the list.
+Verify discovery, live updates and reconnect on the target mobile app after rollout.
+
+**Rollback.** Pause personal opens, stop the boxes and check for live linked
+epochs and remaining containers before reverting server and hosts. Preserve the
+mounts and additive schema. Use the previous broker only with its compatible
+server. Existing V2 workflow runs still use the same commands and placement
+tables. The local fallback below remains available during rollout.
+
 ### Shell sessions (V2)
 
-`intelligence shell [--repo <owner>/<repo>] [--secret <name>]...`, on a host with `HOST_RUNNER=on`, opens a person's shell
+`intelligence shell --local [--repo <owner>/<repo>] [--secret <name>]...`, on a host with `HOST_RUNNER=on`, opens a person's shell
 in a V2 container of its own and removes the container when the shell ends. The container is a run's
 (Run containers (V2), above: the newest published runtime image, the fenced network, the hardening, the
 host's binary and tools), but no run, agent or Paseo daemon is in it: idle, it takes about 55 MB of
@@ -2061,7 +2133,7 @@ directory and credential. The code is `internal/runner/shell.go`.
 - **The terminal.** `docker exec` puts the terminal in raw mode, follows its size and passes the shell's exit
   status on. `TERM` and `COLORTERM` go in; a `TERM` that the image does not know becomes
   `xterm-256color`. Input or output that is not a terminal gets no terminal inside:
-  `echo 'make test' | intelligence shell --repo acme/app` runs a script and exits with its status.
+  `echo 'make test' | intelligence shell --local --repo acme/app` runs a script and exits with its status.
 - **The end.** The shell's exit, a closed terminal (SIGHUP), SIGINT or SIGTERM to the command, or a start
   that fails: the command removes the container, tells the server (which revokes the credential and all
   derived from it), removes the network, copies the agents' session files out as a run's removal does, and removes the

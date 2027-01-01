@@ -1,0 +1,7 @@
+{
+  "id": "personal-boxes",
+  "title": "Reconnect to a shell from another computer",
+  "summary": "Run intelligence shell to open a persistent box on an available host. The Shells page shows where it runs and how to reconnect. Stopping a box keeps your files until you remove it.",
+  "media": "personal-boxes.png",
+  "mediaAlt": "The Shells page shows a running box with an attach command and a stopped box with a reminder and a resume command."
+}
