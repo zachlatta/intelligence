@@ -722,16 +722,17 @@ origin (another site's request is refused with 403), and those with a body must 
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
 - `intelligence shell`'s routes (Shell sessions (V2) in `docs/runtime-and-security.md`), each with the host key:
-  - `POST /api/v2/shells` `{"repo", "secrets"}` (empty for none): opens a session on the calling host, and asks the
+  - `POST /api/v2/shells` `{"id", "repo", "secrets"}` (empty for none; `id` is a UUID that the host chooses, so that it
+    can end a session whose answer it never got): opens a session on the calling host, and asks the
     owner for read-only PDW and each proxy secret that waits for them. 201 `{"id", "image", "repo", "providers",
     "access", "approve_at"}`, with `repo` the URL to clone, `access` each one's `{"name", "pdw", "status"}` (`granted`,
     `awaiting_approval`, `per_use`, `denied`, `unknown` or `unavailable`) and `approve_at` the Shells page; 400 for a name that is no GitHub repository or could
     be several, 403 for a burst devbox, 409 when the GitHub App does not reach it (with why and where to
-    change that) or no runtime image is published, 502 when GitHub did not answer.
+    change that), no runtime image is published or the id was used or ended before, 502 when GitHub did not answer.
   - `POST /api/v2/shells/{id}/credentials`, as `POST /api/v2/runs/{id}/credentials` for the session's container:
     403 for one of another host, 404 for none in the account, 409 for one that has ended.
   - `POST /api/v2/shells/{id}/end` `{"reason", "exit_code"}` (`exit`, `failed` or `lost`): it is over, and its
-    credential revoked. 200 `{"ended": true}`, also when it had ended before, which stands; 404 for one that is
+    credential revoked. 200 `{"ended": true}`, also when it had ended before, which stands, or was never opened, and then cannot be; 404 for one that is
     not the calling host's.
 - `POST /api/v2/run-credentials/heartbeat` `{"container_id"}`, `.../revoke` `{"container_id",
   "reason"}` (`container_exit`, `manual` or `anomaly`) and `.../gateway-tokens` `{"container_id",

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -194,43 +195,58 @@ func (m *Manager) Shell(ctx context.Context, spec ShellSpec) (code int, err erro
 		return -1, fmt.Errorf("a shell's socket path under %s is too long for a Unix socket: set a shorter HOST_RUNNER_STATE_DIR", m.cfg.StateDir)
 	}
 	m.sweepShells(ctx)
+	newID := m.cfg.shellID
+	if newID == nil {
+		newID = newShellID
+	}
+	id := newID()
+	name, err := ContainerName(id, 0)
+	if err != nil {
+		return -1, err
+	}
+	dir, err := m.runDir(id)
+	if err != nil {
+		return -1, err
+	}
+	// The record first: a session whose opening gets no answer may be open at the server all the same, or
+	// become so, and is then ended by its id, here or by a sweep.
+	record, err := lockShell(dir, id)
+	if err != nil {
+		return -1, err
+	}
+	r := &run{dir: dir, st: state{RunID: id, Container: name, Shell: true}}
+	reason, refused := ShellFailed, false
+	var ended *int
+	defer func() {
+		if refused {
+			err = errors.Join(err, removeRunDir(dir), record.Close())
+			return
+		}
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shellCleanup)
+		defer cancel()
+		if cerr := m.dropShell(cctx, r, record, shellRecord{ID: id, Reason: reason, Code: ended}); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("cleaning up: %w (this host's client tries again)", cerr))
+		}
+	}()
 	var s ShellSession
-	in := map[string]any{"repo": spec.Repo}
+	in := map[string]any{"id": id, "repo": spec.Repo}
 	if len(spec.Secrets) > 0 {
 		in["secrets"] = spec.Secrets
 	}
 	if err := m.api.post(ctx, "/api/v2/shells", "", in, &s); err != nil {
 		var ae *APIError
-		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
-			return -1, errors.New("the Intelligence server is too old to open shells")
+		if errors.As(err, &ae) {
+			refused = slices.Contains([]int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict}, ae.Status)
+			if ae.Status == http.StatusNotFound {
+				return -1, errors.New("the Intelligence server is too old to open shells")
+			}
 		}
 		return -1, err
 	}
-	name, err := ContainerName(s.ID, 0)
-	if err != nil || !runIDRE.MatchString(s.ID) || !imageRE.MatchString(s.Image) {
-		return -1, errors.New("the server's answer names no shell session")
+	if s.ID != id || !imageRE.MatchString(s.Image) {
+		return -1, errors.New("the server's answer is not for this shell session")
 	}
-	reason := ShellFailed
-	var ended *int
-	dir, err := m.runDir(s.ID)
-	if err != nil {
-		return -1, err
-	}
-	record, err := lockShell(dir, s.ID)
-	if err != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shellCleanup)
-		defer cancel()
-		return -1, errors.Join(err, m.api.endShell(cctx, shellRecord{ID: s.ID, Reason: reason}))
-	}
-	r := &run{dir: dir, st: state{RunID: s.ID, Container: name, Image: s.Image, Repo: s.Repo, Providers: s.Providers,
-		Routes: []string{"git", "pdw", "secrets"}, Shell: true}}
-	defer func() {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shellCleanup)
-		defer cancel()
-		if cerr := m.dropShell(cctx, r, record, shellRecord{ID: s.ID, Reason: reason, Code: ended}); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("cleaning up: %w (this host's client tries again)", cerr))
-		}
-	}()
+	r.st.Image, r.st.Repo, r.st.Providers, r.st.Routes = s.Image, s.Repo, s.Providers, []string{"git", "pdw", "secrets"}
 	if !eng.HasImage(ctx, s.Image) {
 		say("Downloading the runtime image. This happens once for each new image.")
 	}
@@ -265,6 +281,12 @@ func (m *Manager) Shell(ctx context.Context, spec ShellSpec) (code int, err erro
 		}
 	}
 	return code, err
+}
+
+func newShellID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 // pdw is the status of the session's PDW, "" for an account with none.
@@ -447,12 +469,22 @@ func (m *Manager) dropShell(ctx context.Context, r *run, record *os.File, rec sh
 		return errors.Join(fmt.Errorf("removing the shell's network: %w", err), told)
 	}
 	m.copyTranscripts(r.st.RunID, r.dir, true)
-	if told == nil {
-		return removeRunDir(r.dir)
+	var errs []error
+	if told != nil {
+		errs = append(errs, fmt.Errorf("telling the server: %w", told))
 	}
-	// Only the record stays, for a sweep to tell the server.
-	return errors.Join(fmt.Errorf("telling the server: %w", told), writeShellRecord(record, rec),
-		removeTree(filepath.Join(r.dir, "work")), removeTree(filepath.Join(r.dir, "io")), removeTree(filepath.Join(r.dir, AgentSockName)))
+	entries, err := os.ReadDir(r.dir)
+	errs = append(errs, err)
+	for _, e := range entries {
+		if e.Name() != shellRecordName {
+			errs = append(errs, removeTree(filepath.Join(r.dir, e.Name())))
+		}
+	}
+	// The record goes last: without it no sweep would find what is left, or tell the server.
+	if err := errors.Join(errs...); err != nil {
+		return errors.Join(err, writeShellRecord(record, rec))
+	}
+	return removeRunDir(r.dir)
 }
 
 // endShell tells the server that rec's session is over. One that the server does not know is over.

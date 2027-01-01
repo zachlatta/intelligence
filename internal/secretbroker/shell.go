@@ -17,14 +17,16 @@ var errShellRoot = &DeniedError{Reason: "a shell session reaches secrets only th
 // shellPrincipals are what grants can name of a shell: its repository. Standing PDW is not among them (v2
 // stays false): the owner gave that to V2 workflows, and a shell is none.
 func (b *Broker) shellPrincipals(ctx context.Context, q querier, account int64, id string) (principals, error) {
-	var p principals
+	p := principals{shell: true}
 	var repo string
 	err := q.QueryRow(ctx, `SELECT repo_url, created_at FROM shell_sessions WHERE id = $1::uuid AND account_id = $2 AND ended_at IS NULL`,
 		id, account).Scan(&repo, &p.createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
-	p.repos = repoPrincipals(repo)
+	if p.repos = repoPrincipals(repo); repo != "" {
+		p.repos = append(p.repos, "https://"+repo) // its clone URL, which a run is known by
+	}
 	return p, err
 }
 

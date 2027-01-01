@@ -87,6 +87,7 @@ type HostConfig struct {
 	SetupRetryAfter func() <-chan time.Time
 	gitConfig       [][2]string                 // tests: more configuration for the git the host itself runs
 	landWait        func(try int) time.Duration // tests: landBackoff
+	shellID         func() string               // tests: newShellID
 	// landPush, for tests of what is around it, stands in for checking and pushing what a runner offers.
 	landPush func(ctx context.Context, q LandRequest, offer LandResult) (LandResult, bool, error)
 	// AttemptPoll is how often tracked gate/land/verify attempts poll for completion; default 100ms.
@@ -1103,8 +1104,10 @@ func exitTail(out string, n, max int) string {
 	return s
 }
 
+// setRoot gives r a new credential. The gateway token derived from the one before ended with it, so it is
+// due again, also when deriving the next one fails at first.
 func (r *run) setRoot(c rootCredential) {
-	r.st.Root, r.st.RootExpires = c.Token, c.HardExpiresAt
+	r.st.Root, r.st.RootExpires, r.st.GatewayExpires = c.Token, c.HardExpiresAt, time.Time{}
 	tok := c.Token
 	r.root.Store(&tok)
 }

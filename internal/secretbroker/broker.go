@@ -170,6 +170,9 @@ type principals struct {
 	repos      []string
 	v2         bool
 	createdAt  time.Time
+	// shell: a shell session's, whose repository is known only as GitHub's canonical name. repos are in lower
+	// case, a grant names the repository in any, and the strictest of several under its names decides.
+	shell bool
 }
 
 func (b *Broker) principals(ctx context.Context, q querier, account int64, o Owner) (principals, error) {
@@ -267,9 +270,9 @@ func (b *Broker) resolveGrant(ctx context.Context, q querier, p principals, req 
 		  AND (expires_at IS NULL OR expires_at > $2 OR (superseded_at IS NOT NULL AND $5 >= superseded_at))
 		  AND (principal_kind = 'account_default'
 		       OR (principal_kind = 'workflow' AND principal = $3)
-		       OR (principal_kind = 'repo' AND principal = ANY ($4))
+		       OR (principal_kind = 'repo' AND (principal = ANY ($4) OR $7 AND lower(principal) = ANY ($4)))
 		       OR (principal_kind = 'v2_workflows' AND principal = 'all' AND access = 'read' AND $6 AND $5 >= granted_at))`,
-		r.ID, b.now(), p.workflowID, repos, p.createdAt, p.v2 && r.Engine == "pdw")
+		r.ID, b.now(), p.workflowID, repos, p.createdAt, p.v2 && r.Engine == "pdw", p.shell)
 	if err != nil {
 		return r, err
 	}
@@ -292,7 +295,11 @@ func (b *Broker) resolveGrant(ctx context.Context, q querier, p principals, req 
 	if err != nil {
 		return r, err
 	}
-	g, ok := pickGrant(gs, req.Source)
+	source := req.Source
+	if p.shell {
+		source = "repo" // as a repository's request: proxy only, and of its names the strictest
+	}
+	g, ok := pickGrant(gs, source)
 	if ok && readCap {
 		read := "read"
 		g.Access = &read
@@ -329,8 +336,8 @@ type Requested struct {
 type Decision struct {
 	Name string `json:"name"`
 	// Status: granted (delivered on fetch), awaiting_approval (per_run, not yet decided), per_use
-	// (each fetch asks), denied (Zach refused it for this run), ungranted (requested, not granted:
-	// an ask for Zach) or unknown (not in the catalog). A shell's PDW is unavailable when it is not configured.
+	// (each fetch asks), denied (the owner refused it for this run), ungranted (requested, not granted:
+	// an ask for the owner) or unknown (not in the catalog). A shell's PDW is unavailable when it is not configured.
 	Status     string `json:"status"`
 	Delivery   string `json:"delivery,omitempty"`
 	Approval   string `json:"approval,omitempty"`
@@ -995,6 +1002,15 @@ func (b *Broker) useApproval(ctx context.Context, q querier, rt root, catalogID,
 		return "", &PendingError{ApprovalID: id, Scope: "per_use"}
 	case !errors.Is(err, pgx.ErrNoRows):
 		return "", err
+	}
+	if rt.Owner.ShellID != "" { // a no stands for the session: looked for last, so none decided meanwhile is missed
+		var denied bool
+		if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM secret_approvals WHERE `+owner+` AND status = 'denied')`, catalogID, run).Scan(&denied); err != nil {
+			return "", err
+		}
+		if denied {
+			return "", &DeniedError{Reason: name + " was denied for this shell"}
+		}
 	}
 	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, `+col+`, scope, why, cost_estimate)
 		VALUES ($1, $2, $3, 'per_use', $4, $5) ON CONFLICT DO NOTHING`, rt.AccountID, catalogID, run, why, cost); err != nil {

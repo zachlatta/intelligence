@@ -2033,6 +2033,8 @@ directory and credential. The code is `internal/runner/shell.go`.
   - static proxy secrets, one registered on `/proxy-secrets` and granted to nobody included. Only the gateway gets the
     value, and there is no SSH.
 
+  Of several grants for the repository under its names (`github.com/<owner>/<repo>`, its clone URL, its last
+  element, in any case) the strictest decides, and a repository's goes before the account's.
   PDW or a secret that is granted to the account or the repository with no approval works at once. Every
   other one waits for the owner.
 - **The owner's yes.** A session asks with an ordinary `secret_approvals` row that has its `shell_id` in
@@ -2065,8 +2067,9 @@ directory and credential. The code is `internal/runner/shell.go`.
   derived from it), removes the network, copies the agents' session files out as a run's removal does, and removes the
   directory. **Everything in the container is gone then, commits that nobody pushed included.** After a signal it
   exits with 128 and the signal's number.
-- **When the command itself is killed.** It holds a lock (`flock`) on `shell.json` in the session's directory
-  for as long as it lives. The host client looks every minute, and each new shell as it opens, for sessions whose lock is
+- **When the command itself is killed.** It chooses the session's id and holds a lock (`flock`) on `shell.json` in the
+  session's directory from before it asks the server for the session, for as long as it lives. So a session whose answer was lost, or
+  that an interrupt cut off as it opened, is ended by its id, and nothing of it waits for the owner. The host client looks every minute, and each new shell as it opens, for sessions whose lock is
   free, and removes them (`lost`). So a host client that restarts never touches an open shell. What could not be removed
   or told to the server is left with its record and tried again the same way.
 - **State.** `shell_sessions`: each session's host, repository, image, when it opened and ended, why

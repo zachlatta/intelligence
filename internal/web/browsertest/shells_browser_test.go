@@ -9,7 +9,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
-// The owner sees in a real browser what two open shells ask for, each request by its shell, says yes to
+// The owner sees in a real browser what two open shells ask for, however much was decided before, each request by its shell, says yes to
 // one and no to another, which leaves the other shell waiting, at a phone's width and a desktop's.
 func TestShellsPageBrowser(t *testing.T) {
 	t.Parallel()
@@ -53,6 +53,12 @@ func TestShellsPageBrowser(t *testing.T) {
 			const one, two = "11111111-0000-4000-8000-0000000000b1", "22222222-0000-4000-8000-0000000000b2"
 			first := shell(one, "github.com/acme/app", "pdw", "acme/BILLING_API")
 			second := shell(two, "", "pdw")
+			// More than the page reads, all decided before the first of these was asked.
+			if _, err := d.Owner.Exec(t.Context(), `INSERT INTO secret_approvals (account_id, catalog_id, shell_id, scope, status, requested_at, decided_at, decided_by, used_at)
+				SELECT $1, c.id, $2, 'per_use', 'approved', now() - interval '1 hour', now() - interval '1 hour', 'owner', now() - interval '1 hour'
+				FROM secret_catalog c, generate_series(1, 200) WHERE c.name = 'acme/BILLING_API'`, h.Account.ID, two); err != nil {
+				t.Fatal(err)
+			}
 			srv := webtest.Serve(t, h)
 			skipped, out, err := runner.Run(t.Context(), "testdata/shells_browser.py", srv.URL, h.Cookie.Name, h.Cookie.Value, width, first[0], first[1], second[0])
 			if skipped {
@@ -63,7 +69,7 @@ func TestShellsPageBrowser(t *testing.T) {
 			}
 			var got string
 			if err := d.Owner.QueryRow(t.Context(), `SELECT string_agg(left(shell_id::text, 1) || catalog_engine || ' ' || effective_status, ', ' ORDER BY shell_id, catalog_engine)
-				FROM shell_approval_status`).Scan(&got); err != nil || got != "1pdw approved, 1static denied, 2pdw pending" {
+				FROM shell_approval_status WHERE scope = 'per_run'`).Scan(&got); err != nil || got != "1pdw approved, 1static denied, 2pdw pending" {
 				t.Errorf("decided %q (%v)", got, err)
 			}
 		})

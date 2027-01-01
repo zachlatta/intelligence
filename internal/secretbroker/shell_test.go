@@ -3,6 +3,8 @@ package secretbroker
 import (
 	"encoding/json"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -409,5 +411,108 @@ func TestShellPDWThatIsNotConfigured(t *testing.T) {
 				t.Errorf("approved, then not configured: %v", err)
 			}
 		})
+	}
+}
+
+// Of two grants for one repository under its different names, the stricter decides, in whichever order the
+// database gives them. A repository's grant still goes before the account's, and a lone one is as it is.
+func TestShellTakesTheStricterRepositoryGrant(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	rule := json.RawMessage(`{"host":"api.example.com","header":"X-Key: {{value}}"}`)
+	type g = GrantSpec
+	repo := func(principal, approval, delivery string) g {
+		return g{PrincipalKind: "repo", Principal: principal, Approval: approval, Delivery: delivery}
+	}
+	account := func(approval string) g { return g{PrincipalKind: "account_default", Approval: approval} }
+	n := 0
+	for what, c := range map[string]struct {
+		grants []g
+		want   string // "", waits or refused
+	}{
+		"short name open, full name asks": {[]g{repo("app", "none", ""), repo("github.com/acme/app", "per_run", "")}, "waits"},
+		"full name open, short name asks": {[]g{repo("github.com/acme/app", "none", ""), repo("app", "per_run", "")}, "waits"},
+		"clone URL asks":                  {[]g{repo("github.com/acme/app", "none", ""), repo("https://github.com/acme/app", "per_run", "")}, "waits"},
+		"clone URL as GitHub writes it":   {[]g{repo("github.com/acme/app", "none", ""), repo("https://github.com/Acme/App", "per_run", "")}, "waits"},
+		"one delivers into a container":   {[]g{repo("github.com/acme/app", "none", ""), repo("app", "none", "exec_env")}, "refused"},
+		"both open":                       {[]g{repo("github.com/acme/app", "none", ""), repo("app", "none", "")}, ""},
+		"another repository asks":         {[]g{repo("github.com/acme/app", "none", ""), repo("github.com/acme/lib", "per_run", "")}, ""},
+		"the account asks":                {[]g{repo("github.com/acme/app", "none", ""), account("per_run")}, ""},
+		"the repository asks":             {[]g{account("none"), repo("github.com/acme/app", "per_run", "")}, "waits"},
+		"the account alone":               {[]g{account("none")}, ""},
+	} {
+		for _, turned := range []bool{false, true} {
+			n++
+			name := "acme/KEY" + strconv.Itoa(n)
+			f.catalog(t, 1, CatalogEntry{Name: name, VaultItemID: "item-api", ProxyRule: rule, Sensitivity: "low"})
+			grants := slices.Clone(c.grants)
+			if turned {
+				slices.Reverse(grants)
+			}
+			for _, x := range grants {
+				x.Catalog = name
+				f.grant(t, 1, x)
+			}
+			_, _, gw := f.shell(t, "github.com/acme/app")
+			err := f.proxyFor(t, gw, name, "")
+			var pending *PendingError
+			var denied *DeniedError
+			got := ""
+			switch {
+			case errors.As(err, &pending):
+				got = "waits"
+			case errors.As(err, &denied):
+				got = "refused"
+			case err != nil:
+				got = err.Error()
+			}
+			if got != c.want {
+				t.Errorf("%s (turned round: %v): %q, want %q", what, turned, got, c.want)
+			}
+		}
+	}
+}
+
+// A no to one use stands for the shell, for an entry that asks for each use too. Another shell may ask, and a
+// workflow's run asks again after a no as it always has.
+func TestShellDenialOfOneUseStands(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.catalog(t, 1, CatalogEntry{Name: "acme/SPEND", VaultItemID: "item-api", Sensitivity: "spend", ProxyRule: json.RawMessage(`{"host":"api.example.com","header":"X-Key: {{value}}"}`)})
+	f.grant(t, 1, GrantSpec{Catalog: "acme/SPEND", PrincipalKind: "account_default"})
+	decide := func(id string, yes bool) {
+		t.Helper()
+		if err := f.admin.DecideApproval(ctx, 1, "owner", id, yes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, gw := f.shell(t, "")
+	use := pendingOf(t, "the first use", f.proxyFor(t, gw, "acme/SPEND", ""))
+	decide(use, true)
+	if err := f.proxyFor(t, gw, "acme/SPEND", ""); err != nil {
+		t.Fatal(err)
+	}
+	no := pendingOf(t, "the second use", f.proxyFor(t, gw, "acme/SPEND", ""))
+	decide(no, false)
+	for _, approval := range []string{"", no, ""} {
+		deniedFor(t, "after the no, with approval "+approval, f.proxyFor(t, gw, "acme/SPEND", approval), "denied")
+	}
+	var asked int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_approvals WHERE status = 'pending'`).Scan(&asked); err != nil || asked != 0 {
+		t.Errorf("asked %d times more after the no (%v)", asked, err)
+	}
+	_, _, other := f.shell(t, "")
+	decide(pendingOf(t, "another shell", f.proxyFor(t, other, "acme/SPEND", "")), true)
+	if err := f.proxyFor(t, other, "acme/SPEND", ""); err != nil {
+		t.Errorf("another shell after its yes: %v", err)
+	}
+
+	f.request(t, 1, f.run, "acme/SPEND")
+	tok, _ := f.mint(t, 1, f.run, "c1")
+	runGW := f.gateway(t, tok, "c1", "secrets")
+	first := pendingOf(t, "a run", f.proxyFor(t, runGW, "acme/SPEND", ""))
+	decide(first, false)
+	if again := pendingOf(t, "a run after a no", f.proxyFor(t, runGW, "acme/SPEND", "")); again == first {
+		t.Error("the run's denied request is still the one it waits on")
 	}
 }

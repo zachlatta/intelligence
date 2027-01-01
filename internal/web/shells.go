@@ -32,7 +32,11 @@ func (a *app) shellRoutes(mux *http.ServeMux) {
 // maxShellSecrets is the most secrets a shell names as it opens, as a workflow's.
 const maxShellSecrets = 20
 
-// openShell is POST /api/v2/shells {"repo", "secrets"} (empty for none) → 201 with the session, the image
+// errShellID refuses a session whose id has been used: also one that its host ended before it opened.
+var errShellID = errors.New("that shell session has ended, or its id is taken")
+
+// openShell is POST /api/v2/shells {"id", "repo", "secrets"} (empty for none; the host chooses the id, so
+// that it can end a session whose answer it never got) → 201 with the session, the image
 // its container runs, the providers its gateway token may call, and what PDW and each secret come to
 // (shellAccess). The repository is settled and GitHub
 // asked for it here, before the host makes anything. A burst devbox opens none: its key must not reach
@@ -40,10 +44,15 @@ const maxShellSecrets = 20
 func (a *app) openShell(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
+			ID      string   `json:"id"`
 			Repo    string   `json:"repo"`
 			Secrets []string `json:"secrets"`
 		}
 		if !decodeJSON(w, r, &in) {
+			return
+		}
+		if in.ID != "" && !uuidPattern.MatchString(in.ID) {
+			workflowMessage(w, http.StatusBadRequest, "id: a UUID")
 			return
 		}
 		if len(in.Secrets) > maxShellSecrets {
@@ -112,13 +121,22 @@ func (a *app) openShell(acct accounts.Account, host string) http.HandlerFunc {
 					out.Providers = append(out.Providers, p)
 				}
 			}
-			if err := tx.QueryRow(ctx, `INSERT INTO shell_sessions (account_id, host, repo_url, image) VALUES ($1, $2, $3, $4) RETURNING id::text`,
-				acct.ID, host, repo, out.Image).Scan(&out.ID); err != nil {
+			err = tx.QueryRow(ctx, `INSERT INTO shell_sessions (id, account_id, host, repo_url, image)
+				VALUES (coalesce(nullif($5, '')::uuid, gen_random_uuid()), $1, $2, $3, $4) ON CONFLICT (id) DO NOTHING RETURNING id::text`,
+				acct.ID, host, repo, out.Image, in.ID).Scan(&out.ID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errShellID
+			}
+			if err != nil {
 				return err
 			}
 			return audit.RecordTx(ctx, tx, audit.Entry{AccountID: audit.AccountID(acct.ID), Action: "shell.open", ObjectType: "shell", ObjectID: out.ID,
 				Summary: map[string]any{"host": host, "repo": repo}})
 		})
+		if errors.Is(err, errShellID) {
+			workflowMessage(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			workflowMessage(w, http.StatusConflict, "no runtime image is published yet (intelligence runtime-image publish)")
 			return
@@ -211,7 +229,8 @@ func (a *app) mintShellCredential(acct accounts.Account, host string) http.Handl
 
 // endShell is POST /api/v2/shells/{id}/end {"reason": exit|failed|lost, "exit_code"}: the session is
 // over, and its credential with it. 200 {"ended": true}, also for one that ended before (the first word
-// stands); 404 for one that is not this host's.
+// stands); 404 for one that is not this host's. One that nobody has opened is recorded as ended, so that
+// an opening that this end overtook is refused.
 func (a *app) endShell(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -231,6 +250,14 @@ func (a *app) endShell(acct accounts.Account, host string) http.HandlerFunc {
 			return
 		}
 		err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(r.Context(), `INSERT INTO shell_sessions (id, account_id, host, image, ended_at, end_reason)
+				VALUES ($1, $2, $3, '', now(), $4) ON CONFLICT (id) DO NOTHING`, id, acct.ID, host, in.Reason)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 1 {
+				return endedShell(r.Context(), tx, acct.ID, host, id, in.Reason)
+			}
 			var ended bool
 			if err := tx.QueryRow(r.Context(), `SELECT ended_at IS NOT NULL FROM shell_sessions WHERE id = $1 AND account_id = $2 AND host = $3 FOR UPDATE`,
 				id, acct.ID, host).Scan(&ended); err != nil || ended {
@@ -240,8 +267,7 @@ func (a *app) endShell(acct accounts.Account, host string) http.HandlerFunc {
 				id, in.Reason, in.ExitCode); err != nil {
 				return err
 			}
-			return audit.RecordTx(r.Context(), tx, audit.Entry{AccountID: audit.AccountID(acct.ID), Action: "shell.end", ObjectType: "shell", ObjectID: id,
-				Summary: map[string]any{"host": host, "reason": in.Reason}})
+			return endedShell(r.Context(), tx, acct.ID, host, id, in.Reason)
 		})
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -253,4 +279,10 @@ func (a *app) endShell(acct accounts.Account, host string) http.HandlerFunc {
 			writeJSON(w, map[string]bool{"ended": true})
 		}
 	}
+}
+
+// endedShell records a session's end in the audit log.
+func endedShell(ctx context.Context, tx pgx.Tx, account int64, host, id, reason string) error {
+	return audit.RecordTx(ctx, tx, audit.Entry{AccountID: audit.AccountID(account), Action: "shell.end", ObjectType: "shell", ObjectID: id,
+		Summary: map[string]any{"host": host, "reason": reason}})
 }

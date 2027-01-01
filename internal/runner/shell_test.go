@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,8 +131,13 @@ type shellRig struct {
 	// gateway is what the gateway answers a PDW call with (0: 200), and pdwCalls how many it had.
 	gateway  int
 	pdwCalls int
+	// opening, when set, runs as the server is asked for a session, and may leave without an answer.
+	opening  func(w http.ResponseWriter, r *http.Request) (answered bool)
+	rootLife time.Duration // of the credentials it mints; 0: a day
+	derived  int           // gateway tokens it gave
 
 	mu     sync.Mutex
+	ids    int
 	opened int
 	calls  []string         // "<path> <run token>"
 	ends   []map[string]any // what /end was told
@@ -167,6 +173,9 @@ func newShellRig(t *testing.T, mod ...func(*HostConfig)) *shellRig {
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		if r.URL.Path == "/api/v2/shells" && g.opening != nil && g.opening(w, r) {
+			return
+		}
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		g.calls = append(g.calls, r.URL.Path+" "+r.Header.Get(runTokenHeader))
@@ -180,6 +189,9 @@ func newShellRig(t *testing.T, mod ...func(*HostConfig)) *shellRig {
 		case p == "/api/v2/shells":
 			id := strings.Replace(testShell, "0123", fmt.Sprintf("%04d", 123+g.opened), 1)
 			g.opened++
+			if in["id"] != nil {
+				id = in["id"].(string)
+			}
 			repo := ""
 			if in["repo"] != "" {
 				repo = g.repo
@@ -197,12 +209,13 @@ func newShellRig(t *testing.T, mod ...func(*HostConfig)) *shellRig {
 		case p == "/api/sql":
 			_ = json.NewEncoder(w).Encode(map[string]any{"rows": [][]any{{g.pdw}}})
 		case strings.HasSuffix(p, "/credentials"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"token": "irt_shell", "hard_expires_at": time.Now().Add(24 * time.Hour)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "irt_shell", "hard_expires_at": time.Now().Add(cmp.Or(g.rootLife, 24*time.Hour))})
 		case strings.HasSuffix(p, "/gateway-tokens"):
 			if fmt.Sprint(in["routes"]) != "[git pdw secrets]" || fmt.Sprint(in["providers"]) != "[claude codex]" {
 				http.Error(w, `{"message":"not a shell's token"}`, http.StatusBadRequest)
 				return
 			}
+			g.derived++
 			_ = json.NewEncoder(w).Encode(map[string]any{"token": "igt_shell", "expires_at": time.Now().Add(24 * time.Hour)})
 		case strings.HasSuffix(p, "/end"):
 			g.ends = append(g.ends, in)
@@ -219,7 +232,13 @@ func newShellRig(t *testing.T, mod ...func(*HostConfig)) *shellRig {
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	g.state = state
 	cfg := HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil }, GatewayURL: hs.URL,
-		Engine: g.eng, Network: g.net, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})), Logf: t.Logf}
+		Engine: g.eng, Network: g.net, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})), Logf: t.Logf,
+		shellID: func() string {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.ids++
+			return strings.Replace(testShell, "0123", fmt.Sprintf("%04d", 122+g.ids), 1)
+		}}
 	for _, f := range mod {
 		f(&cfg)
 	}
@@ -549,8 +568,125 @@ func TestShellRefusedByTheServer(t *testing.T) {
 	if _, _, _, err := g.shell(t.Context(), "true", ""); err == nil || !strings.Contains(err.Error(), "too old") {
 		t.Fatalf("err = %v", err)
 	}
-	if left, _ := os.ReadDir(g.state); len(left) != 0 || g.net.created != 0 {
-		t.Errorf("made %v", left)
+	if left, _ := os.ReadDir(g.state); len(left) != 0 || g.net.created != 0 || len(g.ends) != 0 {
+		t.Errorf("made %v, ended %v", left, g.ends)
+	}
+}
+
+// A shell whose opening got no answer may be open at the server, or become so yet: it is ended by the id
+// that the host chose, now or, while the server cannot be told, by a sweep.
+func TestShellWhoseOpeningIsLostIsEnded(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		opening func(cancel func()) func(http.ResponseWriter, *http.Request) bool
+		away    bool // the server cannot be told of the end at first
+	}{
+		"interrupted": {func(cancel func()) func(http.ResponseWriter, *http.Request) bool {
+			return func(_ http.ResponseWriter, r *http.Request) bool { cancel(); <-r.Context().Done(); return true }
+		}, false},
+		"answer lost": {func(func()) func(http.ResponseWriter, *http.Request) bool {
+			return func(http.ResponseWriter, *http.Request) bool { panic(http.ErrAbortHandler) }
+		}, false},
+		"server failed": {func(func()) func(http.ResponseWriter, *http.Request) bool {
+			return func(w http.ResponseWriter, _ *http.Request) bool {
+				http.Error(w, "gone", http.StatusBadGateway)
+				return true
+			}
+		}, false},
+		"interrupted, server away": {func(cancel func()) func(http.ResponseWriter, *http.Request) bool {
+			return func(_ http.ResponseWriter, r *http.Request) bool { cancel(); <-r.Context().Done(); return true }
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newShellRig(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			g.opening = c.opening(cancel)
+			if c.away {
+				g.set("/end", http.StatusBadGateway)
+			}
+			if _, _, _, err := g.shell(ctx, "true", ""); err == nil {
+				t.Fatal("it opened")
+			}
+			if c.away {
+				if g.empty() {
+					t.Fatal("nothing is left to tell the server with")
+				}
+				g.set("/end", 0)
+				g.sweepUntil(t, g.empty)
+			}
+			if g.called("/api/v2/shells/"+testShell+"/end") == 0 {
+				t.Errorf("the server never heard of the end: %v", g.calls)
+			}
+			g.gone(t, ShellFailed, nil)
+		})
+	}
+}
+
+// A tree that cannot all be removed leaves the session's record, so that a sweep goes on with the rest.
+func TestShellPartlyRemovedIsSweptLater(t *testing.T) {
+	t.Parallel()
+	g := newShellRig(t)
+	code, _, errb, err := g.shell(t.Context(), fmt.Sprintf("cd ~; for i in $(seq %d); do mkdir d && cd d; done; exit 4", maxUnlockDepth+20), "")
+	if code != 4 || err == nil || !strings.Contains(err.Error(), "cleaning up") {
+		t.Fatalf("shell = %d %v: %s", code, err, errb)
+	}
+	dir := filepath.Join(g.state, "0123abcd0000")
+	if _, err := os.Stat(filepath.Join(dir, shellRecordName)); err != nil {
+		t.Fatalf("its record went first: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "work", "home", "d")); err != nil {
+		t.Fatal(err)
+	}
+	g.sweepUntil(t, g.empty)
+	g.gone(t, ShellExit, 4.0)
+}
+
+// A new credential whose gateway token could not be had gets one at the next heartbeat: the token from
+// before went with the old credential, however far off its own end was.
+func TestShellGatewayTokenFollowsItsCredential(t *testing.T) {
+	t.Parallel()
+	for name, renewed := range map[string]func(g *shellRig, on bool){
+		"idle": func(g *shellRig, on bool) { g.set("/heartbeat", map[bool]int{true: http.StatusUnauthorized}[on]) },
+		"near its end": func(g *shellRig, on bool) {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.rootLife = 0 // the first lasted minutes
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newShellRig(t, func(c *HostConfig) { c.Heartbeat = 20 * time.Millisecond })
+			if name != "idle" {
+				g.rootLife = 10 * time.Minute
+			}
+			minted := func() int { return g.called("/api/v2/shells/" + testShell + "/credentials") }
+			g.eng.inside = func(string) {
+				g.set("/gateway-tokens", http.StatusBadGateway)
+				was := minted()
+				renewed(g, true)
+				for minted() == was {
+					time.Sleep(time.Millisecond)
+				}
+				renewed(g, false)
+				time.Sleep(100 * time.Millisecond)
+				g.mu.Lock()
+				g.derived = 0
+				g.mu.Unlock()
+				g.set("/gateway-tokens", 0)
+			}
+			if code, _, errb, err := g.shell(t.Context(), "sleep 1", ""); err != nil || code != 0 {
+				t.Fatalf("shell = %d %v: %s", code, err, errb)
+			}
+			if g.derived != 1 {
+				t.Errorf("%d gateway tokens after the failure, want 1", g.derived)
+			}
+		})
+	}
+	g := newShellRig(t, func(c *HostConfig) { c.Heartbeat = 20 * time.Millisecond })
+	if _, _, _, err := g.shell(t.Context(), "sleep 0.5", ""); err != nil || g.derived != 1 {
+		t.Errorf("a shell that needs no renewal had %d gateway tokens (%v)", g.derived, err)
 	}
 }
 

@@ -7,6 +7,7 @@
 -- deploy on their own: a broker from before this knows no shell, and refuses it everything.
 
 -- deploy: overlap (the constraint replaced is a CHECK, which no upsert names; the new checks take every row the old version writes, the new columns are nullable, and the old version reads approvals through their run, so it never sees a shell's)
+-- schema-growth: tables +1, views +1, columns +11, functions +1, triggers +1 (a shell session is no run, turn, train or gate, whose rows each need what it has none of; the view is what its page and its host read)
 
 CREATE TABLE shell_sessions (
     id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),

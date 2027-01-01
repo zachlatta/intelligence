@@ -48,16 +48,19 @@ describe("the Shells page", () => {
     expect(html).toContain("Read-only PDW: denied");
     expect(html).not.toContain("<b>x");
     expect(shellsHTML({ approvals: [], open: [] }, false)).toContain("No shell waits for an approval.");
+    const decided = Array.from({ length: 200 }, () => approval({ effective_status: "approved", actionable: false }));
+    expect(shellsHTML({ approvals: decided, open: [session(S1)] }, false)).toContain("No shell waits for an approval.");
+    expect(shellsHTML({ approvals: [approval({ id: A2 }), ...decided], open: [session(S1)] }, false)).toContain(`data-approve="${A2}"`);
   });
 
-  test("reads only open shells, and the oldest request first, so that a new one moves no button", async () => {
+  test("reads only open shells, what waits before what was decided, and the oldest first, so that a new one moves no button", async () => {
     const queries: string[] = [];
     (globalThis as Record<string, unknown>).fetch = async (_url: string, opts: { body?: string }) => {
       queries.push(String((JSON.parse(opts.body || "{}") as { query?: string }).query));
       return { ok: true, status: 200, text: async () => JSON.stringify({ rows: [] }) };
     };
     await loadShells();
-    expect(queries[0]).toContain("shell_ended_at IS NULL ORDER BY requested_at, id");
+    expect(queries[0]).toContain("WHERE shell_ended_at IS NULL AND (actionable OR scope = 'per_run') ORDER BY actionable DESC, CASE WHEN actionable THEN requested_at END, decided_at DESC, id LIMIT 200");
     expect(queries[1]).toContain("FROM shell_sessions WHERE ended_at IS NULL");
   });
 

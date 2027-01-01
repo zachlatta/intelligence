@@ -78,9 +78,11 @@ const objects = <T>(rows: unknown[][]): T[] => rows.map((r) => (typeof r[0] === 
 
 export async function loadShells(): Promise<ShellsData> {
   const [approvals, open] = await Promise.all([
-    // Oldest first: a request that comes as the owner reads goes below the one they are about to answer.
+    // What waits comes first, so no number of decided ones hides it. Then the oldest: a request that comes as
+    // the owner reads goes below the one they are about to answer. Of those decided the page shows what a
+    // shell has for its life, the newest first; single uses are in the view for who looks.
     querySQLRows(
-      `SELECT to_jsonb(a) FROM (SELECT id::text, shell_id::text, host, repo_url, catalog_name, catalog_engine, proxy_host, proxy_path, proxy_methods, scope, requested_at, effective_status, actionable FROM shell_approval_status WHERE shell_ended_at IS NULL ORDER BY requested_at, id LIMIT 200) a`,
+      `SELECT to_jsonb(a) FROM (SELECT id::text, shell_id::text, host, repo_url, catalog_name, catalog_engine, proxy_host, proxy_path, proxy_methods, scope, requested_at, effective_status, actionable FROM shell_approval_status WHERE shell_ended_at IS NULL AND (actionable OR scope = 'per_run') ORDER BY actionable DESC, CASE WHEN actionable THEN requested_at END, decided_at DESC, id LIMIT 200) a`,
     ),
     querySQLRows(
       `SELECT to_jsonb(s) FROM (SELECT id::text, host, repo_url, created_at FROM shell_sessions WHERE ended_at IS NULL ORDER BY created_at DESC LIMIT 100) s`,

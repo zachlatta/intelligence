@@ -230,3 +230,75 @@ func TestShellAccessIsTheOwnersToDecide(t *testing.T) {
 		t.Errorf("page: %d", rec.Code)
 	}
 }
+
+// slowBroker holds the server's question for a session until release, as a broker that is slow does.
+type slowBroker struct {
+	*secretbroker.Broker
+	asked, release chan struct{}
+}
+
+func (b slowBroker) Evaluate(ctx context.Context, account int64, o secretbroker.Owner, reqs []secretbroker.Requested) ([]secretbroker.Decision, error) {
+	b.asked <- struct{}{}
+	<-b.release
+	return b.Broker.Evaluate(ctx, account, o, reqs)
+}
+
+// A host that got no answer as it opened a session ends it by the id it chose, whether the server has
+// made the session yet or not, and then nothing of it waits for the owner.
+func TestShellEndedAsItOpensAsksForNothing(t *testing.T) {
+	t.Parallel()
+	slow := slowBroker{&secretbroker.Broker{}, make(chan struct{}, 1), make(chan struct{})}
+	g := shellRig{t: t, b: slow.Broker}
+	g.h, g.d = app.DBServer(t, func(c *Config) { c.SecretRequests = slow })
+	webtest.ConfigurePDW(t, g.b, g.d, g.h.Account.ID)
+	key, other := keyOf(t, g.h, "host-a"), keyOf(t, g.h, "host-b")
+	publishTestImage(t, g.d, testImageDigest)
+	if rec := call(t, g.h, http.MethodPost, "/api/secret-catalog", `{"name":"pdw","engine":"pdw","sensitivity":"high"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatal(rec.Body)
+	}
+	actionable := func() (n int) {
+		t.Helper()
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM shell_approval_status WHERE actionable`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	const during, before, normal = "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000c2", "00000000-0000-4000-8000-0000000000c3"
+	opened := make(chan int, 1)
+	open := func(id string) {
+		rec := call(t, anon(g.h), http.MethodPost, "/api/v2/shells", `{"id":"`+id+`","repo":""}`, map[string]string{"Authorization": "Bearer " + key})
+		opened <- rec.Code
+	}
+	go open(during)
+	select {
+	case <-slow.asked:
+	case code := <-opened:
+		t.Fatalf("open = %d, before the broker was asked", code)
+	}
+	g.post(key, "/api/v2/shells/"+during+"/end", `{"reason":"failed"}`, http.StatusOK)
+	close(slow.release)
+	<-opened
+	if n := actionable(); n != 0 {
+		t.Errorf("a session ended as it opened waits for %d approvals", n)
+	}
+
+	// The end overtakes the opening: the session never opens.
+	g.post(key, "/api/v2/shells/"+before+"/end", `{"reason":"failed"}`, http.StatusOK)
+	g.post(key, "/api/v2/shells/"+before+"/end", `{"reason":"lost"}`, http.StatusOK)
+	if open(before); <-opened != http.StatusConflict || actionable() != 0 {
+		t.Error("a session opened after its end")
+	}
+
+	if open(normal); <-opened != http.StatusCreated || actionable() != 1 {
+		t.Errorf("an ordinary one waits for %d approvals, want 1", actionable())
+	}
+	if open(normal); <-opened != http.StatusConflict {
+		t.Error("one id opened twice")
+	}
+	g.post(other, "/api/v2/shells/"+normal+"/end", `{"reason":"failed"}`, http.StatusNotFound)
+	g.post(key, "/api/v2/shells/"+normal+"/end", `{"reason":"exit","exit_code":0}`, http.StatusOK)
+	if actionable() != 0 {
+		t.Error("it still waits after its end")
+	}
+	g.post(key, "/api/v2/shells", `{"id":"nope","repo":""}`, http.StatusBadRequest)
+}
