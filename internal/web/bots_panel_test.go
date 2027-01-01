@@ -595,7 +595,7 @@ func TestBotCardGroupAtomicity(t *testing.T) {
   (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM workflow_proposals p),
   (SELECT jsonb_agg(b.role ORDER BY b.id) FROM bots b),
   (SELECT count(*) FROM audit WHERE action LIKE 'request.%'),
-  (SELECT count(*) FROM notification_events),
+  (SELECT count(*) FROM notices),
   (SELECT count(*) FROM bot_files),
   (SELECT count(*) FROM bot_messages))::text`)
 			}

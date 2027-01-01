@@ -283,8 +283,7 @@ func TestLoweringLimitsDoesNotStopARunningBox(t *testing.T) {
 }
 
 // Raising the monthly limit re-arms the 50, 80 and 100% alerts for the new amount: each is sent
-// again once spend is past it, once. The rows a server from before this wrote count too, and its
-// own insert still works on them.
+// again once spend is past it, once.
 func TestRaisingTheMonthlyLimitRearmsBudgetAlerts(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
@@ -314,10 +313,11 @@ func TestRaisingTheMonthlyLimitRearmsBudgetAlerts(t *testing.T) {
 		}
 	}
 
-	// All three were sent this month against $25, by an older server.
+	// All three were sent this month against $25.
 	f.spend("devbox-a", 26)
 	for _, pct := range []int{50, 80, 100} {
-		f.exec(`INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd) VALUES ($1, '2026-11', $2, 26, 25)`, f.accountID, pct)
+		f.exec(`INSERT INTO notices (account_id, kind, dedupe_key, status, sent_at, data)
+			VALUES ($1, 'devbox_budget', 'devbox_budget:2026-11:' || $2::int, 'sent', now(), '{"spent_usd": 26, "ceiling_usd": 25}')`, f.accountID, pct)
 	}
 	alerts("already sent")
 	saveLimit(t, rec, f, devbox.LimitMonthly, ptr(120.0))
@@ -341,13 +341,6 @@ func TestRaisingTheMonthlyLimitRearmsBudgetAlerts(t *testing.T) {
 			t.Errorf("tag %q used twice: a phone replaces the first alert without a sound", p.Msg.Tag)
 		}
 		tags[p.Msg.Tag] = true
-	}
-
-	// What a server rolled back to runs on these rows.
-	tag, err := f.d.Owner.Exec(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd, sent_at)
-		VALUES ($1, '2026-11', 100, 121, 25, now()) ON CONFLICT (account_id, month, threshold_pct) DO NOTHING`, f.accountID)
-	if err != nil || tag.RowsAffected() != 0 {
-		t.Errorf("the previous server's insert: %d rows, %v; want a clean no-op", tag.RowsAffected(), err)
 	}
 }
 

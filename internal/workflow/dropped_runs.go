@@ -15,12 +15,12 @@ const claimRuns = `
 		SELECT r.id, r.account_id, $2::date FROM workflow_runs r
 		WHERE r.account_id = $1 AND r.status IN ('failed', 'canceled')
 		  AND NOT EXISTS (SELECT FROM ended_run_digest_runs d WHERE d.run_id = r.id)
-		  AND NOT EXISTS (SELECT FROM told WHERE conversation_id = 'workflow-' || r.id::text)
+		  AND NOT EXISTS (SELECT FROM told WHERE told.run_id = r.id)
 		ON CONFLICT DO NOTHING RETURNING run_id`
 
 const listedRuns = `
 		SELECT run_id FROM ended_run_digest_runs WHERE account_id=$1 AND day=$2::date
-		UNION SELECT unnest(dropped_run_ids) FROM ended_run_digests WHERE account_id=$1 AND day=$2::date`
+		UNION SELECT jsonb_array_elements_text(data->'dropped_run_ids')::uuid FROM notices WHERE account_id=$1 AND dedupe_key='runs.ended:' || $2::date`
 
 type handoff struct {
 	id, title  string
@@ -41,10 +41,8 @@ type runEnd struct {
 // when a loop has multiple exits or two branches lead to the same run.
 func runHandoffs(ctx context.Context, q Querier, account int64, day, roots string) (map[string]runEnd, error) {
 	rows, err := q.Query(ctx, `WITH RECURSIVE told AS (
-		SELECT conversation_id, created_at AS at FROM notification_events WHERE account_id = $1 AND kind = 'workflow_failed'
-		UNION ALL
-		SELECT 'workflow-' || run_id::text, alert_sent_at FROM workflow_run_failure_alerts
-		WHERE account_id = $1 AND alert_sent_at IS NOT NULL
+		SELECT run_id, sent_at AS at FROM notices
+		WHERE account_id = $1 AND kind IN ('workflow_failed', '`+runFailed+`', '`+runStalled+`') AND run_id IS NOT NULL AND sent_at IS NOT NULL
 	), roots AS (`+roots+`
 	), chain AS (
 		SELECT h.* FROM roots f JOIN workflow_run_handoffs h ON h.run_id = f.run_id
@@ -57,8 +55,7 @@ func runHandoffs(ctx context.Context, q Querier, account int64, day, roots strin
 		coalesce(c.handed_at,c.ended_at), c.finished_in
 	FROM chain c LEFT JOIN roots f ON f.run_id = c.run_id
 	LEFT JOIN workflow_runs n ON n.id = c.next_run_id AND n.account_id = $1
-	LEFT JOIN (SELECT conversation_id, max(at) AS at FROM told GROUP BY conversation_id) t
-	  ON t.conversation_id = 'workflow-' || c.run_id::text
+	LEFT JOIN (SELECT run_id, max(at) AS at FROM told GROUP BY run_id) t ON t.run_id = c.run_id
 	ORDER BY c.handed_at DESC, n.id, c.finished_in DESC`, account, day)
 	if err != nil {
 		return nil, err

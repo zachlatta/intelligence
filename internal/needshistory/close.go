@@ -30,13 +30,13 @@ const missingPhone = `WITH since AS (
  SELECT applied_at FROM schema_migrations WHERE version LIKE '%\_needs\_you\_history'
 ), issued AS (
  SELECT account_id,card_kind kind,card_id id,card_revision revision,created_at at
- FROM notification_events e WHERE card_id IS NOT NULL AND card_kind<>'topic' AND created_at>=(SELECT applied_at FROM since)
+ FROM notices e WHERE card_id IS NOT NULL AND card_kind<>'topic' AND created_at>=(SELECT applied_at FROM since)
  AND (card_kind<>'failed' OR EXISTS(SELECT 1 FROM bot_turns t WHERE t.id=e.card_id AND t.status='failed'))
  UNION ALL
  SELECT d.account_id,'run',r.id,coalesce((SELECT max(a.id) FROM workflow_run_events a
  WHERE a.run_id=r.id AND a.kind='ask' AND a.at<=d.sent_at),0),d.sent_at
- FROM signoff_digests d JOIN workflow_runs r ON r.account_id=d.account_id AND r.id=ANY(d.run_ids)
- WHERE d.sent_at>=(SELECT applied_at FROM since)
+ FROM notices d JOIN workflow_runs r ON r.account_id=d.account_id AND r.id=ANY(ARRAY(SELECT jsonb_array_elements_text(d.data->'run_ids')::uuid))
+ WHERE d.kind='signoff_digest' AND d.sent_at>=(SELECT applied_at FROM since)
 )
 SELECT i.account_id,i.kind,i.id::text,i.revision,ARRAY[i.id]::text[],min(i.at)
 FROM issued i WHERE NOT EXISTS (SELECT 1 FROM needs_you_history h

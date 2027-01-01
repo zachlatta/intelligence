@@ -77,7 +77,7 @@ func (f *engineFixture) startAgent(agent string) {
 
 func (f *engineFixture) alerts(n int, when string) {
 	f.t.Helper()
-	if got := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert'`); got != n || len(f.push.msgs) != n {
+	if got := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_alert'`); got != n || len(f.push.msgs) != n {
 		f.t.Fatalf("%s: %d alerts, %d pushes, want %d: %+v", when, got, len(f.push.msgs), n, f.push.msgs)
 	}
 }
@@ -170,7 +170,7 @@ func TestATurnGivenUpOnInQuietHoursAlerts(t *testing.T) {
 	f.clock.Add(time.Hour)
 	f.pass()
 	f.alerts(1, "later")
-	if f.count("SELECT count(*) FROM bot_turns t JOIN notification_events e ON e.id=coalesce(t.failure_event_id,t.start_event_id) WHERE t.start_failed") != 1 {
+	if f.count("SELECT count(*) FROM bot_turns t JOIN notices e ON e.id=coalesce(t.failure_event_id,t.start_event_id) WHERE t.start_failed") != 1 {
 		t.Fatal("failed start missing its alert event")
 	}
 }
@@ -201,7 +201,7 @@ func TestAutomaticStartRetryKeepsOutageAlert(t *testing.T) {
 			}
 			f.pass()
 			f.alerts(1, "after automatic retry")
-			if f.count(`SELECT count(*) FROM bot_turns t JOIN notification_events e ON e.id=t.start_event_id
+			if f.count(`SELECT count(*) FROM bot_turns t JOIN notices e ON e.id=t.start_event_id
 				WHERE t.id=$1 AND t.status=$2 AND e.kind='bot_alert' AND t.failure_event_id IS NULL
 				AND t.failure_notice_state IS NOT DISTINCT FROM CASE WHEN t.start_failed THEN 'sent' END`, id, outcome) != 1 {
 				t.Fatal("automatic retry lost or misattributed the outage alert")
@@ -487,7 +487,7 @@ func (f *engineFixture) staggered(extra time.Duration) (first Routine) {
 	f.failFor(4*time.Hour + extra)
 	f.alerts(1, "during the outage")
 	if f.count(`SELECT count(DISTINCT f.bot_id) FROM bot_routine_firings f
-		JOIN notification_events e ON e.id=f.notice_event_id WHERE f.notice_kind='outage'`) == 0 {
+		JOIN notices e ON e.id=f.notice_event_id WHERE f.notice_kind='outage'`) == 0 {
 		f.t.Fatal("no missed gate has its outage event")
 	}
 	return first
@@ -631,7 +631,7 @@ func TestGoalPausedAlertLinksToMessage(t *testing.T) {
 	}
 	wantURL := fmt.Sprintf("/bots/chief?thread=%s&message=%d", sideThread, noticeMsgID)
 	var gotURL string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&gotURL); err != nil || gotURL != wantURL {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notices WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&gotURL); err != nil || gotURL != wantURL {
 		t.Fatalf("notification url = %q (err=%v), want %q", gotURL, err, wantURL)
 	}
 	if len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
@@ -677,7 +677,7 @@ func TestGoalPausedAlertLinksToMessage(t *testing.T) {
 	f.pass()
 	wantHeldURL := fmt.Sprintf("/bots/chief?thread=%s&message=%d", heldThread, pauseMsgID)
 	var gotHeldURL string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&gotHeldURL); err != nil || gotHeldURL != wantHeldURL {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notices WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&gotHeldURL); err != nil || gotHeldURL != wantHeldURL {
 		t.Fatalf("held retry notification url = %q (err=%v), want %q", gotHeldURL, err, wantHeldURL)
 	}
 	if len(f.push.msgs) != 2 || f.push.msgs[1].URL != wantHeldURL {

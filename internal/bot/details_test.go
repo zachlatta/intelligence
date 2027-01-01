@@ -49,7 +49,7 @@ func TestReplyNoticeHasOnlyWhatComesBeforeTheDetails(t *testing.T) {
 	f.clock.Add(time.Second)
 	f.pass()
 	var body, notice string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT (SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'), (SELECT body FROM notification_events WHERE kind = 'bot_reply')`,
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT (SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'), (SELECT body FROM notices WHERE kind = 'bot_reply')`,
 		m.TurnID).Scan(&body, &notice); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestBotNotifyLeavesDetailsOutOfThePhoneNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	var notice string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notification_events WHERE kind = 'bot_alert'`).Scan(&notice); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notices WHERE kind = 'bot_alert'`).Scan(&notice); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(notice, "Details") || strings.Contains(notice, "valve") || !strings.Contains(notice, "pump is on") {

@@ -102,10 +102,10 @@ func TestV2SignoffMigrationNeedsZachAndParks(t *testing.T) {
 			t.Fatalf("a parked sign-off sent its own ask push: %+v", m)
 		}
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM signoff_digests WHERE $1::uuid = ANY(run_ids)`, run); n != 1 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE kind = 'signoff_digest' AND data->'run_ids' ? $1`, run); n != 1 {
 		t.Fatalf("%d digests recorded", n)
 	}
-	if _, err := g.d.Owner.Exec(ctx, `UPDATE signoff_digests SET sent_at = sent_at - interval '2 hours 1 minute'`); err != nil {
+	if _, err := g.d.Owner.Exec(ctx, `UPDATE notices SET created_at = created_at - interval '2 hours 1 minute', sent_at = sent_at - interval '2 hours 1 minute' WHERE kind = 'signoff_digest'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.h.App.Workflows().SendSignoffDigests(ctx); err != nil {

@@ -339,13 +339,13 @@ func (e *Engine) decideReadSignoffs(ctx context.Context) error {
 }
 
 func lockSignoffDigest(ctx context.Context, tx pgx.Tx, account int64) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('signoff_digests:' || $1::bigint, 0))`, account)
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('signoff_digest:' || $1::bigint, 0))`, account)
 	return err
 }
 
 // SendSignoffDigests pushes, to each account with runs parked for sign-off, one notification
 // listing them, unless it had one in the last SignoffDigestEvery. It records each in
-// signoff_digests, sharded per account_id so unrelated accounts do not serialize.
+// notices, sharded per account_id so unrelated accounts do not serialize.
 func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 	if e.Push == nil {
 		return nil
@@ -354,7 +354,7 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT DISTINCT r.account_id
 		FROM workflow_runs r
 		WHERE r.status = 'parked_signoff'
-		  AND NOT EXISTS (SELECT 1 FROM signoff_digests g WHERE g.account_id = r.account_id AND g.sent_at > $1)
+		  AND NOT EXISTS (SELECT 1 FROM notices g WHERE g.account_id = r.account_id AND g.kind = 'signoff_digest' AND g.created_at > $1)
 		ORDER BY r.account_id`, now.Add(-SignoffDigestEvery))
 	if err != nil {
 		return err
@@ -363,13 +363,7 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	type digest struct {
-		id      int64
-		account int64
-		ids     []string
-		labels  []string
-	}
-	var out []digest
+	var out []pendingPush
 	for _, acct := range accounts {
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 			// One sender per account at a time: a second server waits, then sees the first one's digest.
@@ -382,7 +376,7 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 				FROM workflow_runs r
 				WHERE r.account_id = $1
 				  AND r.status = 'parked_signoff'
-				  AND NOT EXISTS (SELECT 1 FROM signoff_digests g WHERE g.account_id = $1 AND g.sent_at > $2)
+				  AND NOT EXISTS (SELECT 1 FROM notices g WHERE g.account_id = $1 AND g.kind = 'signoff_digest' AND g.created_at > $2)
 				ORDER BY r.updated_at, r.id`, acct, now.Add(-SignoffDigestEvery))
 			if err != nil {
 				return err
@@ -398,7 +392,7 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			g := digest{account: acct}
+			var ids, labels []string
 			for _, c := range cands {
 				r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", c.id))
 				if err != nil {
@@ -411,26 +405,28 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 				if !target.NeedsOwner {
 					continue
 				}
-				g.ids = append(g.ids, c.id)
-				g.labels = append(g.labels, c.label)
+				ids = append(ids, c.id)
+				labels = append(labels, c.label)
 			}
-			if len(g.ids) == 0 {
+			if len(ids) == 0 {
 				return nil
 			}
-			if err := tx.QueryRow(ctx, `INSERT INTO signoff_digests (account_id, sent_at, run_ids) VALUES ($1, $2, $3::uuid[]) RETURNING id`,
-				g.account, now, g.ids).Scan(&g.id); err != nil {
+			p := signoffDigestPush(acct, ids, labels)
+			var id int64
+			if err := tx.QueryRow(ctx, `INSERT INTO notices (account_id, kind, status, title, body, url, created_at, sent_at, data)
+				VALUES ($1, 'signoff_digest', 'sent', $2, $3, $4, $5, $5, jsonb_build_object('run_ids', $6::text[])) RETURNING id`,
+				acct, p.msg.Title, p.msg.Body, p.msg.URL, now, ids).Scan(&id); err != nil {
 				return err
 			}
-			out = append(out, g)
+			p.msg.CardKey = fmt.Sprintf("digest:%d", id)
+			out = append(out, p)
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
-	for _, g := range out {
-		p := signoffDigestPush(g.account, g.ids, g.labels)
-		p.msg.CardKey = fmt.Sprintf("digest:%d", g.id)
+	for _, p := range out {
 		e.pushBestEffort(ctx, p)
 	}
 	return nil

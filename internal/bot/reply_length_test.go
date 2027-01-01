@@ -204,13 +204,13 @@ func TestReplySentBackIsPostedWhenTheTurnEnds(t *testing.T) {
 			if n := f.count(`SELECT count(*) FROM bot_threads th JOIN bot_messages m ON m.thread_id = th.id AND m.created_at = th.last_message_at WHERE m.turn_id = $1 AND m.role = 'bot'`, turn); n != 1 {
 				t.Error("the thread does not say when its newest message came")
 			}
-			if n := f.count(`SELECT count(*) FROM notification_events WHERE body LIKE '%not answered%'`); n != 0 {
+			if n := f.count(`SELECT count(*) FROM notices WHERE body LIKE '%not answered%'`); n != 0 {
 				t.Error("the owner is told their message was not answered")
 			}
 			if c.status != TurnSucceeded {
 				return
 			}
-			if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply' AND body LIKE 'The pump is on.%'`); n != 1 {
+			if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_reply' AND body LIKE 'The pump is on.%'`); n != 1 {
 				t.Errorf("%d notices of the reply", n)
 			}
 		})

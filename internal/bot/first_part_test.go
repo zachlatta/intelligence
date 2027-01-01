@@ -107,7 +107,7 @@ func TestTheCheckedPartGoesBeforeTheAnswer(t *testing.T) {
 	f.ack(turn, "Looking at the pump.")
 	f.ack(turn, part)
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events`); len(f.push.msgs) != 0 || n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices`); len(f.push.msgs) != 0 || n != 0 {
 		t.Fatalf("the phone was told before the answer: %+v, %d notices", f.push.msgs, n)
 	}
 	f.agent("agent-1", "running", 1, "")

@@ -284,7 +284,7 @@ func TestNeedsHistoryRun(t *testing.T) {
 	id := r.signoff("garden", "plant")
 	r.pass()
 	needsExec(t, r.d, `INSERT INTO workflow_run_events(run_id,account_id,kind,at) SELECT id,account_id,'ask',now() FROM workflow_runs WHERE id=$1`, id)
-	needsExec(t, r.d, `INSERT INTO signoff_digests(account_id,run_ids,sent_at) SELECT account_id,ARRAY[id],now() FROM workflow_runs WHERE id=$1`, id)
+	needsExec(t, r.d, `INSERT INTO notices(account_id,kind,status,sent_at,data) SELECT account_id,'signoff_digest','sent',now(),jsonb_build_object('run_ids',ARRAY[id]) FROM workflow_runs WHERE id=$1`, id)
 	r.pass()
 	if !needsValue[bool](t, r.d, "SELECT count(*)=2 AND count(closed_at)=1 AND bool_and(phone_told) FROM needs_you_history WHERE id=$1", id) {
 		t.Fatal("asks")

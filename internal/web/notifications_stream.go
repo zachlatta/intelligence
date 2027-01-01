@@ -26,8 +26,25 @@ const unreadReplayLimit = 30
 // notificationReadWindow is how old a notice may be for its read state or its replay to be sent.
 const notificationReadWindow = 7 * 24 * time.Hour
 
+// streamedNotice is what scanStreamedNotice reads, of a notice e and its bot b, if it has one.
+const streamedNotice = `e.stream_id, e.kind, e.conversation, coalesce(e.data->>'conversation_title', ''), e.title, e.body, e.url, coalesce(e.data->>'tag', ''),
+	e.urgency, e.created_at, e.actions,
+	coalesce(b.emoji, ''), coalesce(b.slug, ''), coalesce(b.avatar_shape, ''), coalesce(b.avatar_color, ''), coalesce(b.is_primary, false)`
+
+func scanStreamedNotice(row pgx.CollectableRow) (webpush.NotificationEvent, error) {
+	var ev webpush.NotificationEvent
+	var b botRow
+	err := row.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag,
+		&ev.Urgency, &ev.CreatedAt, &ev.Actions, &b.Emoji, &b.Slug, &b.AvatarShape, &b.AvatarColor, &b.Primary)
+	if ev.Urgency == webpush.AlertLevelEmergency { // an app from before this level takes it as urgent
+		ev.Urgency, ev.AlertLevel = "urgent", webpush.AlertLevelEmergency
+	}
+	b.picture(&ev)
+	return ev, err
+}
+
 // notificationStream is GET /api/notifications/stream.
-// Streams live per-account notification_events over Server-Sent Events for native clients
+// Streams the account's notices that have a place in the stream (notices.stream_id), live, over Server-Sent Events for native clients
 // (such as the Intelligence Android app, which shows them as standard notifications).
 //
 // Query parameters:
@@ -61,7 +78,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			}
 		}
 
-		// Subscribe BEFORE querying notification_events so no event between read and wait is missed.
+		// Subscribe BEFORE querying notices so no event between read and wait is missed.
 		wake, stop := a.changes.Subscribe(fleet.NotificationsTopic(v.acct.ID))
 		defer stop()
 
@@ -91,7 +108,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 		}
 		if !hasResume {
 			// Fresh connection: start from the latest existing event ID so we don't replay old history.
-			if err := v.pool.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM notification_events`).Scan(&lastID); err != nil {
+			if err := v.pool.QueryRow(ctx, `SELECT coalesce(max(stream_id), 0) FROM notices`).Scan(&lastID); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -136,53 +153,44 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 				return nil
 			}
 		}
-		flushReads := changes("conversation_read", `SELECT conversation_id, array_agg(event_id ORDER BY event_id)
-			FROM notification_event_reads
-			WHERE created_at >= $1 AND event_id <> ALL ($2::bigint[])
-			GROUP BY conversation_id ORDER BY min(event_id)`)
-		flushClosed := changes("card_closed", `SELECT conversation_id, array_agg(id ORDER BY id)
-			FROM notification_events
-			WHERE card_closed_at >= $1 AND id <> ALL ($2::bigint[])
-			GROUP BY conversation_id ORDER BY min(id)`)
+		tellReads := changes("conversation_read", `SELECT conversation, array_agg(stream_id ORDER BY stream_id)
+			FROM notices
+			WHERE stream_id IS NOT NULL AND bot_id IS NOT NULL AND read_at IS NOT NULL AND created_at >= $1 AND stream_id <> ALL ($2::bigint[])
+			GROUP BY conversation ORDER BY min(stream_id)`)
+		flushReads := func() error {
+			// A notice can become read after the owner looked, as its turn ends with nothing more to say.
+			if err := webpush.SettleReads(ctx, a.cfg.DB, v.acct.ID, "", a.cfg.Now(), true); err != nil {
+				return err
+			}
+			return tellReads()
+		}
+		flushClosed := changes("card_closed", `SELECT conversation, array_agg(stream_id ORDER BY stream_id)
+			FROM notices
+			WHERE stream_id IS NOT NULL AND cleared_at >= $1 AND stream_id <> ALL ($2::bigint[])
+			GROUP BY conversation ORDER BY min(stream_id)`)
 
 		// The bot notices still unread, for an app that was just updated. Never a run's: runs have no
 		// read state, so every failed one of the week would come back after each update.
 		flushUnreadReplay := func(upToID int64) error {
 			since := a.cfg.Now().Add(-notificationReadWindow)
-			rows, err := v.pool.Query(ctx, `SELECT latest.id, latest.kind, latest.conversation_id, latest.conversation_title, latest.title, latest.body, latest.url, latest.tag, latest.urgency, latest.alert_level, latest.created_at, latest.actions,
-					coalesce(b.emoji, ''), coalesce(b.slug, ''), coalesce(b.avatar_shape, ''), coalesce(b.avatar_color, ''), coalesce(b.is_primary, false)
+			rows, err := v.pool.Query(ctx, `SELECT `+streamedNotice+`
 				FROM (
-					SELECT DISTINCT ON (ev.conversation_id, ev.urgency, ev.alert_level)
-					       ev.id, ev.kind, ev.conversation_id, ev.conversation_title, ev.title, ev.body, ev.url, ev.tag, ev.urgency, ev.alert_level, ev.created_at, ev.actions
-					FROM notification_events ev
-					WHERE ev.id <= $1 AND ev.card_closed_at IS NULL
+					SELECT DISTINCT ON (ev.conversation, ev.urgency) ev.*
+					FROM notices ev
+					WHERE ev.stream_id <= $1 AND ev.cleared_at IS NULL
 					  AND ev.created_at >= $2
-					  AND ev.conversation_id LIKE 'bot-%'
-					  AND NOT EXISTS (
-						SELECT 1 FROM notification_event_reads rd
-						WHERE rd.event_id = ev.id
-					  )
-					ORDER BY ev.conversation_id, ev.urgency, ev.alert_level, ev.id DESC
-				) latest
-				JOIN bots b ON latest.conversation_id = 'bot-' || b.id::text AND b.deleted_at IS NULL
-				ORDER BY CASE WHEN latest.alert_level = 'emergency' THEN 0 WHEN latest.urgency = 'urgent' THEN 1 ELSE 2 END,
-				         latest.id DESC
+					  AND ev.bot_id IS NOT NULL AND ev.read_at IS NULL
+					ORDER BY ev.conversation, ev.urgency, ev.stream_id DESC
+				) e
+				JOIN bots b ON b.id = e.bot_id AND b.deleted_at IS NULL
+				ORDER BY CASE e.urgency WHEN 'emergency' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+				         e.stream_id DESC
 				LIMIT $3`, upToID, since, unreadReplayLimit)
 			if err != nil {
 				return err
 			}
-			defer rows.Close()
-			var events []webpush.NotificationEvent
-			for rows.Next() {
-				var ev webpush.NotificationEvent
-				var b botRow
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &b.Emoji, &b.Slug, &b.AvatarShape, &b.AvatarColor, &b.Primary); err != nil {
-					return err
-				}
-				b.picture(&ev)
-				events = append(events, ev)
-			}
-			if err := rows.Err(); err != nil {
+			events, err := pgx.CollectRows(rows, scanStreamedNotice)
+			if err != nil {
 				return err
 			}
 			// Oldest first, so the newest is on top in the shade.
@@ -196,28 +204,17 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 		}
 
 		flushNew := func() error {
-			rows, err := v.pool.Query(ctx, `SELECT e.id, e.kind, e.conversation_id, e.conversation_title, e.title, e.body, e.url, e.tag, e.urgency, e.alert_level, e.created_at, e.actions,
-					coalesce(b.emoji, ''), coalesce(b.slug, ''), coalesce(b.avatar_shape, ''), coalesce(b.avatar_color, ''), coalesce(b.is_primary, false)
-				FROM notification_events e
-				LEFT JOIN bots b ON e.conversation_id = 'bot-' || b.id::text
-				WHERE e.id > $1 AND e.card_closed_at IS NULL
-				ORDER BY e.id ASC
+			rows, err := v.pool.Query(ctx, `SELECT `+streamedNotice+`
+				FROM notices e
+				LEFT JOIN bots b ON b.id = e.bot_id
+				WHERE e.stream_id > $1 AND e.cleared_at IS NULL
+				ORDER BY e.stream_id ASC
 				LIMIT $2`, lastID, notificationReplayLimit)
 			if err != nil {
 				return err
 			}
-			defer rows.Close()
-			var events []webpush.NotificationEvent
-			for rows.Next() {
-				var ev webpush.NotificationEvent
-				var b botRow
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &b.Emoji, &b.Slug, &b.AvatarShape, &b.AvatarColor, &b.Primary); err != nil {
-					return err
-				}
-				b.picture(&ev)
-				events = append(events, ev)
-			}
-			if err := rows.Err(); err != nil {
+			events, err := pgx.CollectRows(rows, scanStreamedNotice)
+			if err != nil {
 				return err
 			}
 			for _, ev := range events {

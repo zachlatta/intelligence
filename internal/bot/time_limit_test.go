@@ -39,7 +39,7 @@ func (f *engineFixture) steers(id string) (texts, commands []string) {
 // alerted are the owner's bot_alert notices, oldest first, each title and body on a line.
 func (f *engineFixture) alerted() []string {
 	f.t.Helper()
-	rows, err := f.d.Owner.Query(f.ctx, `SELECT title || E'\n' || body FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert' ORDER BY id`, f.ann)
+	rows, err := f.d.Owner.Query(f.ctx, `SELECT title || E'\n' || body FROM notices WHERE account_id = $1 AND kind = 'bot_alert' ORDER BY id`, f.ann)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -470,10 +470,10 @@ func TestATimeoutThatPausesItsRoutineAlertsOnce(t *testing.T) {
 	f.pass()
 	f.run(id, "agent-r")
 	f.works("agent-r", 30*time.Minute)
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices`); n != 1 {
 		t.Errorf("%d notices, want 1", n)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_routine_paused'`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_routine_paused'`); n != 1 {
 		t.Errorf("%d pause notices, want 1", n)
 	}
 }
@@ -578,7 +578,7 @@ func TestTheStoppedAlertUnderEachNotifyPolicy(t *testing.T) {
 				if a := f.alerted(); len(a) != want {
 					t.Errorf("alerts = %q, want %d", a, want)
 				}
-				if n := f.count(`SELECT count(*) FROM notification_events WHERE urgency <> 'normal' OR alert_level <> ''`); n != 0 {
+				if n := f.count(`SELECT count(*) FROM notices WHERE urgency <> 'normal'`); n != 0 {
 					t.Errorf("%d alerts would sound an alarm, want none", n)
 				}
 			})
@@ -637,7 +637,7 @@ func TestATimeoutThatPausesItsRoutineIsAlwaysTold(t *testing.T) {
 					if c.asks == sentBack || c.asks == sentBackThenOn {
 						_, err := f.tryNotify(id, ask)
 						wantStatus(t, err, 422)
-						if n := f.count(`SELECT count(*) FROM notification_events`); n != 0 {
+						if n := f.count(`SELECT count(*) FROM notices`); n != 0 {
 							t.Fatalf("%d notices of what was sent back", n)
 						}
 					}
@@ -649,18 +649,18 @@ func TestATimeoutThatPausesItsRoutineIsAlwaysTold(t *testing.T) {
 					if quiet {
 						f.quietFor(time.Hour)
 					}
-					before := f.count(`SELECT count(*) FROM notification_events`)
+					before := f.count(`SELECT count(*) FROM notices`)
 					f.works("agent-r", 50*time.Minute)
-					if quiet && f.count(`SELECT count(*) FROM notification_events`) != before {
+					if quiet && f.count(`SELECT count(*) FROM notices`) != before {
 						t.Fatal("alerted in quiet hours")
 					}
 					f.works("agent-r", time.Hour)
-					if n := f.count(`SELECT count(*) FROM notification_events`) - before; n != c.want {
+					if n := f.count(`SELECT count(*) FROM notices`) - before; n != c.want {
 						t.Fatalf("%d alerts, want %d", n, c.want)
 					}
 					if c.want == 1 {
 						var alert string
-						if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce((SELECT title || E'\n' || body FROM notification_events
+						if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce((SELECT title || E'\n' || body FROM notices
 							WHERE account_id = $1 AND kind = $2 ORDER BY id DESC LIMIT 1), '')`, f.ann, c.kind).Scan(&alert); err != nil {
 							t.Fatal(err)
 						}

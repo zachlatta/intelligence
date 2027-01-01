@@ -236,19 +236,25 @@ func (e *Engine) alertAskTx(ctx context.Context, tx pgx.Tx, r run, note string, 
 	// A notice that was closed, or is about to be (webpush.CloseCards), since the run was answered or approved
 	// after this ask, tells him nothing any more.
 	var told bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM notification_events WHERE ask_event_id = $1 AND kind = 'workflow_ask'
-			AND card_closed_at IS NULL AND (NOT $2 OR ask_escalated AND body = $3))
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM notices WHERE run_id = $4 AND kind = 'workflow_ask' AND (data->>'ask')::bigint = $1
+			AND cleared_at IS NULL AND (NOT $2 OR data ? 'escalated' AND body = $3))
 		AND NOT EXISTS (SELECT 1 FROM workflow_run_events WHERE run_id = $4 AND id > $1 AND kind IN ('reply', 'denied', 'signoff_approved'))`,
 		ask, escalated, strings.TrimSpace(p.msg.Body), r.ID).Scan(&told); err != nil || told {
 		return err
 	}
-	if !escalated { // the new notice stands for the ask now (notification_events_ask_once); the old one keeps it as its card_revision
-		if _, err := tx.Exec(ctx, `UPDATE notification_events SET ask_event_id = NULL WHERE ask_event_id = $1 AND NOT ask_escalated`, ask); err != nil {
+	ev := webpush.NotificationEvent{Kind: "workflow_ask", Data: map[string]any{}}
+	if ask != 0 {
+		ev.Data["ask"] = ask
+	}
+	if escalated {
+		ev.Data["escalated"] = true
+	} else if ask != 0 { // the new notice stands for the ask now (notices_once); the old one keeps it as its card_revision
+		ev.DedupeKey = fmt.Sprintf("ask:%d", ask)
+		if _, err := tx.Exec(ctx, `UPDATE notices SET dedupe_key = NULL, data = data - 'ask' WHERE account_id = $1 AND dedupe_key = $2`, r.Account, ev.DedupeKey); err != nil {
 			return err
 		}
 	}
-	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, label, &p.msg,
-		webpush.NotificationEvent{Kind: "workflow_ask", AskEventID: ask, AskEscalated: escalated})
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, label, &p.msg, ev)
 	if e.Push != nil {
 		addPush(ctx, p)
 	}

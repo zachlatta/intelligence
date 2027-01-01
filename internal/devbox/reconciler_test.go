@@ -970,13 +970,13 @@ func TestAccountIsolationRLS(t *testing.T) {
 			VALUES ($1, $2, 'hetzner_auction', 0.18, $3)`, pair.id, pair.host, t0.Add(8*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd)
-			VALUES ($1, '2026-11', 50, 25.0, 50.0)`, pair.id); err != nil {
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO notices (account_id, kind, dedupe_key, status, sent_at)
+			VALUES ($1, 'devbox_budget', 'devbox_budget:2026-11:50', 'sent', now())`, pair.id); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	for _, table := range []string{"devbox_proposals", "devbox_instances", "devbox_budget_alerts"} {
+	for _, table := range []string{"devbox_proposals", "devbox_instances", "notices"} {
 		var annCount, bobCount int
 		if err := annRO.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&annCount); err != nil {
 			t.Fatalf("ann read %s: %v", table, err)

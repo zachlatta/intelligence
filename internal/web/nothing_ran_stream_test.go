@@ -15,7 +15,7 @@ import (
 
 // When the Android app is connected it suppresses the browser's push on the phone and shows its own
 // notice from the notification stream, so a run that failed before any agent started must carry its
-// Retry action there too: in notification_events (readable with read-only SQL) and in the SSE payload.
+// Retry action there too: in notices (readable with read-only SQL) and in the SSE payload.
 func TestANothingRanNoticeCarriesRetryToTheAndroidStream(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -31,9 +31,9 @@ func TestANothingRanNoticeCarriesRetryToTheAndroidStream(t *testing.T) {
 
 	retryURL := "/api/workflow-runs/" + run + "/retry"
 	code, res := sqlPost(t, h, q(`SELECT title, actions->0->>'action', actions->0->>'title', actions->0->>'url'
-		FROM notification_events WHERE kind = 'workflow_failed' AND conversation_id = `+sqlString("workflow-"+run)))
+		FROM notices WHERE kind = 'workflow_failed' AND conversation = `+sqlString("workflow-"+run)))
 	if code != http.StatusOK || len(res.Rows) != 1 {
-		t.Fatalf("notification_events = %d %+v, want one workflow_failed row", code, res)
+		t.Fatalf("notices = %d %+v, want one workflow_failed row", code, res)
 	}
 	if row := res.Rows[0]; !strings.HasPrefix(row[0].(string), "Nothing ran") || row[1] != "retry" || row[2] != "Retry" || row[3] != retryURL {
 		t.Fatalf("notification event = %+v, want Nothing ran with a Retry action to %s", row, retryURL)

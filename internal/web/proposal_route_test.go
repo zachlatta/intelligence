@@ -68,7 +68,7 @@ func TestProposalRouteVisibility(t *testing.T) {
 	} {
 		r.notify(turn, m, 409)
 	}
-	if n := needsValue[int](t, r.d, `SELECT (SELECT count(*) FROM notification_events)+(SELECT count(*) FROM bot_owner_posts)`); n != 0 {
+	if n := needsValue[int](t, r.d, `SELECT (SELECT count(*) FROM notices)+(SELECT count(*) FROM bot_owner_posts)`); n != 0 {
 		t.Fatalf("leaked %d notices/posts", n)
 	}
 	if err := r.h.(*testServer).srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {

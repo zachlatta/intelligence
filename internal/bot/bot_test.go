@@ -393,7 +393,7 @@ func TestTurnLifecycleIsHostScoped(t *testing.T) {
 	}
 	wantURL := fmt.Sprintf("/bots/chief?message=%d", reply.ID)
 	var kind, conv, url string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id, url FROM notification_events WHERE id = $1`, n.EventID).Scan(&kind, &conv, &url); err != nil ||
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation, url FROM notices WHERE id = $1`, n.EventID).Scan(&kind, &conv, &url); err != nil ||
 		kind != "bot_alert" || conv != "bot-"+b.ID || url != wantURL {
 		t.Fatalf("event %s %s %s (want %s; %v)", kind, conv, url, wantURL, err)
 	}

@@ -23,7 +23,7 @@ func TestGoalWaitsForProposalHandoff(t *testing.T) {
 	g := f.askingGoal(b, "Plant seeds", "", "Please review https://example.com/workflow-proposals/"+id)
 	check := func(want int) {
 		t.Helper()
-		n := f.count("SELECT count(*) FROM notification_events WHERE conversation_id=$1 AND kind='bot_alert'", "bot-"+b.ID)
+		n := f.count("SELECT count(*) FROM notices WHERE conversation=$1 AND kind='bot_alert'", "bot-"+b.ID)
 		p := f.count("SELECT count(*) FROM bot_owner_posts WHERE request_id=$1 AND status='posted'", id)
 		if n != want || p != want {
 			t.Fatalf("got %d notices and %d posted questions, want %d each", n, p, want)
@@ -62,7 +62,7 @@ func TestGoalProposalSettledBeforeTurnEnds(t *testing.T) {
 	}, "")
 	f.pass()
 	if f.count("SELECT count(*) FROM bot_goal_events WHERE goal_id=$1 AND kind='needs_input'", g.ID) != 0 ||
-		f.count("SELECT count(*) FROM notification_events WHERE conversation_id=$1", "bot-"+b.ID) != 0 {
+		f.count("SELECT count(*) FROM notices WHERE conversation=$1", "bot-"+b.ID) != 0 {
 		t.Fatal("published a question that was settled before the goal turn ended")
 	}
 	f.goal(b, g.ID, GoalActive)
@@ -94,7 +94,7 @@ func TestGoalProposalReview(t *testing.T) {
 						f.count("SELECT count(*) FROM bot_messages WHERE bot_id=$1 AND strpos(body,$2)>0", b.ID, question) != 0 ||
 						f.count("SELECT count(*) FROM bot_owner_posts WHERE goal_id=$1", g.ID) != 0 ||
 						f.count("SELECT count(*) FROM bot_goal_events WHERE goal_id=$1 AND kind='needs_input'", g.ID) != 0 ||
-						f.count("SELECT count(*) FROM notification_events WHERE conversation_id=$1", "bot-"+b.ID) != 0 {
+						f.count("SELECT count(*) FROM notices WHERE conversation=$1", "bot-"+b.ID) != 0 {
 						t.Fatal("exposed a goal question while a bot was deciding it")
 					}
 				}
@@ -118,7 +118,7 @@ func TestGoalProposalReview(t *testing.T) {
 				if got := f.goal(b, g.ID, GoalNeedsInput); got.BlockedReason != question || got.RoundCount != 1 || got.PauseReason != "" {
 					t.Fatalf("wrong question after timeout: %+v", got)
 				}
-				if f.count("SELECT count(*) FROM notification_events WHERE conversation_id=$1 AND kind='bot_alert'", "bot-"+b.ID) != 1 {
+				if f.count("SELECT count(*) FROM notices WHERE conversation=$1 AND kind='bot_alert'", "bot-"+b.ID) != 1 {
 					t.Fatal("expected a single handoff notice")
 				}
 				if mode == "owner main" {

@@ -1188,7 +1188,7 @@ or `back`):
   it out), so other runs are placed; only its own `on_success` dependents wait on it. The run page
   shows it as needs your sign-off, under Needs you, with Approve sign-off.
 - **Digest.** Instead of a push per ask, the minute stall worker (`SendSignoffDigests`) sends each
-  account one push listing its parked runs, at most every 2 hours (`signoff_digests`).
+  account one push listing its parked runs, at most every 2 hours (`notices` of kind `signoff_digest`).
   `ReconcileSignoffReviews` decides a review whose checkpoint command finished or expired unheard.
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
   run moved first), its reasons, the changed files classified and the commit it decided on (`sha`:
@@ -2009,7 +2009,7 @@ in the same repository on the same host at the same time wait on one `read_git_f
 sent at most `workflow.OutlineReadsPerHost` (2) at once, and each waits up to 30 seconds, the
 read's own limit on the host. A dependency that fails, is
 canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
-run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`), and, for a
+run `dependency_blocked`, with a push and a phone alert (`notices` of kind `run.blocked`), and, for a
 bot-owned run, a message to its bot (Bots: Agent sessions); its
 page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages
 show the dependency graph.
@@ -4389,7 +4389,7 @@ ends it. Runs already parked on a model-only ask, V1 or V2, resume the same way 
 resolved (`ask_resolved`). An ask only the owner may answer (blocked by money, destructive, security or
 credential, or with a secret still asked for), or one that carries such an ask, keeps waiting for the
 answer whatever the quota. If a host stays blocked on model quota for 30 minutes, Intelligence opens
-at most one host-level alert (`model_quota_alerts`, deduplicated per account and host) and sends one
+at most one host-level alert (`notices` of kind `model_quota`, one open per account and host by `incident_key`) and sends one
 phone notification listing the waiting runs and why each member of their groups could not be used at
 the last check (up to six), through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for
 `PDW_INTELLIGENCE_ACCOUNT`'s hosts).

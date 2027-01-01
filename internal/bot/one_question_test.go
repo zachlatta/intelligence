@@ -48,7 +48,7 @@ func (f *engineFixture) wantTopic(when, topic, status string, asking int) {
 
 func (f *engineFixture) noticed() int {
 	f.t.Helper()
-	return f.count(`SELECT count(*) FROM notification_events WHERE kind <> 'bot_reply'`)
+	return f.count(`SELECT count(*) FROM notices WHERE kind <> 'bot_reply'`)
 }
 
 // closeCards is what the server's sweep does with the notices and the history, after the posts.
@@ -136,7 +136,7 @@ func TestATopicsQuestionIsAnsweredInTheMainChat(t *testing.T) {
 		t.Errorf("its turn works for %d, reports %v", tn.AskedMessageID, tn.Reports)
 	}
 	f.closeCards()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE card_kind = 'decision' AND card_closed_at IS NOT NULL`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE card_kind = 'decision' AND cleared_at IS NOT NULL`); n != 1 {
 		t.Errorf("%d notices closed with the answer, want 1", n)
 	}
 	// the outcome is a post of its own: that it asked first is no reason to keep it
@@ -159,7 +159,7 @@ func TestATopicsQuestionIsAnsweredInTheTopic(t *testing.T) {
 		t.Errorf("the post is %q", got)
 	}
 	f.closeCards()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE card_kind = 'decision' AND card_closed_at IS NULL`); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE card_kind = 'decision' AND cleared_at IS NULL`); n != 0 {
 		t.Errorf("%d notices still open", n)
 	}
 	if got := f.count1(`SELECT closed_by || ' ' || close_reason FROM needs_you_history`); got != "owner answered" {
@@ -245,7 +245,7 @@ func TestAnUrgentQuestionThatWaitsIsToldAtOnceAndOnce(t *testing.T) {
 	if got := f.told(); !strings.HasSuffix(got, "Shut the water off? -> /bots/channels/general/"+topic) {
 		t.Errorf("notices = %q", got)
 	}
-	event := `SELECT card_kind || CASE WHEN card_closed_at IS NULL THEN ' open' ELSE ' closed' END FROM notification_events WHERE title LIKE '%water%'`
+	event := `SELECT card_kind || CASE WHEN cleared_at IS NULL THEN ' open' ELSE ' closed' END FROM notices WHERE title LIKE '%water%'`
 	if got := f.count1(event); got != "topic open" {
 		t.Errorf("its notice is %q", got)
 	}
@@ -261,7 +261,7 @@ func TestAnUrgentQuestionThatWaitsIsToldAtOnceAndOnce(t *testing.T) {
 	if got := f.count1(event); got != "decision open" {
 		t.Errorf("its notice is %q once it is posted", got)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE card_kind = 'topic' AND card_closed_at IS NULL`); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE card_kind = 'topic' AND cleared_at IS NULL`); n != 0 {
 		t.Errorf("%d notices of the topic are left open", n)
 	}
 	if err := needshistory.Shown(f.ctx, f.d.Owner, f.ann, []needshistory.Card{{Kind: "decision", ID: n.PostID}}); err != nil {
@@ -290,7 +290,7 @@ func TestAnUrgentQuestionAnsweredWhileItWaitsClosesItsNotice(t *testing.T) {
 	f.says(turn, "Asked.")
 	f.asks("Pipes", "Yes, off.")
 	f.closeCards()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE title LIKE '%water%' AND card_closed_at IS NOT NULL`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE title LIKE '%water%' AND cleared_at IS NOT NULL`); n != 1 {
 		t.Errorf("%d notices closed, want 1", n)
 	}
 	f.wantOwed("answered", "decision Which park?")
@@ -322,7 +322,7 @@ func TestAQuestionOfABotWithOneChatHasARecord(t *testing.T) {
 		f.wantPosts("answered", "answered Spend 20?")
 		f.wantOwed("answered", "")
 		f.closeCards()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE card_closed_at IS NULL`); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE cleared_at IS NULL`); n != 0 {
 			t.Errorf("%d notices still open", n)
 		}
 	})

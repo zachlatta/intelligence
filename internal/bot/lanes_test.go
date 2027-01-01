@@ -774,7 +774,7 @@ func TestAGoalTellsTheMainChatWithALink(t *testing.T) {
 		t.Fatalf("question message not found: %v", err)
 	}
 	wantNoticeURL := fmt.Sprintf("%s&message=%d", link, qMsgID)
-	if url := ""; f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&url) != nil || url != wantNoticeURL {
+	if url := ""; f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notices WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&url) != nil || url != wantNoticeURL {
 		t.Fatalf("the notice links to %q, not %q", url, wantNoticeURL)
 	}
 	// a reply in the goal's thread answers it

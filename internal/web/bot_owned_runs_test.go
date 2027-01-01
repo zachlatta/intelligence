@@ -115,7 +115,7 @@ func countRunAskNotifications(t *testing.T, d dbtest.DB, runID string) int {
 	t.Helper()
 	var n int
 	if err := d.Owner.QueryRow(t.Context(),
-		`SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`,
+		`SELECT count(*) FROM notices WHERE kind = 'workflow_ask' AND conversation = $1`,
 		"workflow-"+runID).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
@@ -321,8 +321,8 @@ func TestBotOwnedRunEscalationsGoToZach(t *testing.T) {
 		alerts("escalated with news", 2)
 
 		// Each alert names its ask, and that it escalates one, for read-only SQL.
-		code, res := sqlPost(t, h, q(`SELECT count(*)::text, count(DISTINCT n.ask_event_id)::text, bool_and(n.ask_escalated)::text
-			FROM notification_events n JOIN workflow_run_events e ON e.id = n.ask_event_id AND e.kind = 'ask' WHERE e.run_id = `+sqlString(runID)))
+		code, res := sqlPost(t, h, q(`SELECT count(*)::text, count(DISTINCT n.data->'ask')::text, bool_and((n.data->>'escalated')::boolean)::text
+			FROM notices n JOIN workflow_run_events e ON e.id = (n.data->>'ask')::bigint AND e.kind = 'ask' WHERE e.run_id = `+sqlString(runID)))
 		if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "2" || res.Rows[0][1] != "1" || res.Rows[0][2] != "true" {
 			t.Errorf("alerts by ask = %d %+v, want 2 escalations of 1 ask", code, res.Rows)
 		}
@@ -769,7 +769,7 @@ func TestBotOwnedRunSweepKeepsReportedWait(t *testing.T) {
 }
 
 // TestBotOwnedRunFailureDoesNotNotifyOwner: a failed run owned by a bot (and not escalated to the
-// owner) does not record workflow_failed in notification_events or push to the owner; an
+// owner) does not record workflow_failed in notices or push to the owner; an
 // owner-owned failed run does.
 func TestBotOwnedRunFailureDoesNotNotifyOwner(t *testing.T) {
 	t.Parallel()
@@ -788,7 +788,7 @@ func TestBotOwnedRunFailureDoesNotNotifyOwner(t *testing.T) {
 	takeStop(t, host)
 	var botNotifs int
 	if err := d.Owner.QueryRow(t.Context(),
-		`SELECT count(*) FROM notification_events WHERE kind = 'workflow_failed' AND conversation_id = $1`,
+		`SELECT count(*) FROM notices WHERE kind = 'workflow_failed' AND conversation = $1`,
 		"workflow-"+botRun).Scan(&botNotifs); err != nil {
 		t.Fatal(err)
 	}
@@ -804,7 +804,7 @@ func TestBotOwnedRunFailureDoesNotNotifyOwner(t *testing.T) {
 	}
 	var ownerNotifs int
 	if err := d.Owner.QueryRow(t.Context(),
-		`SELECT count(*) FROM notification_events WHERE kind = 'workflow_failed' AND conversation_id = $1`,
+		`SELECT count(*) FROM notices WHERE kind = 'workflow_failed' AND conversation = $1`,
 		"workflow-"+ownerRun).Scan(&ownerNotifs); err != nil {
 		t.Fatal(err)
 	}
@@ -882,7 +882,7 @@ func TestBotAndAgentCancelOwnRuns(t *testing.T) {
 		t.Fatalf("cancel event = text=%q actor=%q tok=%q", evText, evActor, evTok)
 	}
 	var notifs int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "workflow-"+botARun).Scan(&notifs); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notices WHERE conversation = $1`, "workflow-"+botARun).Scan(&notifs); err != nil {
 		t.Fatal(err)
 	}
 	if notifs != 0 {
@@ -966,7 +966,7 @@ func TestBotAndAgentCancelOwnRuns(t *testing.T) {
 	if evText != reasonAgent || evActor != "agent-synth-1" || evTok != asked.ID {
 		t.Fatalf("agent cancel event = text=%q actor=%q tok=%q", evText, evActor, evTok)
 	}
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "workflow-"+launched.RunID).Scan(&notifs); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notices WHERE conversation = $1`, "workflow-"+launched.RunID).Scan(&notifs); err != nil {
 		t.Fatal(err)
 	}
 	if notifs != 0 {

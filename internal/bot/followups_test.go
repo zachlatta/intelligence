@@ -104,7 +104,7 @@ func TestABrokenPromiseWakesTheBotThenTellsTheOwner(t *testing.T) {
 			if strings.Count(got, "Chief has not come back to you | ") != 1 || !strings.Contains(got, "Book the picnic") {
 				t.Errorf("alerts = %q, want one", got)
 			}
-			if u := f.count1(`SELECT string_agg(urgency || alert_level, ' ') FROM notification_events WHERE title LIKE '%not come back%'`); u != UrgencyNormal {
+			if u := f.count1(`SELECT string_agg(urgency, ' ') FROM notices WHERE title LIKE '%not come back%'`); u != UrgencyNormal {
 				t.Errorf("the notice is %q, want an ordinary one", u)
 			}
 			if n := f.reminders(); n != 1 {

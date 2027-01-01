@@ -335,7 +335,7 @@ func TestARunsWakeStaysOutOfTheMainChat(t *testing.T) {
 			if n := f.count(`SELECT count(DISTINCT th.id) FROM bot_messages m JOIN bot_threads th ON th.id = m.thread_id WHERE m.bot_id = $1 AND th.title = $2`, f.b.ID, title); n != 1 {
 				t.Errorf("the wakes are in %d threads called %q, want 1", n, title)
 			}
-			if n := f.count(`SELECT count(*) FROM notification_events`); n != 0 {
+			if n := f.count(`SELECT count(*) FROM notices`); n != 0 {
 				t.Errorf("%d notices", n)
 			}
 			if n := f.unread(f.b.ID); n != 0 {

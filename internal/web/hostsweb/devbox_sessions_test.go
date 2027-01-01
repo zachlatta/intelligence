@@ -141,7 +141,7 @@ func TestSessionFilesReportedBySyncReachTheOwner(t *testing.T) {
 	}
 	rec.WaitJobs()
 	var told, gone string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce((SELECT string_agg(title, ' | ' ORDER BY title) FROM notification_events), ''),
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce((SELECT string_agg(title, ' | ' ORDER BY title) FROM notices), ''),
 		(SELECT string_agg(state, ' ') FROM devbox_instances)`).Scan(&told, &gone); err != nil {
 		t.Fatal(err)
 	}

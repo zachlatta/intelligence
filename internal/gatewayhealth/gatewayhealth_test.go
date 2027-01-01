@@ -103,8 +103,8 @@ type alertRow struct {
 
 func (f *fixture) alerts(t *testing.T) []alertRow {
 	t.Helper()
-	rows, err := f.d.Owner.Query(ctx, `SELECT account_id, live_tokens, recovered_at IS NOT NULL, last_heartbeat_at
-		FROM gateway_health_alerts ORDER BY id`)
+	rows, err := f.d.Owner.Query(ctx, `SELECT account_id, (data->>'live_tokens')::int, cleared_at IS NOT NULL, (data->>'last_heartbeat_at')::timestamptz
+		FROM notices WHERE kind = 'gateway_down' ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestAStaleHeartbeatAlertsEachDependentAccountOnce(t *testing.T) {
 		t.Fatal("an account with no live gateway token was alerted")
 	}
 	var events int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events WHERE kind = 'gateway_health'`).Scan(&events); err != nil || events != 2 {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notices WHERE kind = 'gateway_health'`).Scan(&events); err != nil || events != 2 {
 		t.Fatalf("%d notification events (%v), want 2", events, err)
 	}
 
@@ -199,7 +199,7 @@ func TestAFailedPushIsRecorded(t *testing.T) {
 	f.clk.add(DefaultStaleAfter + time.Second)
 	f.check(t)
 	var n int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM gateway_health_alerts WHERE notify_error LIKE '%push service down%'`).Scan(&n); err != nil || n != 2 {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notices WHERE kind = 'gateway_down' AND data->>'send_error' LIKE '%push service down%'`).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("%d alerts kept the push error (%v)", n, err)
 	}
 }

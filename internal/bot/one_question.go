@@ -134,7 +134,7 @@ func noticeOfTx(ctx context.Context, tx pgx.Tx, account int64, p ownerPost) (boo
 	if p.TopicMessage == 0 {
 		return false, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT id, card_closed_at IS NULL FROM notification_events WHERE account_id = $1 AND card_post_id = $2::uuid ORDER BY id FOR UPDATE`, account, p.ID)
+	rows, err := tx.Query(ctx, `SELECT id, cleared_at IS NULL FROM notices WHERE account_id = $1 AND card_post_id = $2::uuid ORDER BY id FOR UPDATE`, account, p.ID)
 	if err != nil {
 		return false, err
 	}

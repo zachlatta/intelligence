@@ -58,7 +58,8 @@ one for a wrong table the names most like it: correct the query from it.
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_minutes`, `usage_current`, `workspace_diffs` (`files`, a JSON array) |
 | What a succeeded V2 run costs by workflow, provider, model and agent role, last 7 days, and which pair costs over twice the others | `succeeded_run_costs` (`outlier`; NULL: nothing to compare with) |
 | Where ended runs' tokens and cost went (succeeded, canceled, failed) | `run_llm_usage` joined to `workflow_runs`; query below |
-| Released features (What's New), newest first by `published_at`, and which this account has not seen | `whats_new`, `whats_new_unseen` |
+| What the owner was told: bot replies and alerts, asks, failures, hosts, limits (`stream_id` is set on what devices got) | `notices` |
+| Released features (What's New), newest first by `created_at`, and which this account has not seen (`read_at IS NULL`) | `notices` where `kind = 'release_note'` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
 | Weekly cards closed without owner action, by Monday UTC week of closure | `needs_you_weekly` (zero if absent), `needs_you_history` for individual outcomes |
 | What waits on the owner now, in one list: asks, proposals, permissions, runs, unanswered messages | `needs_you` (`NOT older` for the last 7 days) |

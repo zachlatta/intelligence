@@ -87,7 +87,7 @@ func TestFailedAnswerExpectedRunNotifiesPhone(t *testing.T) {
 	}
 
 	// Readable via read-only SQL and not sent twice.
-	code, res := sqlPost(t, h, q(`SELECT run_id::text, notify, alert_sent_at IS NOT NULL, alert_attempts FROM workflow_run_failure_alerts WHERE run_id = `+sqlString(voiceRun)))
+	code, res := sqlPost(t, h, q(`SELECT run_id::text, status <> 'suppressed', sent_at IS NOT NULL, data->'attempts' FROM notices WHERE kind = 'run.failed' AND run_id = `+sqlString(voiceRun)))
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][1] != true || res.Rows[0][2] != true {
 		t.Fatalf("failure alerts SQL = %d %+v", code, res)
 	}

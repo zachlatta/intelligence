@@ -123,7 +123,7 @@ func (p *phoneStream) running(bot, thread string) string {
 
 func (p *phoneStream) urgent(bot string, ev webpush.NotificationEvent) int64 {
 	p.t.Helper()
-	ev.Kind, ev.ConversationID, ev.ConversationTitle = "bot_alert", "bot-"+bot, "Bot"
+	ev.Kind, ev.BotID, ev.ConversationTitle = "bot_alert", bot, "Bot"
 	ev.Title, ev.Body, ev.URL, ev.Urgency = "Check the furnace", "b", "/bots/x", "urgent"
 	return p.event(ev)
 }
@@ -146,6 +146,15 @@ func (p *phoneStream) read(bot string, upTo int64) {
 
 func (p *phoneStream) open(query string) *bufio.Reader {
 	p.t.Helper()
+	br := p.openRaw(query)
+	if ev := readSSEEvent(p.t, br, 5*time.Second); ev.Event != "connected" {
+		p.t.Fatalf("first event = %q, want connected", ev.Event)
+	}
+	return br
+}
+
+func (p *phoneStream) openRaw(query string) *bufio.Reader {
+	p.t.Helper()
 	ctx, cancel := context.WithCancel(p.t.Context())
 	req, err := http.NewRequestWithContext(ctx, "GET", p.srv.URL+"/api/notifications/stream?clientId=phone"+query, nil)
 	if err != nil {
@@ -157,11 +166,7 @@ func (p *phoneStream) open(query string) *bufio.Reader {
 		p.t.Fatal(err)
 	}
 	p.t.Cleanup(func() { cancel(); _ = resp.Body.Close() })
-	br := bufio.NewReader(resp.Body)
-	if ev := readSSEEvent(p.t, br, 5*time.Second); ev.Event != "connected" {
-		p.t.Fatalf("first event = %q, want connected", ev.Event)
-	}
-	return br
+	return bufio.NewReader(resp.Body)
 }
 
 // wantRead is the next thing the phone hears: that exactly these notices were read.
@@ -287,6 +292,121 @@ func TestANoticeWithNoMessageIsReadWhenTheBotHasNothingUnread(t *testing.T) {
 	p.wantRead(p.open(""), bot, linked, alone)
 }
 
+// A notice whose turn ends with nothing more to say is read then, when the owner had read the bot before. What was read
+// stays so as the bot says more, and when each was read is stored.
+func TestANoticeIsReadAsItsTurnEndsWithNothingToSay(t *testing.T) {
+	t.Parallel()
+	p := newPhoneStream(t)
+	bot := p.bot("beta")
+	thread := p.mainThread(bot)
+	turn := p.running(bot, thread)
+	asked := p.says(bot, thread, "user", turn)
+	notice := p.urgent(bot, webpush.NotificationEvent{TurnID: turn})
+	p.read(bot, asked)
+	p.wantReplayed("with its turn still running", notice)
+	p.exec(`UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1::uuid`, turn)
+	p.wantRead(p.open(""), bot, notice)
+	p.says(bot, thread, "bot", "")
+	p.wantReplayed("with something new to read")
+	var read bool
+	if p.scan(&read, `SELECT read_at > created_at FROM notices WHERE id = $1`, notice); !read {
+		t.Error("when it was read is not stored")
+	}
+}
+
+// Every phone hears that a notice was read, also one that looks as another phone's stream stores it.
+func TestEveryPhoneHearsOfAReadThatAnotherStores(t *testing.T) {
+	t.Parallel()
+	p := newPhoneStream(t)
+	bot, other := p.bot("beta"), p.bot("gamma")
+	thread := p.mainThread(bot)
+	turn := p.running(bot, thread)
+	asked := p.says(bot, thread, "user", turn)
+	notice := p.urgent(bot, webpush.NotificationEvent{TurnID: turn})
+	p.read(bot, asked)
+	phones := []*bufio.Reader{p.open(""), p.open("")}
+	first := p.urgent(other, webpush.NotificationEvent{})
+	for _, br := range phones { // from here on both are woken
+		if f := readSSEEvent(t, br, 5*time.Second); f.Event != "notification" || f.ID != fmt.Sprint(first) {
+			t.Fatalf("a phone hears %s %s, want notice %d", f.Event, f.ID, first)
+		}
+	}
+	third, err := dbtest.Pool(t, p.d).Begin(t.Context()) // the stream of a third phone, which stores the read and has not committed yet
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = third.Rollback(context.Background()) }()
+	if _, err := third.Exec(t.Context(), `SELECT FROM notices WHERE id = $1 FOR UPDATE`, notice); err != nil {
+		t.Fatal(err)
+	}
+	p.exec(`UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1::uuid`, turn)
+	if err := webpush.SettleReads(t.Context(), third, p.account, "", time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	p.urgent(other, webpush.NotificationEvent{})
+	waiting := 0 // give both the time to look
+	for until := time.Now().Add(3 * time.Second); waiting < len(phones) && time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+		p.scan(&waiting, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)
+	}
+	if err := third.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, br := range phones {
+		p.wantRead(br, bot, notice)
+	}
+}
+
+// Reading a bot never waits for a sweep that holds its notice. The next thing the phone is told settles it.
+func TestReadingDoesNotWaitForANoticeInUse(t *testing.T) {
+	t.Parallel()
+	p := newPhoneStream(t)
+	bot := p.bot("beta")
+	msg := p.says(bot, p.mainThread(bot), "bot", "")
+	notice := p.urgent(bot, webpush.NotificationEvent{MessageID: msg})
+	tx, err := p.d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), `SELECT FROM notices WHERE id = $1 FOR UPDATE`, notice); err != nil {
+		t.Fatal(err)
+	}
+	p.read(bot, msg)
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.wantRead(p.open(""), bot, notice)
+}
+
+// An alert that goes another way, a digest and a release note are notices too, and never reach a phone by its stream:
+// not new, not closed, not read and not in the replay. A new phone starts from the last one that did.
+func TestOnlyTheStreamsOwnNoticesReachAPhone(t *testing.T) {
+	t.Parallel()
+	p := newPhoneStream(t)
+	bot := p.bot("beta")
+	beside := func() {
+		p.exec(`INSERT INTO notices (account_id, kind, status, bot_id, sent_at, read_at, cleared_at, data) VALUES
+			($1, 'run.failed', 'sent', NULL, now(), NULL, NULL, '{}'), ($1, 'host_silent', 'held', NULL, NULL, NULL, now(), '{}'),
+			($1, 'signoff_digest', 'sent', NULL, now(), NULL, now(), '{"run_ids": []}'), ($1, 'release_note', 'in_app', NULL, NULL, now(), NULL, '{}'),
+			($1, 'bot_alert', 'suppressed', $2::uuid, NULL, NULL, NULL, '{}'), ($1, 'bot_alert', 'suppressed', $2::uuid, NULL, now(), now(), '{}')`, p.account, bot)
+	}
+	beside()
+	first := p.urgent(bot, webpush.NotificationEvent{})
+	beside()
+	second := p.urgent(bot, webpush.NotificationEvent{})
+	beside()
+	p.wantReplayed("with others beside", second)
+	br := p.open("&lastEventId=0")
+	for _, want := range []int64{first, second} {
+		if f := readSSEEvent(t, br, 5*time.Second); f.Event != "notification" || f.ID != fmt.Sprint(want) {
+			t.Fatalf("the phone hears %s %s, want notice %d", f.Event, f.ID, want)
+		}
+	}
+	if ev := readSSEEvent(t, p.openRaw(""), 5*time.Second); ev.ID != fmt.Sprint(second) {
+		t.Errorf("a new phone starts at %s, want %d", ev.ID, second)
+	}
+}
+
 // The replay after an update from version 3 leaves out the oldest notices, never the newest.
 func TestTheReplayKeepsTheNewestNotices(t *testing.T) {
 	t.Parallel()
@@ -308,7 +428,7 @@ func TestTheReplayHasNoRunNotices(t *testing.T) {
 	tell := func(kind, status, title string) {
 		run := p.id(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
 			VALUES ($1, $2::uuid, 1, 'host-1', 'T', 'x', 0, $3, now(), now()) RETURNING id::text`, p.account, wf, status)
-		p.event(webpush.NotificationEvent{Kind: kind, ConversationID: "workflow-" + run, ConversationTitle: "T", Title: title, Body: "b",
+		p.event(webpush.NotificationEvent{Kind: kind, RunID: run, ConversationTitle: "T", Title: title, Body: "b",
 			URL: "/workflow-runs/" + run, Actions: []webpush.Action{{Action: "retry", Title: "Retry", URL: "/api/workflow-runs/" + run + "/retry"}}})
 	}
 	waiting := p.urgent(p.bot("beta"), webpush.NotificationEvent{})
@@ -325,12 +445,12 @@ func TestTheReplayKeepsOldUrgentNoticesOverNewerOrdinaryOnes(t *testing.T) {
 	t.Parallel()
 	p := newPhoneStream(t)
 	tell := func(bot, urgency, level string) int64 {
-		return p.event(webpush.NotificationEvent{Kind: "bot_alert", ConversationID: "bot-" + bot, ConversationTitle: "Bot",
+		return p.event(webpush.NotificationEvent{Kind: "bot_alert", BotID: bot, ConversationTitle: "Bot",
 			Title: "Bot", Body: "b", URL: "/bots/x", Urgency: urgency, AlertLevel: level})
 	}
 	emergency := tell(p.bot("status"), "urgent", "emergency")
 	urgent := tell(p.bot("deploy"), "urgent", "")
-	p.exec(`UPDATE notification_events SET created_at = now() - interval '6 days' WHERE id = ANY ($1)`, []int64{emergency, urgent})
+	p.exec(`UPDATE notices SET created_at = now() - interval '6 days' WHERE id = ANY ($1)`, []int64{emergency, urgent})
 
 	var ordinary []int64
 	for i := range unreadReplayLimit + 5 {
@@ -338,7 +458,7 @@ func TestTheReplayKeepsOldUrgentNoticesOverNewerOrdinaryOnes(t *testing.T) {
 	}
 	seen := p.bot("seen")
 	msg := p.says(seen, p.mainThread(seen), "bot", "")
-	p.event(webpush.NotificationEvent{Kind: "bot_alert", ConversationID: "bot-" + seen, ConversationTitle: "Bot",
+	p.event(webpush.NotificationEvent{Kind: "bot_alert", BotID: seen, ConversationTitle: "Bot",
 		Title: "Bot", Body: "b", URL: "/bots/x", Urgency: "urgent", MessageID: msg})
 	p.read(seen, msg)
 	wf := p.id(`INSERT INTO workflows (account_id, name, description, version, created_at, updated_at) VALUES ($1, 'Task', '', 1, now(), now()) RETURNING id::text`, p.account)
@@ -346,7 +466,7 @@ func TestTheReplayKeepsOldUrgentNoticesOverNewerOrdinaryOnes(t *testing.T) {
 	for range 18 {
 		run := p.id(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
 			VALUES ($1, $2::uuid, 1, 'host-1', 'T', 'x', 0, 'failed', now(), now()) RETURNING id::text`, p.account, wf)
-		p.event(webpush.NotificationEvent{Kind: "workflow_failed", ConversationID: "workflow-" + run, ConversationTitle: "T",
+		p.event(webpush.NotificationEvent{Kind: "workflow_failed", RunID: run, ConversationTitle: "T",
 			Title: "Workflow run failed", Body: "b", URL: "/workflow-runs/" + run})
 	}
 

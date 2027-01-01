@@ -260,11 +260,11 @@ func TestNotificationTestRouteIsRetired(t *testing.T) {
 		t.Fatalf("POST /api/notifications/test = %d, want it gone", rec.Code)
 	}
 	var n int
-	if err := d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM notification_events`).Scan(&n); err != nil {
+	if err := d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM notices`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Fatalf("notification_events has %d rows after the retired route, want 0", n)
+		t.Fatalf("notices has %d rows after the retired route, want 0", n)
 	}
 }
 
@@ -370,7 +370,7 @@ func TestNotificationStreamEmergencyReadSyncAndUnreadReplay(t *testing.T) {
 	// Emit an emergency event for alpha and an urgent event for beta.
 	now := time.Now().UTC()
 	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
-		Kind: "bot_alert", ConversationID: "bot-" + alphaID, ConversationTitle: "Alpha",
+		Kind: "bot_alert", BotID: alphaID, ConversationTitle: "Alpha",
 		Title: "Alpha: Pipe freezing", Body: "Basement temp 31F", URL: "/bots/alpha",
 		Urgency: "urgent", AlertLevel: webpush.AlertLevelEmergency, CreatedAt: now.Add(-2 * time.Second),
 	}); err != nil {
@@ -390,7 +390,7 @@ func TestNotificationStreamEmergencyReadSyncAndUnreadReplay(t *testing.T) {
 	}
 
 	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
-		Kind: "bot_alert", ConversationID: "bot-" + betaID, ConversationTitle: "Beta",
+		Kind: "bot_alert", BotID: betaID, ConversationTitle: "Beta",
 		Title: "Beta: Check furnace", Body: "Filter due", URL: "/bots/beta",
 		Urgency: "urgent", CreatedAt: now.Add(-1 * time.Second),
 	}); err != nil {
@@ -551,7 +551,7 @@ func TestNotificationStreamHydratesBotAvatarFields(t *testing.T) {
 	// 1. Live bot notification hydrates botEmoji + avatarTone matching /bots.
 	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
 		Kind:              "bot_reply",
-		ConversationID:    "bot-" + created.ID,
+		BotID:             created.ID,
 		ConversationTitle: "Alpha Bot",
 		Title:             "Alpha Bot",
 		Body:              "All clear!",

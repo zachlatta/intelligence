@@ -959,7 +959,7 @@ each CLI behaves behind it.
 - **Health.** With a database, each gateway process writes its `gateway_heartbeats` row every 30
   seconds, draining included (`internal/gatewayhealth`). The server checks the newest every
   minute: once it is over 3 minutes old, each account holding a live gateway token gets one
-  `gateway_health_alerts` row, one notification event (`gateway_health`) and one push, never
+  `gateway_down` row in `notices`, one in the stream (`gateway_health`) and one push, never
   repeated while the gateway stays down, and one more of each when it beats again. Nothing alerts
   before a gateway has ever beaten.
 - **Run activity.** Each gateway process also counts every V2 run's requests in flight (provider

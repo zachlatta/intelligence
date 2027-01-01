@@ -1261,34 +1261,29 @@ func (r *Reconciler) checkMonthlyBudgetAlertsAccountTx(ctx context.Context, tx p
 		if spent < threshold {
 			continue
 		}
-		var inserted int
-		err := tx.QueryRow(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd, sent_at)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (account_id, month, threshold_pct) DO UPDATE
-			SET spent_usd = excluded.spent_usd, ceiling_usd = excluded.ceiling_usd, sent_at = excluded.sent_at
-			WHERE devbox_budget_alerts.ceiling_usd < excluded.ceiling_usd
-			RETURNING threshold_pct`,
-			accountID, monthKey, pct, spent, ceiling, now).Scan(&inserted)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
+		msg := webpush.Message{
+			Title: fmt.Sprintf("Devbox budget %d%% reached", pct),
+			Body:  fmt.Sprintf("Monthly devbox spend reached $%.2f of $%.2f (%d%%).", spent, ceiling, pct),
+			URL:   "/hosts#devboxes",
+			// The limit is in the tag: a phone replaces an alert of the same tag without a sound.
+			Tag: fmt.Sprintf("devbox-budget-%s-%d-%.2f", monthKey, pct, ceiling),
 		}
+		if pct == 100 {
+			msg.Body += " New devboxes are refused until you raise the limit in Settings."
+		}
+		told, err := tx.Exec(ctx, `INSERT INTO notices AS n (account_id, kind, dedupe_key, status, title, body, url, created_at, sent_at, data)
+			VALUES ($1, 'devbox_budget', 'devbox_budget:' || $2::text || ':' || $3::int, 'sent', $4, $5, $6, $7, $7,
+				jsonb_build_object('month', $2::text, 'percent', $3::int, 'spent_usd', $8::float8, 'ceiling_usd', $9::float8))
+			ON CONFLICT (account_id, dedupe_key) DO UPDATE
+			SET body = excluded.body, created_at = excluded.created_at, sent_at = excluded.sent_at, data = excluded.data
+			WHERE (n.data->>'ceiling_usd')::float8 < (excluded.data->>'ceiling_usd')::float8`,
+			accountID, monthKey, pct, msg.Title, msg.Body, msg.URL, now, spent, ceiling)
 		if err != nil {
 			return nil, err
 		}
-		body := fmt.Sprintf("Monthly devbox spend reached $%.2f of $%.2f (%d%%).", spent, ceiling, pct)
-		if pct == 100 {
-			body += " New devboxes are refused until you raise the limit in Settings."
+		if told.RowsAffected() == 1 {
+			pushes = append(pushes, pushItem{accountID: accountID, msg: msg})
 		}
-		pushes = append(pushes, pushItem{
-			accountID: accountID,
-			msg: webpush.Message{
-				Title: fmt.Sprintf("Devbox budget %d%% reached", pct),
-				Body:  body,
-				URL:   "/hosts#devboxes",
-				// The limit is in the tag: a phone replaces an alert of the same tag without a sound.
-				Tag: fmt.Sprintf("devbox-budget-%s-%d-%.2f", monthKey, pct, ceiling),
-			},
-		})
 	}
 	return pushes, nil
 }

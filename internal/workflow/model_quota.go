@@ -536,9 +536,9 @@ func (e *Engine) reconcileModelQuotaAlerts(ctx context.Context) error {
 			return err
 		}
 		// Close alerts for hosts that no longer have any live runs waiting on model quota.
-		if _, err := tx.Exec(ctx, `UPDATE model_quota_alerts a
-			SET recovered_at = $1
-			WHERE a.recovered_at IS NULL
+		if _, err := tx.Exec(ctx, `UPDATE notices a
+			SET cleared_at = $1
+			WHERE a.kind = 'model_quota' AND a.cleared_at IS NULL
 			  AND NOT EXISTS (
 			      SELECT 1 FROM workflow_model_waits w
 			      JOIN workflow_runs r ON r.id = w.run_id
@@ -565,15 +565,11 @@ func (e *Engine) reconcileModelQuotaAlerts(ctx context.Context) error {
 				GROUP BY account_id, host
 				HAVING min(since) <= $1::timestamptz - make_interval(secs => $2::float8)
 			)
-			INSERT INTO model_quota_alerts (account_id, host, since, opened_at, tokens, blocked_runs, run_ids, notify)
-			SELECT g.account_id, g.host, g.since, $1::timestamptz, g.tokens, g.blocked_runs, g.run_ids,
-			       EXISTS (SELECT 1 FROM accounts acc WHERE acc.id = g.account_id AND acc.username = $3::text AND $3::text <> '')
-			FROM grouped g
-			WHERE NOT EXISTS (
-				SELECT 1 FROM model_quota_alerts a
-				WHERE a.account_id = g.account_id AND a.host = g.host AND a.recovered_at IS NULL
-			)
-			ON CONFLICT DO NOTHING`, now, threshold.Seconds(), e.NotifyAccount); err != nil {
+			INSERT INTO notices (account_id, kind, incident_key, status, host, created_at, data)
+			SELECT r.account_id, 'model_quota', 'quota:' || r.host, `+phoneStatus+`, r.host, $1::timestamptz,
+			       jsonb_build_object('since', r.since, 'tokens', r.tokens, 'blocked_runs', r.blocked_runs, 'run_ids', r.run_ids)
+			FROM grouped r
+			ON CONFLICT DO NOTHING -- notices_one_open: it has an alert already`, now, threshold.Seconds(), e.NotifyAccount); err != nil {
 			return err
 		}
 		if e.Notify == nil {
@@ -593,11 +589,11 @@ type quotaAlert struct {
 }
 
 func (e *Engine) sendModelQuotaAlerts(ctx context.Context, tx pgx.Tx, now time.Time) error {
-	rows, err := tx.Query(ctx, `SELECT id, host, since, tokens, blocked_runs,
-		run_ids::text[]
-		FROM model_quota_alerts
-		WHERE notify AND recovered_at IS NULL AND alert_sent_at IS NULL AND alert_attempts < $1
-		ORDER BY id`, modelQuotaAlertMaxTries)
+	rows, err := tx.Query(ctx, `SELECT a.id, a.host, (a.data->>'since')::timestamptz, ARRAY(SELECT jsonb_array_elements_text(a.data->'tokens')),
+		(a.data->>'blocked_runs')::int, ARRAY(SELECT jsonb_array_elements_text(a.data->'run_ids'))
+		FROM notices a
+		WHERE `+phoneDue+` AND a.kind = 'model_quota' AND a.cleared_at IS NULL
+		ORDER BY a.id`, modelQuotaAlertMaxTries)
 	if err != nil {
 		return err
 	}
@@ -618,14 +614,7 @@ func (e *Engine) sendModelQuotaAlerts(ctx context.Context, tx pgx.Tx, now time.T
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
 			return ctx.Err()
 		}
-		msg, sent := "", any(now)
-		if sendErr != nil {
-			msg, sent = hostwatch.Clip(sendErr.Error(), 500), nil
-		}
-		text := n.Title + "\n" + n.Body
-		if _, err := tx.Exec(ctx, `UPDATE model_quota_alerts
-			SET alert_text = $2, alert_sent_at = $3, alert_error = $4, alert_attempts = alert_attempts + 1
-			WHERE id = $1`, a.id, text, sent, msg); err != nil {
+		if err := hostwatch.Tried(ctx, tx, a.id, n, now, sendErr); err != nil {
 			return err
 		}
 		if sendErr != nil {

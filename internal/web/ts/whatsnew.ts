@@ -1,5 +1,5 @@
 // What's New: every page loads this with its stylesheet. It reads the entries the account has not
-// seen through the read-only SQL API (whats_new_unseen). When there are any, the top bar's What's
+// seen through the read-only SQL API (notices of kind release_note). When there are any, the top bar's What's
 // New tab shows their count (and says it in its accessible name) and, on other pages, a note under
 // the top bar names the newest. Seeing them is a write: POST /api/whats-new/seen with their ids,
 // sent when the What's New page shows them (it marks each with data-unseen) or when the note is
@@ -15,7 +15,7 @@ interface Entry {
 const seen = (ids: string[]): Promise<void> => markWhatsNewSeen(ids);
 
 async function unseen(): Promise<Entry[]> {
-  const rows = await querySQLRowsOrNull("SELECT id, title FROM whats_new_unseen ORDER BY published_at DESC, position, id").catch(() => null);
+  const rows = await querySQLRowsOrNull("SELECT data->>'note', title FROM notices WHERE kind = 'release_note' AND read_at IS NULL ORDER BY created_at DESC, (data->>'position')::int, data->>'note'").catch(() => null);
   if (!rows) return []; // signed out (the sign-in page), no connection or the database is away: show nothing
   return rows.map((row) => ({ id: String(row[0] ?? ""), title: String(row[1] ?? "") }));
 }

@@ -40,7 +40,7 @@ func (f *engineFixture) chiefTold() int {
 
 func (f *engineFixture) phones() int {
 	f.t.Helper()
-	return f.count(`SELECT count(*) FROM notification_events`) + len(f.push.msgs)
+	return f.count(`SELECT count(*) FROM notices`) + len(f.push.msgs)
 }
 
 // What the topic asks stays what Needs you and the phone say it asks, whoever writes there since.
@@ -62,7 +62,7 @@ func TestAQuestionStaysWhateverIsSaidSince(t *testing.T) {
 			second = []string{"decision Fence, Beta: @owner red or blue?", question}
 		}
 		f.wantRows("asked", question)
-		if got := f.count1(`SELECT string_agg(title || ' ' || body, '; ') FROM notification_events`); !strings.Contains(got, "Which wood?") || strings.Contains(got, "Noted") {
+		if got := f.count1(`SELECT string_agg(title || ' ' || body, '; ') FROM notices`); !strings.Contains(got, "Which wood?") || strings.Contains(got, "Noted") {
 			t.Errorf("the phone was told %q", got)
 		}
 		since := f.count1(`SELECT waiting_since::text FROM comms_topics`)

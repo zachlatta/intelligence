@@ -188,7 +188,7 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 
 	// SQL reads it all, as the account.
 	code, res = sqlPost(t, h, q(`SELECT s.files, s.queued_turns, (SELECT count(*) FROM bot_messages m WHERE m.bot_id = s.id),
-		(SELECT kind FROM notification_events WHERE conversation_id = 'bot-' || s.id::text) FROM bot_status s WHERE s.slug = 'chief'`))
+		(SELECT kind FROM notices WHERE conversation = 'bot-' || s.id::text) FROM bot_status s WHERE s.slug = 'chief'`))
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != float64(4) || res.Rows[0][1] != float64(0) || res.Rows[0][2] != float64(2) || res.Rows[0][3] != "bot_alert" {
 		t.Fatalf("bot_status = %d %+v", code, res.Rows)
 	}

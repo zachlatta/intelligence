@@ -13,9 +13,6 @@ import (
 
 const settingsMigration = "20270101T1020_settings.sql"
 
-// movedToSettings are the tables that settings took the place of. They are there until the next release.
-const movedToSettings = `bot_comms_settings|devbox_allowed_work|devbox_quote_defaults|devbox_spend_limit_server|devbox_spend_limits|ephemeral_host_device_ids|owner_time_zones|provider_plan_settings`
-
 // Upgrading a server: every row of the eight old tables is there, with who and when, and what was left empty stays
 // empty: an account with no row, and a field that says the server's value applies.
 func TestSettingsTakeInTheOldTables(t *testing.T) {
@@ -132,21 +129,6 @@ func TestAWrongCopyIntoSettingsStopsTheUpgrade(t *testing.T) {
 		if err := d.Owner.QueryRow(ctx, `SELECT to_regclass('settings') IS NOT NULL`).Scan(&there); err != nil || there {
 			t.Fatalf("with %s: settings is there (%t, %v)", tt.wrong, there, err)
 		}
-	}
-}
-
-// Nothing in the database reads or writes the tables that settings took the place of.
-func TestNothingUsesTheTablesThatSettingsReplaced(t *testing.T) {
-	t.Parallel()
-	d := dbtest.New(t)
-	var used string
-	if err := d.Owner.QueryRow(ctx, `SELECT coalesce(string_agg(name, ', '), '') FROM (
-		SELECT 'view ' || viewname AS name FROM pg_views WHERE schemaname = 'public' AND definition ~ $1
-		UNION ALL SELECT 'function ' || proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND (prosrc ~ $1 OR pg_get_functiondef(oid) ~ $1)
-		UNION ALL SELECT 'trigger ' || tgname FROM pg_trigger WHERE NOT tgisinternal AND tgrelid::regclass::text ~ $1
-		UNION ALL SELECT 'foreign key ' || conname FROM pg_constraint WHERE contype = 'f' AND confrelid::regclass::text ~ $1) used`,
-		`\m(`+movedToSettings+`)\M`).Scan(&used); err != nil || used != "" {
-		t.Errorf("still used by %s (%v)", used, err)
 	}
 }
 

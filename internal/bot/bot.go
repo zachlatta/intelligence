@@ -1570,6 +1570,9 @@ func (s *Store) MarkReadUpTo(ctx context.Context, account int64, ref string, upT
 		if !moved {
 			return nil
 		}
+		if err := webpush.SettleReads(ctx, tx, account, b.ID, s.now(), false); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.NotificationsTopic(account)); err != nil {
 			return err
 		}

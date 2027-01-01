@@ -1,5 +1,5 @@
-// Silent hosts: every page loads this with its stylesheet. It reads host_silence_current through the
-// read-only SQL API: each host that has not reported for 8 minutes
+// Silent hosts: every page loads this with its stylesheet. It reads the open notices of
+// kind host_silent through the read-only SQL API: each host that has not reported for 8 minutes
 // (internal/hostwatch). Each shows as a red note under the top bar: which host, for how long, how
 // many runs wait on it, the last OOM kills its probe recorded, and whether the phone
 // notification went out. The note goes when the host reports again.
@@ -60,8 +60,12 @@ function note(a: HostSilence): HTMLDivElement {
 }
 
 async function run(): Promise<void> {
-  const rows = await querySQLRowsOrNull(`SELECT host, last_seen, opened_at, active_runs, oom_kills, last_oom_at, oom_comms, notify,
-      alert_sent_at, alert_error FROM host_silence_current ORDER BY last_seen`);
+  const rows = await querySQLRowsOrNull(`SELECT h.name, h.last_seen, n.created_at,
+      (SELECT count(*) FROM workflow_runs r WHERE r.host = h.name
+        AND r.status IN ('queued', 'finding_project', 'starting', 'running', 'waiting', 'stalled'))::int,
+      (n.data->>'oom_kills')::int, (n.data->>'last_oom_at')::timestamptz, n.data->>'oom_comms', n.status <> 'suppressed', n.sent_at, n.data->>'send_error'
+    FROM notices n JOIN hosts h ON n.incident_key = 'host_silent:' || h.name
+    WHERE n.cleared_at IS NULL AND h.archived_at IS NULL ORDER BY h.last_seen`);
   if (!rows || !rows.length) return;
   const top = document.querySelector("header.topbar");
   if (!top || document.querySelector(".host-alerts")) return;

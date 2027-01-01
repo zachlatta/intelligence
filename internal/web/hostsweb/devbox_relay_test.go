@@ -192,7 +192,7 @@ func (r *relayRig) history() string {
 }
 
 func (r *relayRig) notices() string {
-	return r.str(`SELECT string_agg(title || ' | ' || body, E'\n') FROM notification_events WHERE kind = 'devbox_sessions'`)
+	return r.str(`SELECT string_agg(title || ' | ' || body, E'\n') FROM notices WHERE kind = 'devbox_sessions'`)
 }
 
 // same checks that the permanent host has exactly the box's session files, as they are on the box.

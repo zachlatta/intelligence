@@ -277,7 +277,7 @@ func TestReflectionIsSilent(t *testing.T) {
 				if n := f.count(`SELECT unread_count::int FROM bot_status WHERE id = $1`, b.ID); n != 0 {
 					t.Errorf("unread_count is %d", n)
 				}
-				if n := f.count(`SELECT count(*) FROM notification_events`); n != 0 || len(f.push.msgs) != 0 {
+				if n := f.count(`SELECT count(*) FROM notices`); n != 0 || len(f.push.msgs) != 0 {
 					t.Errorf("%d notices, %d pushes", n, len(f.push.msgs))
 				}
 				if n := f.count(`SELECT count(*) FROM bot_owner_posts`) + f.count(`SELECT count(*) FROM bot_goals`) + f.count(`SELECT count(*) FROM bot_routines`); n != 0 {
@@ -352,7 +352,7 @@ func TestReflectionThatCannotStartAlertsNobody(t *testing.T) {
 				f.clock.Add(time.Minute)
 			}
 			f.wantReflections(b, 1, "after half an hour")
-			if n := f.count(`SELECT count(*) FROM notification_events`) + f.count(`SELECT count(*) FROM bot_start_outages`); n != 0 || len(f.push.msgs) != 0 {
+			if n := f.count(`SELECT count(*) FROM notices`) + f.count(`SELECT count(*) FROM bot_start_outages`); n != 0 || len(f.push.msgs) != 0 {
 				t.Errorf("a reflection that cannot start made %d notices and outages, %d pushes", n, len(f.push.msgs))
 			}
 		})
@@ -727,7 +727,7 @@ func TestReflectionLearnsFromSuccessfulWorkWithoutChat(t *testing.T) {
 	f.clock.Add(25 * time.Hour)
 	f.pass()
 	f.wantReflections(b, 1, "nothing new")
-	if f.count(`SELECT count(*) FROM bot_messages`)+f.count(`SELECT count(*) FROM notification_events`) != 0 {
+	if f.count(`SELECT count(*) FROM bot_messages`)+f.count(`SELECT count(*) FROM notices`) != 0 {
 		t.Error("reflection posted a message or sent a notice")
 	}
 }
@@ -1061,7 +1061,7 @@ func TestReflectionInAContainerIsSilentToo(t *testing.T) {
 			if got := turn.Status + "|" + turn.Outcome + "|" + turn.Summary; got != want {
 				t.Errorf("it ended as %s, want %s", got, want)
 			}
-			if n := f.count(`SELECT count(*) FROM bot_messages`) + f.count(`SELECT count(*) FROM notification_events`); n != 0 {
+			if n := f.count(`SELECT count(*) FROM bot_messages`) + f.count(`SELECT count(*) FROM notices`); n != 0 {
 				t.Errorf("%d messages and notices", n)
 			}
 			if at := f.reflectedAt(b); (at != nil) != (turn.Status == TurnSucceeded) {

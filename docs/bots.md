@@ -141,13 +141,13 @@ with JSON `{"error":"...","code":"held_back"}` without storing a delivery or con
 rate-limit quota, so a caller can tell a held-back alert apart from auth errors. A device whose
 next step depends on acceptance must send `"urgency": "urgent"`, since quiet hours hold back
 `"normal"` alerts while never holding back `"urgent"` alerts. Accepted alerts write a
-`notification_events` row (`kind = 'bot_alert'`, `conversation_id = 'bot-<bot id>'`,
+row of `notices` (`kind = 'bot_alert'`, `conversation = 'bot-<bot id>'`,
 `url = '/bots/<slug>'`, device name in the title), notify SSE phone clients, and dispatch Web Push
 under a detached context without starting any turn or workflow run; repeating `id` (including
 concurrently) returns the first result without sending twice. A 2xx response promises durable
 Postgres storage, Postgres `NOTIFY` to live SSE clients (with `Last-Event-ID` catch-up), and
 detached best-effort Web Push dispatch (a server crash between commit and push dispatch can still
-miss Web Push while the stored row stays in `notification_events`). It does not promise phone
+miss Web Push while the stored row stays in `notices`). It does not promise phone
 connectivity, third-party push relay receipt, OS/DND override, an Android banner while that bot's
 chat is open on screen (device alerts are not written as chat messages and the app suppresses
 banners for the visible chat), or that unread earlier alerts for the same bot stay separate
@@ -1324,7 +1324,7 @@ turn settling asks for the next as soon as it is due:
 - **Notices of failed turns and goal pauses.** `bot_turns.failure_notice_state`, and for a goal's pause
   `bot_goal_events.pause_notice_state`, distinguishes policy suppression from quiet-hours deferral and delivery.
   The first decision time (`failure_notice_recorded_at`, `pause_notice_recorded_at`) survives later delivery.
-  The notice sent is in `notification_events`, by `failure_event_id`, `start_event_id` (a failed or delayed
+  The notice sent is in `notices`, by `failure_event_id`, `start_event_id` (a failed or delayed
   start) or `pause_event_id`. A shared outage notice can precede a terminal failure. These times are of the
   record, not of delivery to a device.
 - **How fast bots start.** Each owner message names its turn, so the last 24 hours are one query. A message to
@@ -1378,9 +1378,9 @@ turn settling asks for the next as soon as it is due:
   settings or by approving a proposal — never by an agent or agent token alone). A bot without
   permission gets a 403 telling it to use `urgent`, and nothing is sent or lowered. Emergency
   notices are never held back by `notify_policy`, `quiet_hours`, prior ordinary/urgent notices in
-  the turn, or an open decision; platform alerts never use `emergency`. On the wire
-  (`notification_events`), emergency events keep `urgency = "urgent"` and set
-  `alert_level = "emergency"` (`alertLevel: "emergency"` in SSE JSON) so older app versions (v3)
+  the turn, or an open decision; platform alerts never use `emergency`. An emergency has
+  `urgency = 'emergency'` in `notices`. The stream sends it as `urgency: "urgent"` with
+  `alertLevel: "emergency"`, so older app versions (v3)
   still treat them as urgent rather than normal.
 - **A turn never pushes to GitHub** (`internal/hostclient/bot_push.go`): a Factory Task does. The shared prompt says so, and the env of the agent of a turn on a
   host has git refuse such a push in one sentence that names a Factory Task (`GIT_CONFIG_PARAMETERS`, a `pushInsteadOf` for each form of a GitHub
@@ -1855,7 +1855,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/request` `{"id", "op", "why", "answer"?, "carrier"?, "old"?}` | the turn's host | 200 `{"id"}`: `done` or `drop` closes the request of message `id`, which the turn's bot carries (Still open, below); 404 when another bot carries it, 409 when it has closed, is busy or, for `done`, was sent again. Any bot may settle an old request whose end is `unknown` (Old requests, below): then `"already": true` says that the same had been done before. With `"old": true` no other request is touched, whoever carries it, and `drop` is refused |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
-| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` row of `notices` (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
 | `POST /api/bot-turns/{id}/sql` `{"query", "limit"?}` | the active container turn's host with its bound run token and container ID | same account-wide read-only query, limits and response as `POST /api/sql` |
 | `POST /api/bot-gates/{id}/sql` `{"query", "limit"?}` | the host running that gate, with its container's run token and container ID | the same, for a container bot's running gate |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |

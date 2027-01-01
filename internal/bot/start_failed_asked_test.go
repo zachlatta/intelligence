@@ -36,7 +36,7 @@ func (f *engineFixture) cannotStart(id string) {
 // notices is every notice the owner got but those of a chat's own answers, oldest first.
 func (f *engineFixture) notices() []string {
 	f.t.Helper()
-	rows, err := f.d.Owner.Query(f.ctx, `SELECT body FROM notification_events WHERE kind <> 'bot_reply' ORDER BY id`)
+	rows, err := f.d.Owner.Query(f.ctx, `SELECT body FROM notices WHERE kind <> 'bot_reply' ORDER BY id`)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestWorkUnableToStartForTenMinutesStillAlerts(t *testing.T) {
 		t.Fatalf("the turn is %s, want it still tried", turn.Status)
 	}
 	has(t, "the alert", f.wantTold("after ten minutes", 1), "unable to start for over 10 minutes")
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE urgency = 'urgent'`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE urgency = 'urgent'`); n != 1 {
 		t.Fatalf("%d urgent notices, want 1", n)
 	}
 }

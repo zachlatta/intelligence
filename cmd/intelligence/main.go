@@ -814,7 +814,7 @@ func serve(ctx context.Context) error {
 			return err
 		}
 	}
-	// the release notes this build ships, into whats_new for the What's New tab
+	// the release notes this build ships, into each account's notices for the What's New tab
 	entries, err := whatsnew.Entries()
 	if err != nil {
 		return err
@@ -855,7 +855,7 @@ func serve(ctx context.Context) error {
 	}
 	releaseConfig := releases.config(c.BrokerSocket)
 	releaseConfig.Lifetime = ctx // the next server goes on with each release, as with the rest of the background work
-	handler, waitReleases := web.NewServer(web.Config{Context: answering, Lead: leads, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
+	handler, waitReleases := web.NewServer(web.Config{Context: answering, Lead: leads, Version: v, ReleaseNotes: entries, DB: owner, Readonly: ro, BinDir: c.BinDir,
 		AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmbedSigningKey: []byte(c.EmbedSigningKey), EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
 		OutlinerURL: c.OutlinerURL, PDWReviewOrigin: c.PDWReviewOrigin, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 		HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,

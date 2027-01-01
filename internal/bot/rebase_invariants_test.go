@@ -52,11 +52,11 @@ func TestR1OwnerUnansweredRetryFailureAlertsEvenAfterOrdinaryNotify(t *testing.T
 	}
 	f.pass()
 
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 2 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 2 {
 		t.Fatalf("notices = %d, want 2 (1 ordinary notify + 1 unanswered failure alert)", n)
 	}
 	var body string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notification_events WHERE account_id = $1 ORDER BY id DESC LIMIT 1`, f.ann).Scan(&body); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notices WHERE account_id = $1 ORDER BY id DESC LIMIT 1`, f.ann).Scan(&body); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(body, "not answered after retrying") {
@@ -112,7 +112,7 @@ func TestR2FirstTryReplyThenProviderErrorAndRetry(t *testing.T) {
 		}
 		f.clock.Add(2 * time.Second)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
 			t.Fatalf("bot_reply notices = %d, want 1", n)
 		}
 		if got := f.unread(b.ID); got != 1 {
@@ -131,7 +131,7 @@ func TestR2FirstTryReplyThenProviderErrorAndRetry(t *testing.T) {
 		}
 		f.clock.Add(2 * time.Second)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
 			t.Fatalf("bot_reply notices = %d, want 1", n)
 		}
 		if got := f.unread(b.ID); got < 1 {
@@ -188,7 +188,7 @@ func TestR3AlertPendingFailuresDedupVsQuietHours(t *testing.T) {
 		// Running alertPendingFailures via Pass must NOT emit a second notice.
 		f.clock.Add(time.Minute)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices after alertPendingFailures = %d, want 1", n)
 		}
 	})
@@ -213,7 +213,7 @@ func TestR3AlertPendingFailuresDedupVsQuietHours(t *testing.T) {
 		}
 		f.clock.Add(time.Minute)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices after goal pause + alertPendingFailures = %d, want 1", n)
 		}
 	})
@@ -256,13 +256,13 @@ func TestR3AlertPendingFailuresDedupVsQuietHours(t *testing.T) {
 		if err := f.d.Owner.QueryRow(f.ctx, `SELECT retry_alerted_at FROM bot_turns WHERE id = $1::uuid`, t2).Scan(&retryAlerted); err != nil || retryAlerted != nil {
 			t.Fatalf("retry_alerted_at during quiet hours = %v (%v), want NULL", retryAlerted, err)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 			t.Fatalf("notices during quiet hours = %d, want 0", n)
 		}
 		// Advance past quiet hours (12:00 -> 13:05 UTC): alertPendingFailures delivers the notice.
 		f.clock.Add(65 * time.Minute)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices after quiet hours = %d, want 1", n)
 		}
 		if err := f.d.Owner.QueryRow(f.ctx, `SELECT retry_alerted_at FROM bot_turns WHERE id = $1::uuid`, t2).Scan(&retryAlerted); err != nil || retryAlerted == nil {
@@ -323,7 +323,7 @@ func TestR4ProviderErrorAndGateAlertsArePlainTextBotNameFirstWithUrgency(t *test
 		t.Fatal(err)
 	}
 
-	rows, err := f.d.Owner.Query(f.ctx, `SELECT title, body, urgency FROM notification_events WHERE account_id = $1 ORDER BY id`, f.ann)
+	rows, err := f.d.Owner.Query(f.ctx, `SELECT title, body, urgency FROM notices WHERE account_id = $1 ORDER BY id`, f.ann)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +459,7 @@ func TestRB1RetryCannotStartAlertsOnce(t *testing.T) {
 			f.clock.Add(20 * time.Second)
 			f.pass()
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices = %d, want 1", n)
 		}
 	})
@@ -478,7 +478,7 @@ func TestRB1RetryCannotStartAlertsOnce(t *testing.T) {
 			f.clock.Add(20 * time.Second)
 			f.pass()
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices = %d, want 1", n)
 		}
 	})
@@ -532,7 +532,7 @@ func TestRB2GoalOwnerMessageUnansweredAlerts(t *testing.T) {
 				if withNotify {
 					want = 2 // 1 ordinary notify + 1 failure/pause alert
 				}
-				if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != want {
+				if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != want {
 					t.Fatalf("%s: notices = %d, want %d", name, n, want)
 				}
 			})
@@ -581,7 +581,7 @@ func TestRB3NewOwnerMessageJoiningRetryAlertsAfterOrdinaryNotify(t *testing.T) {
 		f.clock.Add(20 * time.Second)
 		f.pass()
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 2 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 2 {
 		t.Fatalf("notices = %d, want 2 (1 ordinary notify + 1 unanswered failure alert)", n)
 	}
 }
@@ -608,11 +608,11 @@ func TestRB4FirstTryRepliedAndRetryFailsShowsReplyNotUnanswered(t *testing.T) {
 		f.clock.Add(20 * time.Second)
 		f.pass()
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("notices = %d, want 1", n)
 	}
 	var kind, body string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, body FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind, &body); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, body FROM notices WHERE account_id = $1`, f.ann).Scan(&kind, &body); err != nil {
 		t.Fatal(err)
 	}
 	if kind != "bot_reply" || !strings.Contains(body, "All checks passed.") {
@@ -658,16 +658,16 @@ func TestRB5RoutinePauseInQuietHoursAlertsOnceAfterwards(t *testing.T) {
 	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", t2, "provider timeout"); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 		t.Fatalf("notices during quiet hours = %d, want 0", n)
 	}
 	f.clock.Add(65 * time.Minute)
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("notices after quiet hours = %d, want 1", n)
 	}
 	var kind string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind FROM notices WHERE account_id = $1`, f.ann).Scan(&kind); err != nil {
 		t.Fatal(err)
 	}
 	if kind != "bot_routine_paused" {
@@ -709,7 +709,7 @@ func TestRG1ManualRunOfAlreadyAutoPausedRoutineAlerts(t *testing.T) {
 		f.clock.Add(20 * time.Second)
 		f.pass()
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("notices for manual run of already auto_paused routine = %d, want 1", n)
 	}
 }
@@ -736,11 +736,11 @@ func TestT1RetryRepliesThenTrailingProviderErrorShowsReply(t *testing.T) {
 		f.clock.Add(20 * time.Second)
 		f.pass()
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("notices = %d, want 1", n)
 	}
 	var kind, body string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, body FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind, &body); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, body FROM notices WHERE account_id = $1`, f.ann).Scan(&kind, &body); err != nil {
 		t.Fatal(err)
 	}
 	if kind != "bot_reply" || !strings.Contains(body, "Retry succeeded: all healthy.") {
@@ -768,11 +768,11 @@ func TestT2NonRetryUnansweredOwnerFailureAlerts(t *testing.T) {
 			f.clock.Add(20 * time.Second)
 			f.pass()
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices = %d, want 1", n)
 		}
 		var body string
-		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notification_events WHERE account_id = $1`, f.ann).Scan(&body); err != nil {
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notices WHERE account_id = $1`, f.ann).Scan(&body); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(body, "Your message was not answered:") || strings.Contains(body, "after retrying") {
@@ -804,7 +804,7 @@ func TestT2NonRetryUnansweredOwnerFailureAlerts(t *testing.T) {
 				f.clock.Add(20 * time.Second)
 				f.pass()
 			}
-			if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+			if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 				t.Fatalf("limit=%d notices = %d, want 1", limit, n)
 			}
 		}
@@ -854,7 +854,7 @@ func TestT2NonRetryUnansweredOwnerFailureAlerts(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 			t.Fatalf("routine + bot-to-bot non-retry failures sent %d notices, want 0", n)
 		}
 	})
@@ -890,14 +890,14 @@ func TestRB2T3GoalAndNonRetryFailuresDeliverAfterQuietHours(t *testing.T) {
 		}
 		f.clock.Add(2 * time.Second)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 			t.Fatalf("notices during quiet hours = %d, want 0", n)
 		}
 		f.clock.Add(65 * time.Minute)
 		f.pass()
 		f.clock.Add(20 * time.Second)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices after quiet hours = %d, want 1", n)
 		}
 	})
@@ -914,18 +914,18 @@ func TestRB2T3GoalAndNonRetryFailuresDeliverAfterQuietHours(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 			t.Fatalf("notices during quiet hours = %d, want 0", n)
 		}
 		f.clock.Add(65 * time.Minute)
 		f.pass()
 		f.clock.Add(20 * time.Second)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 			t.Fatalf("notices after quiet hours = %d, want 1", n)
 		}
 		var body string
-		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notification_events WHERE account_id = $1`, f.ann).Scan(&body); err != nil {
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notices WHERE account_id = $1`, f.ann).Scan(&body); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(body, "Your message was not answered:") || strings.Contains(body, "after retrying") {
@@ -959,14 +959,14 @@ func TestGoalFailureWaitsForSettlingBeforePendingAlert(t *testing.T) {
 	if err := f.e.alertPendingFailures(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 		t.Fatalf("notices before the turn settled = %d, want 0", n)
 	}
 	for range 3 {
 		f.clock.Add(20 * time.Second)
 		f.pass()
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("notices = %d, want 1 (the goal's pause)", n)
 	}
 }

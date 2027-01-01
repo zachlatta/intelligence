@@ -104,30 +104,27 @@ func TestSendSignoffDigestsShardsLockPerAccount(t *testing.T) {
 
 	addParked(2, wf2, "acct2-signoff")
 
-	// Hold the legacy global 'signoff_digests' lock AND account 1's sharded lock.
+	// Hold account 1's lock.
 	tx, err := d.Owner.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signoff_digests'))`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('signoff_digests:' || $1::bigint, 0))`, int64(1)); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('signoff_digest:' || $1::bigint, 0))`, int64(1)); err != nil {
 		t.Fatal(err)
 	}
 
 	e := NewEngine(d.Owner, func() time.Time { return now })
 	e.Push = &webpush.Store{DB: d.Owner, Now: func() time.Time { return now }}
 
-	// Account 2 MUST succeed without blocking on global or account 1 lock.
+	// Account 2 MUST succeed without blocking on account 1's lock.
 	shortCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := e.SendSignoffDigests(shortCtx); err != nil {
-		t.Fatalf("SendSignoffDigests for account 2 blocked by global or account 1 lock: %v", err)
+		t.Fatalf("SendSignoffDigests for account 2 blocked by account 1's lock: %v", err)
 	}
 	var count int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM signoff_digests WHERE account_id = 2`).Scan(&count); err != nil || count != 1 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM notices WHERE kind = 'signoff_digest' AND account_id = 2`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("expected 1 signoff digest for account 2, got %d (%v)", count, err)
 	}
 
@@ -144,7 +141,7 @@ func TestSendSignoffDigestsShardsLockPerAccount(t *testing.T) {
 	if err := e.SendSignoffDigests(ctx); err != nil {
 		t.Fatalf("SendSignoffDigests after unlock: %v", err)
 	}
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM signoff_digests WHERE account_id = 1`).Scan(&count); err != nil || count != 1 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM notices WHERE kind = 'signoff_digest' AND account_id = 1`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("expected 1 signoff digest for account 1 after unlock, got %d (%v)", count, err)
 	}
 }

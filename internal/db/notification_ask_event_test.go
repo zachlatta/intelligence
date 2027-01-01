@@ -41,7 +41,7 @@ func TestNotificationAskMigrationLinksPastAlertsToTheirAsks(t *testing.T) {
 		t.Fatalf("migration: %v", err)
 	}
 	var links string
-	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(id || ':' || coalesce(ask_event_id::text, '-'), ' ' ORDER BY id) FROM notification_events WHERE NOT ask_escalated`).Scan(&links); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(id || ':' || coalesce(data->>'ask', '-'), ' ' ORDER BY id) FROM notices WHERE NOT data ? 'escalated'`).Scan(&links); err != nil {
 		t.Fatal(err)
 	}
 	if want := "11:1 12:- 13:3 14:- 15:-"; links != want {

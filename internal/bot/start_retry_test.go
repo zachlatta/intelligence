@@ -148,7 +148,7 @@ func TestAMessageWhoseTurnCannotStartIsRetriedAndThenAnswered(t *testing.T) {
 	if turn, _ = f.turn(m.TurnID); turn.Status != TurnRunning || turn.Error != "" || turn.StartRetryAt != nil {
 		t.Fatalf("started = %+v", turn)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices`); n != 0 {
 		t.Fatalf("notices = %d for a message that was only delayed", n)
 	}
 }
@@ -170,7 +170,7 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 	// One turn sends at most one notice: the 10-minute urgent start alert already notified for this turn,
 	// linking directly to the waiting message.
 	wantURL := fmt.Sprintf("/bots/chief?message=%d", m.ID)
-	if k := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert' AND url = $1`, wantURL); k != 1 || len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
+	if k := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_alert' AND url = $1`, wantURL); k != 1 || len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
 		t.Fatalf("notices = %d, pushes = %+v, want 1 linking to %s", k, f.push.msgs, wantURL)
 	}
 	f.clock.Add(time.Hour)
@@ -194,7 +194,7 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 		t.Fatalf("a second retry: %v", err)
 	}
 	f.pass()
-	if f.count(`SELECT count(*) FROM notification_events WHERE card_kind='failed' AND card_id=$1 AND card_closed_at IS NOT NULL`, m.TurnID) != 1 {
+	if f.count(`SELECT count(*) FROM notices WHERE card_kind='failed' AND card_id=$1 AND cleared_at IS NOT NULL`, m.TurnID) != 1 {
 		t.Fatal("a requeued start still has a notice")
 	}
 	if len(f.push.closed) != 1 || f.push.closed[0] != f.push.msgs[0].CardKey {
@@ -531,7 +531,7 @@ func TestStartFailuresAreNotARecurringRoutinesOwn(t *testing.T) {
 		}
 	}
 	// One turn sends at most one notice: the 10-minute urgent start alert already notified for the first run.
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices`); n != 1 {
 		t.Fatalf("notices = %d, want 1", n)
 	}
 }

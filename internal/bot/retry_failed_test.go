@@ -134,7 +134,7 @@ func TestARetriedFailureIsNotAlertedLater(t *testing.T) {
 	f.exec(`UPDATE bot_turns SET status = 'succeeded', outcome = 'replied', replied = true, host = 'host-1', started_at = $2, finished_at = $2, settled_at = $2 WHERE id = $1`, third.ID, f.clock.Now())
 	f.clock.Add(65 * time.Minute) // quiet hours are over
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
 		t.Fatalf("alerts = %d for failures that were retried, want 0", n)
 	}
 }

@@ -694,7 +694,7 @@ func TestAnAgentsRunAsksItsAgentFirst(t *testing.T) {
 	if code, msg := move(t, h, key, failed, map[string]string{"move": "fail", "why": "The seeds are gone"}); code != http.StatusOK {
 		t.Fatalf("fail = %d %s", code, msg)
 	}
-	if got := needsValue[int](t, d, `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "workflow-"+failed); got == 0 {
+	if got := needsValue[int](t, d, `SELECT count(*) FROM notices WHERE conversation = $1`, "workflow-"+failed); got == 0 {
 		t.Error("a failed run did not alert")
 	}
 }

@@ -493,7 +493,7 @@ type Notice struct {
 	Check          string  `json:"check"` // the check that this turn made of what a decision is about (ask_gate.go)
 }
 
-// Notified is what became of a notice: delivered (a notification_events row, and a Web Push)
+// Notified is what became of a notice: delivered (a row of notices, and a Web Push)
 // or held back by the bot's notify policy or quiet hours (Reason).
 type Notified struct {
 	Notified bool   `json:"notified"`
@@ -539,8 +539,8 @@ func noticeHeldBackReason(policy string, quietRaw json.RawMessage, urgency strin
 	}
 }
 
-// Notify tells the account's owner what the turn host is running asks: a notification_events
-// row (kind bot_alert, conversation bot-<bot id>, link /bots/<slug>) and a Web Push, unless the
+// Notify tells the account's owner what the turn host is running asks: a row of
+// notices (kind bot_alert, conversation bot-<bot id>, link /bots/<slug>) and a Web Push, unless the
 // bot's notify policy or quiet hours hold it back. A turn sends at most one ordinary notice and
 // one urgent notice (never refusing urgent because an ordinary notice was already sent). From a turn
 // beside the main chat of a bot with OwnerMain it is a post there too, which says why it needs the owner
@@ -711,7 +711,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			alertLevel = webpush.AlertLevelEmergency
 		}
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
-			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
+			Kind: "bot_alert", BotID: b.ID, ConversationTitle: b.Name,
 			Title: formattedTitle, Body: formattedBody, URL: noticeURL, Tag: "bot-" + b.ID,
 			Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now, TurnID: t.ID, MessageID: postMsgID,
 		})

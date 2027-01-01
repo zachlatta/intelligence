@@ -481,12 +481,12 @@ func TestConsumersUseLastReplyAndEmitOneNotice(t *testing.T) {
 		f.pass()
 
 		// 1. Phone notice: still ONE notice, carrying the final reply.
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
 			t.Fatalf("bot_reply notices = %d, want 1", n)
 		}
 		var noticeBody string
 		var noticeMsgID int64
-		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body, message_id FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&noticeBody, &noticeMsgID); err != nil {
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body, message_id FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&noticeBody, &noticeMsgID); err != nil {
 			t.Fatal(err)
 		}
 		var finalID int64
@@ -598,7 +598,7 @@ func TestConsumersUseLastReplyAndEmitOneNotice(t *testing.T) {
 			t.Fatalf("needs_you rows for decision post = %d, want 1", n)
 		}
 		// Still only one notice for the turn (the goal needs-input alert, not a second reply notice).
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND conversation_id = $2`, f.ann, "bot-"+chief.ID); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND conversation = $2`, f.ann, "bot-"+chief.ID); n != 1 {
 			t.Fatalf("notices for goal needs_input turn = %d, want 1", n)
 		}
 	})
@@ -629,7 +629,7 @@ func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
 		if _, extra := f.turn(m.TurnID); extra["settled_at"] != nil {
 			t.Fatalf("turn settled while agent was still running: %v", extra)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 0 {
 			t.Fatalf("notice sent while agent was still running: %d", n)
 		}
 
@@ -644,11 +644,11 @@ func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
 		if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
 			t.Fatalf("replies = %q, want %q", got, want)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
 			t.Fatalf("bot_reply notices = %d, want 1", n)
 		}
 		var body string
-		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&body); err != nil {
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&body); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(body, "The invoice is paid in full.") {
@@ -896,12 +896,12 @@ func TestNoReplyAfterBotReplyKeepsRealReplyAsNoticeAndDelegatedAnswer(t *testing
 		if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
 			t.Fatalf("replies = %q, want %q", got, want)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
 			t.Fatalf("bot_reply notices = %d, want 1", n)
 		}
 		var noticeBody string
 		var noticeMsgID int64
-		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body, message_id FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&noticeBody, &noticeMsgID); err != nil {
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body, message_id FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&noticeBody, &noticeMsgID); err != nil {
 			t.Fatal(err)
 		}
 		if noticeMsgID != realReply.ID || !strings.Contains(noticeBody, "Dock 4 is clear and power is on.") {

@@ -68,7 +68,8 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 	var out AgentToken
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var slug string
-		err := tx.QueryRow(ctx, `SELECT slug FROM bots WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL FOR UPDATE`, botID, account).Scan(&slug)
+		// Leave the key alone: a notice about the bot, which references it, would wait for this.
+		err := tx.QueryRow(ctx, `SELECT slug FROM bots WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE`, botID, account).Scan(&slug)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

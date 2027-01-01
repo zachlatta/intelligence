@@ -59,7 +59,7 @@ func TestDecisionWakeNoRetry(t *testing.T) {
 			if (queued == 1) != ordinary {
 				t.Fatalf("queued=%d, ordinary=%v", queued, ordinary)
 			}
-			if !ordinary && f.count("SELECT count(*) FROM notification_events") != 0 {
+			if !ordinary && f.count("SELECT count(*) FROM notices") != 0 {
 				t.Fatal("failure alert")
 			}
 		})

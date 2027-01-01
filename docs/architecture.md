@@ -441,9 +441,9 @@ The hierarchy is hosts > workspaces > agents:
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
   keys bound to one bot and one named device, with expiry, SHA-256 hash only, `last_used_at` and
-  `revoked_at`, exposed without hashes by `bot_alert_key_status`) and `bot_alert_deliveries`
-  (accepted device alerts keyed by `(key_id, idempotency_key)` for durable idempotency and per-key
-  rate limiting), `bot_reads` (each bot's read cursor: the newest
+  `revoked_at`, exposed without hashes by `bot_alert_key_status`; each alert accepted with one is a row of
+  `notices` whose `dedupe_key` is `device:<key id>:<the device's id>`, which makes a repeat safe and counts for the
+  key's rate limit), `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies for the owner past that cursor — turns with an owner message, posted routine
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
@@ -533,18 +533,21 @@ The hierarchy is hosts > workspaces > agents:
   with each one's push service host, browser, and when it was last sent to or failed. Its endpoint
   and keys are sealed with a key derived from `VAPID_PRIVATE_KEY`, so reading it gives nothing to
   push with (`VAPID_PUBLIC_KEY`, below).
-- `notification_events` and `notification_stream_clients`: per-account notification feed streamed
+- `notices`: everything told to the owner, or held back and why, in one table (Notices, below).
+- `notices` with a `stream_id`, and `notification_stream_clients`: the account's notification feed, streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
   Kotlin Android app in `android/` (v14 / 1.13), which shows bot notices as Android conversation
   bubbles (one per bot, with the bot's name and character hydrated from `bots` as optional
   `avatarShape` and `avatarColor` JSON fields, always filled in, that older clients ignore: those draw
   `botEmoji` on `avatarTone`) and standard Android
-  notifications for workflow asks and other non-bot notices. `notification_event_reads` (a view) is
-  the bot notices the account has read on any device: the notice's own message (`message_id`, or
-  what the turn `turn_id` posts after it) is read, not just another chat of the bot. The stream
+  notifications for workflow asks and other non-bot notices. `read_at` is set on a bot's notice that the
+  account has read on any device: the notice's own message (`message_id`, or
+  what the turn `turn_id` posts after it) is read, not just another chat of the bot
+  (`webpush.SettleReads`, as the owner reads and as the stream sends). A stream waits for a read that another
+  is storing, so every connected device hears of it. The stream
   tells phones of them (`conversation_read` with `eventIds`), so a notice read elsewhere does not
   sound there and clears its bubble/notice. A settled owner question also closes
-  its exact notices, including emergencies. The server records `card_closed_at`, excludes closed
+  its exact notices, including emergencies. The server records `cleared_at`, excludes closed
   events from both replay paths and sends `card_closed` with the event IDs on the stream. Only
   subscriptions whose active worker confirmed support receive Web Push close commands.
   An event's `actions` are its
@@ -553,13 +556,11 @@ The hierarchy is hosts > workspaces > agents:
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
   browser Web Push subscriptions for the same account are automatically skipped to prevent duplicate
   notifications while desktop and iPhone Web Push keep working. A `workflow_ask` event names the ask it
-  is about (`ask_event_id`, a `workflow_run_events.id`): one ask alerts once, however often its run comes
-  back to wait on it, and again only as an escalation (`ask_escalated`), each in new words, or when its notice was
+  is about (`data.ask`, a `workflow_run_events.id`): one ask alerts once (`dedupe_key` `ask:<id>`), however often its run comes
+  back to wait on it, and again only as an escalation (`data.escalated`), each in new words, or when its notice was
   closed with the ask still open (a sign-off approved after an ask ahead closes it).
-- `whats_new` (the release notes, synced from `internal/whatsnew/entries/` and
-  `internal/whatsnew/entries.json` when the server starts; the same for every account, as they hold
-  no account's state), `whats_new_seen` (which entries the account has seen) and the view
-  `whats_new_unseen` (those it has not): What's New, below.
+- `notices` of kind `release_note`: the release notes, synced for each account from `internal/whatsnew/entries/` and
+  `internal/whatsnew/entries.json` when the server starts, with when the account saw each (`read_at`): What's New, below.
 - `workflow_prefill_entries` (MCP clients' suggested edits to pending run proposals and drafted
   replies to waiting asks, plus the primary bot's one-line advice on open proposals and permission
   requests via `intelligence bot advise` / `POST /api/bot-turns/{id}/advise`, pinned to revision;
@@ -604,9 +605,9 @@ The hierarchy is hosts > workspaces > agents:
   cap: used and cap, `waiting_budget` or `alert`, and when the server pushed it),
   `gateway_revocations` (each use of a run's gateway kill switch: soft or hard, how many tokens it
   ended), `gateway_heartbeats` (each gateway process's version, start and last beat, every 30
-  seconds, the same for every account), `gateway_health_alerts` (each time the newest heartbeat
-  went stale while the account held live gateway tokens: the last beat, how many tokens, when the
-  server noticed and when the gateway beat again), `gateway_run_activity` (each gateway process's
+  seconds, the same for every account), `notices` of kind `gateway_down` (each time the newest heartbeat
+  went stale while the account held live gateway tokens: the last beat and how many tokens in `data`, when the
+  server noticed and, in `cleared_at`, when the gateway beat again), `gateway_run_activity` (each gateway process's
   requests in flight for each V2 run and when the run last started or finished one or moved tunnel
   bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
   account; migrations fill it, and a new model or a changed price is a new row in a new migration,
@@ -686,9 +687,9 @@ The hierarchy is hosts > workspaces > agents:
   `spec_json`, `provider_order_id`, `order_placed_at` and the lease `create_token`/`create_lease_until`, with
   `create_resumes` counting the resumes), `devbox_instance_events` (each box's history: one row per
   provisioning step with its detail, and per state change or new error, which a trigger on
-  `devbox_instances` records whatever made the change) and `devbox_budget_alerts` (the
+  `devbox_instances` records whatever made the change) and `notices` of kind `devbox_budget` (the
   50%/80%/100% monthly Web Push budget alerts, each sent once for a monthly limit and again for a
-  higher one, `ceiling_usd`): account-isolated by RLS (`internal/devbox`). The
+  higher one, `ceiling_usd` in `data`): account-isolated by RLS (`internal/devbox`). The
   view `devbox_status` adds each box's host status, newest resource minute, active workflow runs
   and burst-moved runs (the Devboxes section of `/hosts`). A box that never joined the tailnet also has
   the last log lines from its disk, scrubbed, in its history. The same trigger announces each state
@@ -1291,16 +1292,17 @@ what's new and Dismiss.
   add one never conflict. The older entries are together in `internal/whatsnew/entries.json`, which
   stays as it is and still takes entries from branches that already add to it. Their demos are in
   `internal/whatsnew/media/`, and all of it is built into the binary. When the server starts,
-  after migrating, it syncs them into `whats_new` (`whatsnew.Sync`): new entries are added, edited
-  ones changed, removed ones (and who had seen them) deleted. An entry's `id` keys who has seen it,
+  after migrating, it syncs them into each account's `notices` (`whatsnew.Sync`, kind `release_note`): new entries are
+  added, edited ones changed, removed ones (and when they were seen) deleted. An account made later gets them all as it is
+  made (`whatsnew.Give`). An entry's `id` is in the row's `dedupe_key` and keys who has seen it,
   so it never changes once released.
-- The order, on the page and in the note under the top bar: newest first by `published_at`, when the
-  server first added the entry. The database sets it on insert; no author types it, and no edit,
+- The order, on the page and in the note under the top bar: newest first by `created_at`, when the
+  server first added the entry for any account. The database sets it on insert; no author types it, and no edit,
   restart or deploy changes it. The page shows its day, so the day always agrees with the order.
   A build that does not have an entry deletes its row, so after a rollback past it the entry comes
-  back as new. Entries from before the column have the time of the commit that brought them to
+  back as new. Entries from before that was recorded have the time of the commit that brought them to
   `main`; those of the very first list, which has no such commit, keep their typed day.
-- Entries one deploy publishes share a time and go by `position` (`notes.Load`, in
+- Entries one deploy publishes share a time and go by `data.position` (`notes.Load`, in
   `internal/whatsnew/notes`): those without `released`, then newest first by it; on the same date,
   entries with a file of their own first, by `id` from A to Z, then those in `entries.json`, in that
   file's order. `entries.json` itself must go newest first.
@@ -1308,8 +1310,8 @@ what's new and Dismiss.
   file not named after its `id`, an unknown field or anything after the JSON, a `released` that is
   no real `YYYY-MM-DD` date (only `entries.json` must have one), a missing title, summary or
   alt text, a summary that is too long, and anything in `entries/` but entries and its README (hidden files that are not `.json` are ignored).
-- Seen state is per account, in `whats_new_seen`. `whatsnew.js` (every page loads it) reads
-  `whats_new_unseen` through `/api/sql` for the count and the note. The page itself writes nothing:
+- Seen state is per account, in the row's `read_at`. `whatsnew.js` (every page loads it) reads
+  the rows without one through `/api/sql` for the count and the note. The page itself writes nothing:
   it marks the entries it shows unseen (`data-unseen`, with a New badge), and the script then sends
   `POST /api/whats-new/seen` with their ids. Dismissing the note sends the same.
 - **Every change that ships a feature people can see adds an entry**, `entries/<id>.json`, in the
@@ -1333,6 +1335,30 @@ what's new and Dismiss.
   image under `internal/web` without a new entry (in either form) or a `What's-New: none (<why>)`
   commit trailer, when a file in `entries/` is not a good entry, and when a new entry's demo is
   missing or over 1.5 MiB. It warns when the branch removes an entry, since who had seen it goes too.
+
+### Notices
+
+`notices` has everything that is told to the owner, or held back and why. A row is one message on one way out:
+
+- **In the stream to devices**, a row with a `stream_id` (`webpush.RecordEvent`): bot replies and alerts, asks, failed runs, hosts, token
+  caps. Its `kind` is the word the phone app knows it by, and a Web Push goes out beside it. A device goes on after the last `stream_id` it has. That
+  number is of the same sequence as `id`, and a row sent as it is written has one number for both. `RecordEvent` waits for the row's bot and run
+  before it takes the number: a row that waited with one could be passed by a later row, and no device would ever get it.
+- **Through PDW** (`hostwatch.Notifier`), for the one account that has it: `run.failed`, `run.stalled`, `run.blocked`, `model_quota`, `host_silent`
+  and `host_engine_down`. `status` is `held` until PDW takes it, with `attempts` and `send_error` in `data`, then `sent`, with the text as it went out in `title` and
+  `body`. On every other account it is `suppressed`: kept, and not sent.
+- **By Web Push alone**: `signoff_digest` and `devbox_budget`.
+- **Kept beside a row of the stream**, which tells it: `gateway_down` and `runs.ended` (`moot` on a day with nothing to tell).
+- **In Intelligence only** (`in_app`): `release_note` (What's New, above).
+
+So only rows with a `stream_id` are in the phone's feed. To count what the phone was told, filter by it.
+
+A row is also the claim to tell. Whoever's insert succeeds sends, so two servers never tell the same thing twice, and a server that dies leaves the row
+to go on from. `dedupe_key` is what is told once for each account, and `incident_key` what is open once until `cleared_at`.
+Both are unique indexes. The comments on the table's columns list the keys.
+
+`bot_id`, `run_id` and `host` say what a row is about, and it goes when that is deleted. `card_kind`, `card_id`, `card_revision` and
+`card_post_id` say which question it asks, and `cleared_at` when that stopped waiting. What only one kind has is in `data`.
 
 ### Settings
 

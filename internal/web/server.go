@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
@@ -39,12 +40,15 @@ import (
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/voicememo"
 	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/whatsnew"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Config is what the server needs. All app state is in DB; each account reads it through its own
 // role, made with Readonly's settings (db.AccountRoles).
 type Config struct {
+	// ReleaseNotes are the What's New notes that a new account starts with.
+	ReleaseNotes []whatsnew.Entry
 	// PDWURL, PDWKey and PDWAccount turn voice memo triggers on for the account named PDWAccount.
 	PDWURL, PDWKey, PDWAccount string
 	// OutlinerURL is the Outliner's origin (OUTLINER_URL): the one site whose proposal cards a bot's
@@ -329,6 +333,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	store := accounts.New(cfg.DB, roles)
 	store.Now = cfg.Now
 	store.SignInKey = deriveServerKey(cfg, "intelligence-sign-in-backoff:v1")
+	store.Joined = func(ctx context.Context, tx pgx.Tx, account int64) error {
+		return whatsnew.Give(ctx, tx, account, cfg.ReleaseNotes)
+	}
 	a := &app{cfg: cfg, started: time.Now(), routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), botsSignKey: deriveServerKey(cfg, "intelligence-bots-panel:v1"), panelProofKey: deriveServerKey(cfg, "intelligence-bots-panel-cookie:v1"), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.RepositoryAccess = a.requireRepositoryAccess

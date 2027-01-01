@@ -532,7 +532,7 @@ class BubblePolicyTest {
         assertNull(legacy.avatarTone)
         assertEquals("", legacy.alertLevel)
 
-        // Single conversation_read format using eventIds (from notification_event_reads).
+        // Single conversation_read format using eventIds (from notices.read_at).
         val read = SseParser.parseConversationReadEvent(
             """{"conversationId":"bot-1","eventIds":[55,56]}""",
         )

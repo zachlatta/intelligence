@@ -86,16 +86,21 @@ func (e *Engine) ownerZone(name string) *time.Location {
 func (e *Engine) sendEndedRunDigest(ctx context.Context, account int64, day string, now time.Time) error {
 	var push *pendingPush
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		// Another server doing the same holds this until it commits, and then the row is there.
-		tag, err := tx.Exec(ctx, `INSERT INTO ended_run_digests (account_id, day, checked_at) VALUES ($1, $2::date, $3) ON CONFLICT DO NOTHING`, account, day, now)
-		if err != nil || tag.RowsAffected() == 0 {
+		// Another server doing the same holds this until it commits, and then the row is there. It is moot until there is a drop to tell of.
+		var list int64
+		err := tx.QueryRow(ctx, `INSERT INTO notices (account_id, kind, dedupe_key, status, created_at)
+			VALUES ($1, 'runs.ended', 'runs.ended:' || $2::date, 'moot', $3) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`, account, day, now).Scan(&list)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		drops, err := morningDrops(ctx, tx, account, day)
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `UPDATE ended_run_digests SET dropped_run_ids=$3::text[]::uuid[] WHERE account_id=$1 AND day=$2::date`, account, day, drops); err != nil || len(drops) == 0 {
+		if _, err = tx.Exec(ctx, `UPDATE notices SET data = data || jsonb_build_object('dropped_run_ids', $2::text[]) WHERE id = $1`, list, drops); err != nil || len(drops) == 0 {
 			return err
 		}
 		runs, err := EndedRuns(ctx, tx, account, day)
@@ -109,12 +114,12 @@ func (e *Engine) sendEndedRunDigest(ctx context.Context, account int64, day stri
 		p := endedRunsPush(account, day, dropped)
 		// The phone app drops kinds it does not know (NotificationFilter in android/), so this is a
 		// workflow_failed notice. Its conversation is no run's: it must not count as one's own notice.
-		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{Kind: "workflow_failed", ConversationID: p.msg.Tag,
+		event, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{Kind: "workflow_failed", ConversationID: p.msg.Tag,
 			ConversationTitle: "Dropped runs", Title: p.msg.Title, Body: p.msg.Body, URL: p.msg.URL, Tag: p.msg.Tag, CreatedAt: now})
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE ended_run_digests SET event_id = $3 WHERE account_id = $1 AND day = $2::date`, account, day, id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE notices SET status = 'sent', sent_at = $2, data = data || jsonb_build_object('event_id', $3::bigint) WHERE id = $1`, list, now, event); err != nil {
 			return err
 		}
 		p.msg.SuppressAndroidBrowserIfSSE = true
@@ -169,11 +174,11 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 			r.orchestrator_id = '' AND r.project_agent_id = '' AND r.fixed_action = '' AND NOT EXISTS (SELECT 1 FROM workflow_direct_runs dr WHERE dr.run_id = r.id AND dr.builder_agent_id <> ''),
 			r.fixed_action <> '',
 			w.deleted_at IS NOT NULL,
-			coalesce(r.id=ANY(d.dropped_run_ids),false) AS dropped, d.dropped_run_ids IS NULL,
+			coalesce(d.data->'dropped_run_ids' ? r.id::text,false) AS dropped, d.data->'dropped_run_ids' IS NULL,
 			coalesce(c.dropped_because,c.text, ''), c.step IS NOT NULL, coalesce(c.caller->>'kind', ''), coalesce(k.name, ''), c.agent_token_id IS NOT NULL, coalesce(b.name, ''), coalesce(c.actor_agent_id, ''),
 			coalesce((SELECT a.title FROM recorded_agents a WHERE a.host = t.requested_host AND a.id = nullif(c.actor_agent_id, '') LIMIT 1), '')
 		FROM (`+listedRuns+`) listed
-		JOIN ended_run_digests d ON d.account_id=$1 AND d.day=$2::date
+		JOIN notices d ON d.account_id=$1 AND d.dedupe_key='runs.ended:' || $2::date
 		JOIN workflow_runs r ON r.id = listed.run_id AND r.account_id=d.account_id
 		JOIN workflows w ON w.id = r.workflow_id
 		LEFT JOIN LATERAL (SELECT * FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'cancel' ORDER BY e.id DESC LIMIT 1) c ON true

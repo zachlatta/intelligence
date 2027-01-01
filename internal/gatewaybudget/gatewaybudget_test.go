@@ -114,7 +114,7 @@ func TestSendPushesEachEventOnce(t *testing.T) {
 		t.Errorf("host push %+v", hostMsg)
 	}
 	var events int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events WHERE account_id = 1 AND kind = 'gateway_budget'`).Scan(&events); err != nil || events != 4 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM notices WHERE account_id = 1 AND kind = 'gateway_budget'`).Scan(&events); err != nil || events != 4 {
 		t.Errorf("%d notification events (%v), want 4 (two per Send)", events, err)
 	}
 
@@ -133,6 +133,74 @@ func TestSendPushesEachEventOnce(t *testing.T) {
 	exec(`UPDATE gateway_budget_events SET notified_at = NULL`, nil)
 	if _, err := n.Send(ctx); err != nil || len(p.all()) != 5 {
 		t.Errorf("with its bot paused: %d pushes, %v", len(p.all()), err)
+	}
+}
+
+// The phone's stream never goes back to a lower place. So no notice has its place while Send waits for a run that the
+// workflow engine holds: not that run's, and not the one before it.
+func TestANoticeHasNoPlaceWhileItsRunIsHeld(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	scan := func(dst any, q string, args ...any) {
+		t.Helper()
+		if err := d.Owner.QueryRow(ctx, q, args...).Scan(dst); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var wf, tok string
+	scan(new(int64), `INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', 'role_1') RETURNING id`)
+	scan(&wf, `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'task', 1, now(), now()) RETURNING id::text`)
+	scan(new(int), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, 1, '{"steps":[]}', now()) RETURNING version`, wf)
+	scan(&tok, `INSERT INTO derived_credentials (account_id, kind, host, token_hash, delivery, cap_tokens, cap_source)
+		VALUES (1, 'gateway', 'host-a', sha256('\x03'::bytea), 'exec_env', 1000, 'default') RETURNING id::text`)
+	runs := make([]string, 3)
+	for i := range runs {
+		scan(&runs[i], `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+			VALUES (1, $1, 1, 'host-a', 'T', 'in', 'waiting_budget', now(), now(), 'container') RETURNING id::text`, wf)
+		scan(new(int64), `INSERT INTO gateway_budget_events (account_id, credential_id, run_id, host, provider, action, used_tokens, cap_tokens)
+			VALUES (1, $1, $2, 'host-a', 'claude', 'waiting_budget', 612, 600) RETURNING id`, tok, runs[i])
+	}
+	engine, err := d.Owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engine.Rollback(context.Background()) }()
+	if _, err := engine.Exec(ctx, `SELECT FROM workflow_runs WHERE id = $1 FOR UPDATE`, runs[1]); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := (&Notifier{DB: d.Owner, Logf: t.Logf}).Send(ctx)
+		done <- result{n, err}
+	}()
+	waits := false
+	for until := time.Now().Add(4 * time.Second); !waits; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("Send does not wait for the run")
+		}
+		scan(&waits, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`)
+	}
+	var seen []int64 // what a phone has now
+	rest, err := webpush.RecordEvent(ctx, d.Owner, 1, webpush.NotificationEvent{Kind: "bot_alert", ConversationID: "other", Title: "Another"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(&seen, `SELECT array_agg(stream_id) FROM notices`)
+	if err := engine.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-done; got.err != nil || got.n != 3 {
+		t.Fatalf("Send: %+v", got)
+	}
+	var passed, kept int
+	scan(&passed, `SELECT count(*) FROM notices WHERE stream_id < $1 AND NOT stream_id = ANY ($2)`, rest, seen)
+	scan(&kept, `SELECT count(*) FROM notices WHERE kind = 'gateway_budget'`)
+	if passed != 0 || kept != 3 {
+		t.Errorf("%d of %d notices came before one that the phone had already", passed, kept)
 	}
 }
 

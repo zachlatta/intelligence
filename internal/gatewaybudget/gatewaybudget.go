@@ -4,13 +4,14 @@
 // The gateway records the signal as a gateway_budget_events row (after moving a V2 run to
 // waiting_budget, or as an alert for a host-scoped or session token) and announces it with NOTIFY
 // gateway_budget_exceeded. The Notifier, in the server, picks each new row up, records a
-// notification_events row for native clients, stamps notified_at and sends a Web Push to the
+// notice for native clients, stamps notified_at and sends a Web Push to the
 // account's devices. It also polls, so a notification missed while not listening is sent late,
 // never twice.
 package gatewaybudget
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -87,51 +88,26 @@ func (e event) message() webpush.Message {
 		URL:  "/", Tag: tag}
 }
 
+// sendLimit is how many events one Send takes at most.
+const sendLimit = 100
+
 // Send pushes every event not yet notified, and returns how many it took. Each is stamped
-// notified_at in the transaction that records its notification event, before the push; a push
+// notified_at in the transaction that records its notice, before the push; a push
 // that fails keeps its error in notify_error and is not sent again.
 func (n *Notifier) Send(ctx context.Context) (int, error) {
 	var evs []event
-	err := pgx.BeginFunc(ctx, n.DB, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT e.id, e.account_id, coalesce(e.run_id::text, ''), e.host, e.provider, e.action,
-				coalesce(r.title, ''), e.used_tokens, e.cap_tokens,
-				e.action = 'waiting_budget' AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r.owner_bot_id AND b.status = 'active' AND b.deleted_at IS NULL)
-			FROM gateway_budget_events e LEFT JOIN workflow_runs r ON r.id = e.run_id
-			WHERE e.notified_at IS NULL
-			ORDER BY e.id
-			LIMIT 100
-			FOR UPDATE OF e SKIP LOCKED`)
-		if err != nil {
-			return err
+	var err error
+	for len(evs) < sendLimit {
+		var e event
+		if e, err = n.take(ctx); err != nil {
+			break
 		}
-		evs, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (event, error) {
-			var e event
-			return e, r.Scan(&e.id, &e.account, &e.runID, &e.host, &e.provider, &e.action, &e.title, &e.used, &e.capTokens, &e.bots)
-		})
-		if err != nil {
-			return err
-		}
-		now := n.now()
-		for _, e := range evs {
-			msg := e.message()
-			conv, convTitle := "gateway-"+e.host, "Gateway"
-			if e.runID != "" {
-				conv, convTitle = "workflow-"+e.runID, e.title
-			}
-			if e.bots {
-				// its bot's to settle
-			} else if _, err := webpush.RecordEvent(ctx, tx, e.account, webpush.NotificationEvent{Kind: "gateway_budget",
-				ConversationID: conv, ConversationTitle: convTitle, Title: msg.Title, Body: msg.Body, URL: msg.URL, Tag: msg.Tag,
-				CreatedAt: now}); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE gateway_budget_events SET notified_at = $2 WHERE id = $1`, e.id, now); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil || n.Push == nil {
+		evs = append(evs, e)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	}
+	if n.Push == nil {
 		return len(evs), err
 	}
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -151,7 +127,42 @@ func (n *Notifier) Send(ctx context.Context) (int, error) {
 			}
 		}
 	}
-	return len(evs), nil
+	return len(evs), err
+}
+
+// take records the notice of the oldest event not yet notified, and stamps it. pgx.ErrNoRows: there is none. Each event
+// has a transaction of its own: its notice waits for its run while the workflow engine holds that, and no other notice
+// may have its place in the stream and be uncommitted meanwhile (webpush.RecordEvent).
+func (n *Notifier) take(ctx context.Context) (event, error) {
+	var e event
+	err := pgx.BeginFunc(ctx, n.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT e.id, e.account_id, coalesce(e.run_id::text, ''), e.host, e.provider, e.action,
+				coalesce(r.title, ''), e.used_tokens, e.cap_tokens,
+				e.action = 'waiting_budget' AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r.owner_bot_id AND b.status = 'active' AND b.deleted_at IS NULL)
+			FROM gateway_budget_events e LEFT JOIN workflow_runs r ON r.id = e.run_id
+			WHERE e.notified_at IS NULL
+			ORDER BY e.id
+			LIMIT 1
+			FOR UPDATE OF e SKIP LOCKED`).
+			Scan(&e.id, &e.account, &e.runID, &e.host, &e.provider, &e.action, &e.title, &e.used, &e.capTokens, &e.bots); err != nil {
+			return err
+		}
+		now := n.now()
+		if !e.bots { // else its bot's to settle
+			msg := e.message()
+			ev := webpush.NotificationEvent{Kind: "gateway_budget", RunID: e.runID, ConversationTitle: e.title,
+				Title: msg.Title, Body: msg.Body, URL: msg.URL, Tag: msg.Tag, CreatedAt: now}
+			if e.runID == "" {
+				ev.ConversationID, ev.ConversationTitle = "gateway-"+e.host, "Gateway"
+			}
+			if _, err := webpush.RecordEvent(ctx, tx, e.account, ev); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `UPDATE gateway_budget_events SET notified_at = $2 WHERE id = $1`, e.id, now)
+		return err
+	})
+	return e, err
 }
 
 // Run sends on each NOTIFY gateway_budget_exceeded and every interval (default a minute) until

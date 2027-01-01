@@ -101,7 +101,7 @@ func (f *stepsFixture) wantLines(when string, want ...string) {
 
 func (f *stepsFixture) pushes() int {
 	f.t.Helper()
-	return f.count(`SELECT count(*) FROM notification_events WHERE title LIKE '%of what you asked for failed%'`)
+	return f.count(`SELECT count(*) FROM notices WHERE title LIKE '%of what you asked for failed%'`)
 }
 
 // hearer is the turn that was told of run's end.
@@ -137,7 +137,7 @@ func TestAPartThatGoesLiveIsOneQuietLineInTheChat(t *testing.T) {
 		if n := f.unread(f.b.ID); n != unread {
 			t.Errorf("%d unread, %d before", n, unread)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind <> 'bot_reply'`); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE kind <> 'bot_reply'`); n != 0 {
 			t.Errorf("%d notices", n)
 		}
 		// the bot that owns the run is woken for its end as before, by one turn; the line starts none
@@ -513,7 +513,7 @@ func TestAFailedPartIsAPushOnceNobodyWorksOnIt(t *testing.T) {
 		if n := f.pushes(); n != 1 {
 			t.Fatalf("%d pushes", n)
 		}
-		body := f.str(`SELECT body FROM notification_events WHERE title LIKE '%of what you asked for failed%'`)
+		body := f.str(`SELECT body FROM notices WHERE title LIKE '%of what you asked for failed%'`)
 		has(t, "the notice", body, "Failed: “Two”. 1 of 3 parts done, 1 still open, 1 failed. Nobody is working on it again.")
 		hasNot(t, "the notice", body, "One", "secret")
 		f.goesLive(runs[2])
@@ -643,7 +643,7 @@ func TestTheLastPartThatFailedIsOneNotice(t *testing.T) {
 				f.clock.Add(5 * time.Minute)
 				f.pass()
 			}
-			if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert'`); n != 1 {
+			if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_alert'`); n != 1 {
 				t.Errorf("%d parts, paused %v: %d notices", len(titles), paused, n)
 			}
 			if n := len(f.lines()); n != 1 {

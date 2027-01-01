@@ -71,7 +71,7 @@ func (f *engineFixture) wake(slug string) (turn, words string) {
 
 func (f *engineFixture) pushedNothingBut(n int, when string) {
 	f.t.Helper()
-	if got := f.count(`SELECT count(*) FROM notification_events`); got != n || len(f.push.msgs) != n {
+	if got := f.count(`SELECT count(*) FROM notices`); got != n || len(f.push.msgs) != n {
 		f.t.Fatalf("%s: %d notices, %d pushes, want %d: %+v", when, got, len(f.push.msgs), n, f.push.msgs)
 	}
 }

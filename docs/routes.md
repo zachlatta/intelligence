@@ -393,8 +393,8 @@ origin (another site's request is refused with 403), and those with a body must 
   nearest `data-submit` ancestor. A disabled button sends nothing; plain Enter is unchanged.
 - `GET /whats-new`: the release notes (What's New, above), marking those the account had not seen.
 - `POST /api/whats-new/seen` with `{"ids": ["<entry id>", ...]}` (1 to 200): the account has seen
-  those entries (204; marking one again keeps when it was first seen); 400 for an id not in
-  `whats_new`.
+  those entries (204; marking one again keeps when it was first seen); 400 for an id of
+  no entry.
 - `GET /whatsnew.js`: loaded by every page with its stylesheet: the unseen count on the What's New
   tab and the note under the top bar.
 - `GET /whats-new/media/{name}`: an entry's demo, built into the binary; no sign-in needed.
@@ -404,7 +404,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /logins.js`: loaded by every page with its stylesheet: the note under the top bar for each
   broken or soon-ending login (`login_alerts`), and the Plans page's interrupted agents.
 - `GET /hostalerts.js`: loaded by every page with its stylesheet: the red note under the top bar
-  for each host that stopped reporting (`host_silence_current`; Silent hosts).
+  for each host that stopped reporting (the open `host_silent` notices; Silent hosts).
 - `GET /pageload.js`: loaded by every page with its stylesheet. On a signed-in page, after its load
   event, it reads the page's navigation timing (`performance.getEntriesByType('navigation')`) and
   posts it once to `POST /api/page-loads` (`fetch` with `keepalive`), with the page's path but not

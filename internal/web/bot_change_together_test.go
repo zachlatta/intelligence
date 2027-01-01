@@ -377,7 +377,7 @@ func TestAGroupHasOnePostAndOneNotice(t *testing.T) {
 	r := newGroupRig(t, "maple", "clover", "cedar")
 	ids := r.filed("maple", "clover", "cedar")
 	notices := func() int {
-		return needsValue[int](t, r.d, `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "bot-"+r.bot.ID)
+		return needsValue[int](t, r.d, `SELECT count(*) FROM notices WHERE conversation = $1`, "bot-"+r.bot.ID)
 	}
 	var links []string
 	for _, slug := range []string{"maple", "clover", "cedar"} {
@@ -569,7 +569,7 @@ func (r *groupRig) later() {
 func (r *groupRig) count() [3]int {
 	r.t.Helper()
 	return [3]int{needsValue[int](r.t, r.d, `SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1`, r.bot.ID),
-		needsValue[int](r.t, r.d, `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "bot-"+r.bot.ID), len(needsRows(r.t, r.h))}
+		needsValue[int](r.t, r.d, `SELECT count(*) FROM notices WHERE conversation = $1`, "bot-"+r.bot.ID), len(needsRows(r.t, r.h))}
 }
 
 func (r *groupRig) asksOf(turn, slug, id string) bot.Notified {

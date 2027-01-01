@@ -48,7 +48,7 @@ func TestFailureNoticePolicy(t *testing.T) {
 				}
 				check := func(state string, events int) {
 					t.Helper()
-					if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id=$1 AND kind='bot_alert'`, f.ann); n != events {
+					if n := f.count(`SELECT count(*) FROM notices WHERE account_id=$1 AND kind='bot_alert'`, f.ann); n != events {
 						t.Fatalf("%s: %d events, want %d", state, n, events)
 					}
 					if n := f.count(`SELECT count(*) FROM bot_turns t LEFT JOIN bot_goal_events g ON g.turn_id=t.id AND g.pause_notice_state IS NOT NULL
@@ -99,7 +99,7 @@ func TestStartFailureReceipt(t *testing.T) {
 			f.finish(cmd, hostclient.CommandFailed, nil, "deadline exceeded")
 			check := func(state string) {
 				t.Helper()
-				if f.count(`SELECT count(*) FROM bot_turns t LEFT JOIN notification_events e ON e.id=coalesce(t.failure_event_id,t.start_event_id)
+				if f.count(`SELECT count(*) FROM bot_turns t LEFT JOIN notices e ON e.id=coalesce(t.failure_event_id,t.start_event_id)
 					WHERE t.id=$1 AND t.start_failed AND t.failure_notice_state=$2 AND t.failure_notice_recorded_at=t.finished_at
 					AND CASE WHEN $2='sent' THEN e.kind='bot_alert' ELSE coalesce(t.failure_event_id,t.start_event_id) IS NULL END`, id, state) != 1 {
 					t.Errorf("missing %s start receipt", state)
@@ -147,7 +147,7 @@ func TestGoalPauseReceipt(t *testing.T) {
 				}
 			}, "No progress")
 			if f.count(`SELECT count(*) FROM bot_turns t JOIN bot_goal_events g ON g.turn_id=t.id
-				LEFT JOIN notification_events e ON e.id=g.pause_event_id
+				LEFT JOIN notices e ON e.id=g.pause_event_id
 				WHERE t.id=$1 AND g.goal_id=$2 AND g.pause_notice_state=$3 AND g.pause_notice_recorded_at IS NOT NULL
 				AND CASE WHEN $3='sent' THEN e.id IS NOT NULL
 				AND EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id=t.id AND reason='asked')

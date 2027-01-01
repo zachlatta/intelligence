@@ -1,8 +1,8 @@
 // Package whatsnew holds Intelligence's release notes: what each user-visible feature is and a demo
 // of it. Each is a file of its own, entries/<id>.json (the older ones are together
 // in entries.json), with its demo in media/, all built into the binary, and the server syncs them
-// into the whats_new table when it starts, so they read with SQL like all other state. Each
-// account's seen entries are in whats_new_seen, written through POST /api/whats-new/seen.
+// into each account's notices (kind release_note) when it starts, so they read with SQL like all other state. When the
+// account saw one is its read_at, written through POST /api/whats-new/seen.
 //
 // Every change that ships a feature people can see adds an entries/<id>.json.
 package whatsnew
@@ -56,32 +56,53 @@ func MediaType(name string) string {
 	return ""
 }
 
-// Sync makes the whats_new table hold exactly entries: it adds the new, changes the edited and
-// removes the gone (and with them who had seen them), in one transaction. The database gives each new
-// one its published_at, now, the same for all of one Sync; nothing here ever changes it.
+// synced is a note as notices has it.
+type synced struct {
+	Note     string `json:"note"`
+	Released string `json:"released_on,omitempty"`
+	Title    string `json:"title"`
+	Summary  string `json:"summary"`
+	MediaURL string `json:"media_url"`
+	MediaAlt string `json:"media_alt"`
+	Position int    `json:"position"`
+}
+
+// Sync makes the release notes of every account hold exactly entries: it adds the new, changes the edited and
+// removes the gone (and with them when they were seen), in one transaction. A new one is published now,
+// the same time for all of one Sync; nothing here ever changes it.
 func Sync(ctx context.Context, p *pgxpool.Pool, entries []Entry) error {
 	return pgx.BeginFunc(ctx, p, func(tx pgx.Tx) error {
+		if err := Give(ctx, tx, 0, entries); err != nil {
+			return err
+		}
 		ids := make([]string, len(entries))
 		for i, e := range entries {
-			if _, err := time.Parse(time.DateOnly, e.Released); err != nil && e.Released != "" {
-				return fmt.Errorf("entry %s: released %q is not YYYY-MM-DD", e.ID, e.Released)
-			}
-			media := ""
-			if e.Media != "" {
-				media = MediaURL + e.Media
-			}
 			ids[i] = e.ID
-			// a note with no typed day has the day it was added: a build before published_at goes by it
-			if _, err := tx.Exec(ctx, `INSERT INTO whats_new AS w (id, released_on, title, summary, media_url, media_alt, position)
-				VALUES ($1, coalesce(nullif($2, '')::date, (now() AT TIME ZONE 'utc')::date), $3, $4, $5, $6, $7)
-				ON CONFLICT (id) DO UPDATE SET released_on = coalesce(nullif($2, '')::date, w.released_on), title = excluded.title,
-					summary = excluded.summary, media_url = excluded.media_url, media_alt = excluded.media_alt,
-					position = excluded.position`,
-				e.ID, e.Released, e.Title, e.Summary, media, e.MediaAlt, i); err != nil {
-				return fmt.Errorf("entry %s: %w", e.ID, err)
-			}
 		}
-		_, err := tx.Exec(ctx, "DELETE FROM whats_new WHERE NOT (id = ANY ($1))", ids)
+		_, err := tx.Exec(ctx, "DELETE FROM notices WHERE kind = 'release_note' AND NOT (data->>'note' = ANY ($1))", ids)
 		return err
 	})
+}
+
+// Give writes entries for account, a new one, or for every account when it is 0. An account gets a note with the
+// time it was published here, also when that was before the account.
+func Give(ctx context.Context, tx pgx.Tx, account int64, entries []Entry) error {
+	notes := make([]synced, len(entries))
+	for i, e := range entries {
+		if _, err := time.Parse(time.DateOnly, e.Released); err != nil && e.Released != "" {
+			return fmt.Errorf("entry %s: released %q is not YYYY-MM-DD", e.ID, e.Released)
+		}
+		notes[i] = synced{Note: e.ID, Released: e.Released, Title: e.Title, Summary: e.Summary, MediaAlt: e.MediaAlt, Position: i}
+		if e.Media != "" {
+			notes[i].MediaURL = MediaURL + e.Media
+		}
+	}
+	_, err := tx.Exec(ctx, `WITH published AS (SELECT data->>'note' AS note, min(created_at) AS at FROM notices WHERE kind = 'release_note' GROUP BY 1)
+		INSERT INTO notices AS n (account_id, kind, dedupe_key, status, title, body, created_at, data)
+		SELECT a.id, 'release_note', 'release_note:' || (e->>'note'), 'in_app', e->>'title', e->>'summary', coalesce(p.at, now()), e - 'title' - 'summary'
+		FROM accounts a CROSS JOIN jsonb_array_elements($1::jsonb) e LEFT JOIN published p ON p.note = e->>'note'
+		WHERE $2 = 0 OR a.id = $2
+		ON CONFLICT (account_id, dedupe_key) DO UPDATE SET title = excluded.title, body = excluded.body, data = excluded.data
+			WHERE (n.title, n.body, n.data) IS DISTINCT FROM (excluded.title, excluded.body, excluded.data)`, notes, account)
+	return err
 }

@@ -21,6 +21,18 @@ const failureAlertLockKey = 0x77666661696c616c // "wffailal"
 // maxFailureAlertAttempts bounds retries when PDW refuses a notification.
 const maxFailureAlertAttempts = 10
 
+// The kinds of notice that go to the phone through PDW for a run that failed, or that stalled still open.
+const (
+	runFailed  = "run.failed"
+	runStalled = "run.stalled"
+)
+
+// phoneStatus is the status of a new notice about a run r that PDW sends: only one account's ($3) go there.
+const phoneStatus = `CASE WHEN EXISTS (SELECT 1 FROM accounts a WHERE a.id = r.account_id AND a.username = $3::text AND $3::text <> '') THEN 'held' ELSE 'suppressed' END`
+
+// phoneDue is what PDW has still to send of the notices a. $1 is maxFailureAlertAttempts.
+const phoneDue = `a.status = 'held' AND coalesce((a.data->>'attempts')::int, 0) < $1`
+
 // recordFailureAlert records one pending phone alert for a failed answer-expected run, or one that
 // stalled still open (stallContinued), whose alert a later stall or failure replaces,
 // and queues a Web Push notification for the owning account when Web Push is enabled.
@@ -47,16 +59,19 @@ func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMs
 	if !r.AnswerExpected {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_failure_alerts
-		(run_id, account_id, workflow_id, title, error, opened_at, notify)
-		SELECT r.id, r.account_id, r.workflow_id, r.title, $2, $3,
-		       EXISTS (SELECT 1 FROM accounts a WHERE a.id = r.account_id AND a.username = $4::text AND $4::text <> '')
+	errMsg = strings.TrimSpace(errMsg)
+	kind := runFailed
+	if strings.HasPrefix(errMsg, stalledPrefix) {
+		kind = runStalled
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO notices AS n (account_id, kind, dedupe_key, status, run_id, created_at, data)
+		SELECT r.account_id, $2, 'run.failed:' || r.id, `+phoneStatus+`, r.id, $4, jsonb_build_object('run_title', r.title, 'error', $5::text)
 		FROM workflow_runs r
 		WHERE r.id = $1 AND r.answer_expected
-		ON CONFLICT (run_id) DO UPDATE SET title = excluded.title, error = excluded.error, opened_at = excluded.opened_at,
-			notify = excluded.notify, alert_text = '', alert_sent_at = NULL, alert_attempts = 0, alert_error = ''
-			WHERE starts_with(workflow_run_failure_alerts.error, $5) -- a stall's: the run went on since`,
-		r.ID, strings.TrimSpace(errMsg), e.Now(), e.NotifyAccount, stalledPrefix)
+		ON CONFLICT (account_id, dedupe_key) DO UPDATE SET kind = excluded.kind, status = excluded.status, title = '', body = '',
+			created_at = excluded.created_at, sent_at = NULL, data = excluded.data
+			WHERE n.kind = '`+runStalled+`' -- the run went on since`,
+		r.ID, kind, e.NotifyAccount, e.Now(), errMsg)
 	return err
 }
 
@@ -74,6 +89,7 @@ func (e *Engine) sendFailureAlertsBestEffort(ctx context.Context) {
 }
 
 type pendingFailureAlert struct {
+	id       int64
 	runID    string
 	title    string
 	errMsg   string
@@ -95,21 +111,20 @@ func (e *Engine) SendFailureAlerts(ctx context.Context) error {
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(failureAlertLockKey)).Scan(&got); err != nil || !got {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT a.run_id::text, a.title, a.error, w.name, coalesce(v.definition->>'trigger', ''),
+		rows, err := tx.Query(ctx, `SELECT a.id, a.run_id::text, a.data->>'run_title', a.data->>'error', w.name, coalesce(v.definition->>'trigger', ''),
 			r.orchestrator_id = '' AND r.project_agent_id = '' AND r.fixed_action = '' AND NOT EXISTS (SELECT 1 FROM workflow_direct_runs dr WHERE dr.run_id = r.id AND dr.builder_agent_id <> '')
-			FROM workflow_run_failure_alerts a
+			FROM notices a
 			JOIN workflow_runs r ON r.id = a.run_id
-			JOIN workflows w ON w.id = a.workflow_id
+			JOIN workflows w ON w.id = r.workflow_id
 			JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-			WHERE a.notify AND a.alert_sent_at IS NULL AND a.alert_attempts < $1
-			AND (r.status = $3 OR NOT starts_with(a.error, $2)) -- no alert for a stall that is over
-			ORDER BY a.opened_at, a.run_id`, maxFailureAlertAttempts, stalledPrefix, Stalled)
+			WHERE `+phoneDue+` AND (a.kind = '`+runFailed+`' OR a.kind = '`+runStalled+`' AND r.status = $2) -- no alert for a stall that is over
+			ORDER BY a.created_at, a.run_id`, maxFailureAlertAttempts, Stalled)
 		if err != nil {
 			return err
 		}
 		alerts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (pendingFailureAlert, error) {
 			var a pendingFailureAlert
-			err := r.Scan(&a.runID, &a.title, &a.errMsg, &a.workflow, &a.trigger, &a.nothingRan)
+			err := r.Scan(&a.id, &a.runID, &a.title, &a.errMsg, &a.workflow, &a.trigger, &a.nothingRan)
 			return a, err
 		})
 		if err != nil {
@@ -121,14 +136,7 @@ func (e *Engine) SendFailureAlerts(ctx context.Context) error {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
 				return ctx.Err()
 			}
-			errText, sent := "", any(now)
-			if sendErr != nil {
-				errText, sent = clipRunes(sendErr.Error(), 500), nil
-			}
-			text := n.Title + "\n" + n.Body
-			if _, err := tx.Exec(ctx, `UPDATE workflow_run_failure_alerts
-				SET alert_text = $2, alert_sent_at = $3, alert_error = $4, alert_attempts = alert_attempts + 1
-				WHERE run_id = $1`, a.runID, text, sent, errText); err != nil {
+			if err := hostwatch.Tried(ctx, tx, a.id, n, now, sendErr); err != nil {
 				return err
 			}
 			if sendErr != nil {

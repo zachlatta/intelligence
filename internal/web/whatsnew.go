@@ -36,9 +36,8 @@ type whatsNewEntry struct {
 func (e whatsNewEntry) Video() bool { return strings.HasSuffix(strings.ToLower(e.MediaURL), ".mp4") }
 
 // whatsNewSQL is the release notes, newest first, and whether the reading account has seen each.
-const whatsNewSQL = `SELECT w.id, w.title, w.summary, w.media_url, w.media_alt, w.published_at,
-	NOT EXISTS (SELECT 1 FROM whats_new_seen s WHERE s.entry_id = w.id AND s.account_id = current_account_id())
-	FROM whats_new w ORDER BY w.published_at DESC, w.position, w.id`
+const whatsNewSQL = `SELECT data->>'note', title, body, data->>'media_url', data->>'media_alt', created_at, read_at IS NULL
+	FROM notices WHERE kind = 'release_note' ORDER BY created_at DESC, (data->>'position')::int, data->>'note'`
 
 // whatsNewPage lists the release notes, marking those the account had not seen. It writes
 // nothing: whatsnew.js marks them seen through the API once they are shown.
@@ -71,20 +70,19 @@ func (a *app) markWhatsNewSeen(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body markWhatsNewSeenRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || len(body.IDs) == 0 || len(body.IDs) > 200 {
-			http.Error(w, `send {"ids": ["<entry id>", ...]}: 1 to 200 ids from whats_new`, http.StatusBadRequest)
+			http.Error(w, `send {"ids": ["<entry id>", ...]}: 1 to 200 ids of What's New entries`, http.StatusBadRequest)
 			return
 		}
 		// Validate and mark in one statement: an unknown id rejects the entire request.
 		var known bool
 		err := a.cfg.DB.QueryRow(r.Context(), `WITH requested AS (
-			SELECT DISTINCT unnest($2::text[]) AS id
+			SELECT DISTINCT 'release_note:' || unnest($2::text[]) AS key
 		), known AS (
-			SELECT id FROM whats_new WHERE id IN (SELECT id FROM requested)
+			SELECT id FROM notices WHERE account_id = $1 AND dedupe_key IN (SELECT key FROM requested)
 		), valid AS (
 			SELECT (SELECT count(*) FROM known) = (SELECT count(*) FROM requested) AS ok
 		), marked AS (
-			INSERT INTO whats_new_seen (account_id, entry_id)
-			SELECT $1, id FROM known WHERE (SELECT ok FROM valid) ON CONFLICT DO NOTHING
+			UPDATE notices SET read_at = now() WHERE id IN (SELECT id FROM known) AND read_at IS NULL AND (SELECT ok FROM valid)
 		)
 		SELECT ok FROM valid`, v.acct.ID, body.IDs).Scan(&known)
 		if err != nil {

@@ -381,12 +381,12 @@ func (s *Store) AuthenticateAlertKey(ctx context.Context, rawKey string) (AlertK
 // Archiving a bot permanently revokes its alert keys in the same transaction; undoing archive
 // does not restore them.
 //
-// A nil error guarantees that notification_events and bot_alert_deliveries are committed in
-// Postgres and Postgres NOTIFY has woken live SSE clients (with Last-Event-ID catch-up), and that
+// A nil error guarantees that the notice is committed in Postgres, under the key of this device and
+// id (notices.dedupe_key), and that Postgres NOTIFY has woken live SSE clients (with Last-Event-ID catch-up), and that
 // best-effort Web Push dispatch runs under a detached context (context.WithoutCancel, 15s timeout)
 // once for new (non-replayed) alerts so a caller disconnect after commit does not cancel the push.
 // A server crash between commit and push dispatch can still miss Web Push while the stored row
-// remains in notification_events. A nil error does not guarantee phone connectivity, third-party
+// remains in notices. A nil error does not guarantee phone connectivity, third-party
 // push relay delivery, OS/DND override, an Android banner while that bot's chat is open on screen
 // (ConversationNotifier suppresses banners when isConversationVisible is true, and device alerts
 // are not written as chat messages), or that unread earlier alerts for the same bot remain
@@ -449,25 +449,22 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 
 		// Idempotency: return the first accepted result without charging the rate limit or sending twice.
 		var (
-			existingEventID *int64
+			existingEventID int64
 			existingUrgency string
 			existingAt      time.Time
 		)
-		err = tx.QueryRow(ctx, `SELECT notification_event_id, urgency, created_at
-			FROM bot_alert_deliveries
-			WHERE key_id = $1 AND idempotency_key = $2`, auth.KeyID, id).
+		dedupeKey := "device:" + auth.KeyID + ":"
+		err = tx.QueryRow(ctx, `SELECT coalesce(stream_id, 0), urgency, created_at
+			FROM notices
+			WHERE account_id = $1 AND dedupe_key = $2`, accountID, dedupeKey+id).
 			Scan(&existingEventID, &existingUrgency, &existingAt)
 		if err == nil {
 			if _, uerr := tx.Exec(ctx, `UPDATE bot_alert_keys SET last_used_at = $2 WHERE id = $1`, auth.KeyID, now); uerr != nil {
 				return uerr
 			}
-			var evID int64
-			if existingEventID != nil {
-				evID = *existingEventID
-			}
 			out = DeviceAlertResult{
 				ID:         id,
-				EventID:    evID,
+				EventID:    existingEventID,
 				BotID:      botID,
 				BotSlug:    botSlug,
 				DeviceName: deviceName,
@@ -500,8 +497,8 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 				min(created_at) FILTER (WHERE created_at > $2),
 				count(*)::int,
 				min(created_at)
-			FROM bot_alert_deliveries
-			WHERE key_id = $1 AND created_at > $3`, auth.KeyID, burstCutoff, hourCutoff).
+			FROM notices
+			WHERE account_id = $1 AND created_at > $3 AND starts_with(dedupe_key, $4)`, accountID, burstCutoff, hourCutoff, dedupeKey).
 			Scan(&burstCount, &oldestBurst, &hourCount, &oldestHour); err != nil {
 			return err
 		}
@@ -528,7 +525,7 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 		noticeURL = "/bots/" + botSlug
 		eventID, err := webpush.RecordEvent(ctx, tx, accountID, webpush.NotificationEvent{
 			Kind:              "bot_alert",
-			ConversationID:    "bot-" + botID,
+			BotID:             botID,
 			ConversationTitle: botName,
 			Title:             formattedTitle,
 			Body:              formattedBody,
@@ -536,14 +533,10 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 			Tag:               "bot-" + botID,
 			Urgency:           urgency,
 			CreatedAt:         now,
+			DedupeKey:         dedupeKey + id,
+			Data:              map[string]any{"device_title": title},
 		})
 		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO bot_alert_deliveries
-			(account_id, key_id, bot_id, idempotency_key, notification_event_id, urgency, title, body, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-			accountID, auth.KeyID, botID, id, eventID, urgency, title, body, now); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET last_used_at = $2 WHERE id = $1`, auth.KeyID, now); err != nil {

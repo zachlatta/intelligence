@@ -9,7 +9,7 @@ import (
 // toldAlerts are the notices of failures sent: "title | body".
 func (f *engineFixture) toldAlerts() string {
 	f.t.Helper()
-	return f.count1(`SELECT coalesce(string_agg(title || ' | ' || body, '; ' ORDER BY id), '') FROM notification_events WHERE kind = 'bot_alert'`)
+	return f.count1(`SELECT coalesce(string_agg(title || ' | ' || body, '; ' ORDER BY id), '') FROM notices WHERE kind = 'bot_alert'`)
 }
 
 // passesAfter has the engine look again several times over d.

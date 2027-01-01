@@ -39,8 +39,8 @@ func TestNotificationReadsMigrationLinksPastNoticesToTheirMessages(t *testing.T)
 		t.Fatal(err)
 	}
 	var links, read string
-	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(id || ':' || message_id || CASE WHEN turn_id IS NULL THEN '' ELSE '+turn' END, ' ' ORDER BY id),
-		(SELECT string_agg(event_id::text, ' ' ORDER BY event_id) FROM notification_event_reads) FROM notification_events`).Scan(&links, &read); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(id || ':' || coalesce(message_id, 0) || CASE WHEN turn_id IS NULL THEN '' ELSE '+turn' END, ' ' ORDER BY id),
+		string_agg(id::text, ' ' ORDER BY id) FILTER (WHERE read_at IS NOT NULL) FROM notices`).Scan(&links, &read); err != nil {
 		t.Fatal(err)
 	}
 	if want := "11:0+turn 12:3 13:4 14:0+turn 15:0"; links != want {

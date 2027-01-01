@@ -21,7 +21,7 @@ func (b *uploadBox) told() []string {
 			pushed = append(pushed, p.Msg.Title+" | "+p.Msg.Body)
 		}
 	}
-	rows, err := b.d.Owner.Query(b.t.Context(), `SELECT title || ' | ' || body FROM notification_events
+	rows, err := b.d.Owner.Query(b.t.Context(), `SELECT title || ' | ' || body FROM notices
 		WHERE account_id = $1 AND title LIKE '%' || $2 || '%' ORDER BY id`, b.accountID, b.host)
 	if err != nil {
 		b.t.Fatal(err)
