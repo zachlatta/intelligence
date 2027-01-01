@@ -38,7 +38,8 @@ type EndedRun struct {
 // SendEndedRunDigests lists newly ended runs without their own notice and sends
 // one morning notice per account if any work was dropped.
 func (e *Engine) SendEndedRunDigests(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT a.id, coalesce(z.time_zone, '') FROM accounts a LEFT JOIN owner_time_zones z ON z.account_id = a.id ORDER BY a.id`)
+	rows, err := e.p.Query(ctx, `SELECT a.id, coalesce(z.value->>'time_zone', '') FROM accounts a
+		LEFT JOIN settings z ON z.account_id = a.id AND z.scope = 'owner' AND z.key = 'time_zone' ORDER BY a.id`)
 	if err != nil {
 		return err
 	}

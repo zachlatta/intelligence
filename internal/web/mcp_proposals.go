@@ -215,7 +215,7 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`operation=model_group_update requires modelGroupId (id or token), modelGroup {name?, members?} (members replaces the whole list, in order) and optional baseRevision (model_groups.revision); ` +
 	`operation=model_group_delete requires modelGroupId. ` +
 	`A member is {provider, model, thinking?, login, longWindow, eligibleUntil?, enabled?}, checked as in the Model groups editor. ` +
-	`operation=plan_update requires plan {provider, enabled} and turns agents of that provider on or off for the whole server (provider_plan_settings; ` +
+	`operation=plan_update requires plan {provider, enabled} and turns agents of that provider on or off for the whole server (settings, scope provider; ` +
 	`only the server's first account). ` +
 	`All of these support Undo unless what they changed has changed since. ` +
 	`For workflows: operation=run requires workflowId ` +

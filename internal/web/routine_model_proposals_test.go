@@ -398,7 +398,7 @@ func TestModelGroupAndPlanProposals(t *testing.T) {
 	}
 
 	// a provider's plan
-	plan := `SELECT enabled FROM provider_plan_settings WHERE provider = 'claude'`
+	plan := `SELECT value->>'enabled' FROM settings WHERE scope = 'provider' AND key = 'claude'`
 	off := fileMCP(t, h, token, map[string]any{"operation": "plan_update", "summary": "Stop paying for it", "plan": map[string]any{"provider": "claude", "enabled": false}})
 	if got := ts.oneText(t, plan); got != "" {
 		t.Fatalf("before approval the plan is %q", got)

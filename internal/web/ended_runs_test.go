@@ -32,7 +32,7 @@ func newEndedRuns(t *testing.T) *endedRuns {
 	sendReport(t, h, wfReport())
 	ts := h.(*testServer)
 	f := &endedRuns{t: t, h: h, srv: ts.srv, d: d, acc: ts.acct.ID, wf: agentTokenSignoffWorkflow(t, h, "/w/app")}
-	f.exec(`INSERT INTO owner_time_zones (account_id, time_zone, reported_at) VALUES ($1, 'America/New_York', now())`, f.acc)
+	f.exec(`INSERT INTO settings (account_id, scope, key, value) VALUES ($1, 'owner', 'time_zone', '{"time_zone": "America/New_York"}')`, f.acc)
 	return f
 }
 
@@ -184,7 +184,7 @@ func TestEndedRunDigestFollowsTheOwnersZone(t *testing.T) {
 	t.Parallel()
 	f := newEndedRuns(t)
 	f.end("Paint the fence", "canceled", "")
-	f.exec(`UPDATE owner_time_zones SET time_zone = 'America/Los_Angeles'`)
+	f.exec(`UPDATE settings SET value = '{"time_zone": "America/Los_Angeles"}' WHERE scope = 'owner'`)
 	f.look(f.srv.wf, f.at(2, "10:59")) // 7:59 AM in Los Angeles
 	if got := f.notices(); len(got) != 0 {
 		t.Fatalf("a digest before 8 AM where the owner is: %+v", got)
@@ -197,7 +197,7 @@ func TestEndedRunDigestFollowsTheOwnersZone(t *testing.T) {
 	// With no zone known, the server's own zone for notices counts.
 	g := newEndedRuns(t)
 	g.end("Paint the fence", "canceled", "")
-	g.exec(`DELETE FROM owner_time_zones`)
+	g.exec(`DELETE FROM settings WHERE scope = 'owner'`)
 	g.srv.wf.HomeZone = time.FixedZone("Home", 2*3600)
 	g.look(g.srv.wf, time.Date(2027, 3, 2, 5, 59, 0, 0, time.UTC))
 	if got := g.notices(); len(got) != 0 {

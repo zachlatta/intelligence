@@ -452,6 +452,12 @@ func TestResetClearsRowsOnItsOwnConnection(t *testing.T) {
 			if _, err := d.Owner.Exec(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'w', 1, now(), now())`, id); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := d.Owner.Exec(ctx, `INSERT INTO settings (account_id, scope, key, value) VALUES ($1, 'owner', 'time_zone', '{}')`, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO settings (scope, key, value) VALUES ('devbox', 'server_limits', '{}')`); err != nil {
+			t.Fatal(err)
 		}
 	})
 	t.Run("observe", func(t *testing.T) {
@@ -459,12 +465,13 @@ func TestResetClearsRowsOnItsOwnConnection(t *testing.T) {
 		if d.Name != filled {
 			t.Fatalf("got slot %s, want the released %s", d.Name, filled)
 		}
-		var accounts, workflows int64
-		if err := d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM workflows)`).Scan(&accounts, &workflows); err != nil {
+		var accounts, workflows, added, seeded int64
+		if err := d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM workflows),
+			count(*) FILTER (WHERE scope <> 'provider'), count(*) FILTER (WHERE scope = 'provider') FROM settings`).Scan(&accounts, &workflows, &added, &seeded); err != nil {
 			t.Fatal(err)
 		}
-		if accounts != 0 || workflows != 0 {
-			t.Fatalf("reset left %d accounts and %d workflows", accounts, workflows)
+		if accounts != 0 || workflows != 0 || added != 0 || seeded == 0 {
+			t.Fatalf("reset left %d accounts, %d workflows, %d settings that the test made and %d that the migrations made", accounts, workflows, added, seeded)
 		}
 		var id int64
 		if err := d.Owner.QueryRow(ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('dan', 'x', 'dan_role') RETURNING id`).Scan(&id); err != nil {
@@ -481,6 +488,35 @@ func TestResetClearsRowsOnItsOwnConnection(t *testing.T) {
 			t.Errorf("%d backends named %s on the slot, want its one reset connection", resetters, resetApplicationName)
 		}
 	})
+}
+
+// TestAChangedSeededRowDoesNotReachTheNextTest: a row that the migrations made, changed or deleted, is as they
+// made it in the next test's database.
+//
+// Not parallel: each subtest would pop the slot the one before released.
+func TestAChangedSeededRowDoesNotReachTheNextTest(t *testing.T) {
+	requireTestDB(t)
+	ctx := context.Background()
+	const providers = `SELECT string_agg(key || value::text, ' ' ORDER BY key) FROM settings WHERE scope = 'provider'`
+	var made string
+	for _, change := range []string{`UPDATE settings SET value = '{"enabled": true}' WHERE scope = 'provider'`, `DELETE FROM settings`, `SELECT 1`} {
+		t.Run(change, func(t *testing.T) {
+			d := New(t)
+			var got string
+			if err := d.Owner.QueryRow(ctx, providers).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if made == "" {
+				made = got
+			}
+			if got != made {
+				t.Errorf("the providers' settings are %s, want %s", got, made)
+			}
+			if _, err := d.Owner.Exec(ctx, change); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 // TestResetWaitsForAWriteStillInFlight: a test's background writer (a server's last timing flush

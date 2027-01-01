@@ -114,8 +114,8 @@ func TestDevboxProposeQuoteSpecs(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("save defaults = %d %s", w.Code, w.Body.String())
 	}
-	if code, sr := sqlPost(t, h, q(`SELECT min_ram_gib, max_hourly_usd, locations::text FROM devbox_quote_defaults`)); code != http.StatusOK ||
-		len(sr.Rows) != 1 || sr.Rows[0][0] != float64(96) || sr.Rows[0][1] != 0.4 || sr.Rows[0][2] != "{nbg1}" {
+	if code, sr := sqlPost(t, h, q(`SELECT value->'min_ram_gib', value->'max_hourly_usd', value->>'locations' FROM settings WHERE scope = 'devbox' AND key = 'quote_defaults'`)); code != http.StatusOK ||
+		len(sr.Rows) != 1 || sr.Rows[0][0] != float64(96) || sr.Rows[0][1] != 0.4 || sr.Rows[0][2] != `["nbg1"]` {
 		t.Fatalf("saved defaults SQL = %d %+v", code, sr)
 	}
 	w = call(t, h, http.MethodGet, "/api/devboxes", "", sameOriginFetch)

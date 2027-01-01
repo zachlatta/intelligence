@@ -78,12 +78,8 @@ func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 			t.Errorf("%s = %v\nwant it to begin %v", rel, got, want)
 		}
 	}
-	if got := one(`SELECT (SELECT count(*) FROM bots WHERE comms_wakes_enabled) || ' ' || (SELECT count(*) FROM bot_comms_settings) || ' ' || (SELECT count(*) FROM comms_channels)`); got != "0 0 0" {
+	if got := one(`SELECT (SELECT count(*) FROM bots WHERE comms_wakes_enabled) || ' ' || (SELECT count(*) FROM settings WHERE scope = 'channels') || ' ' || (SELECT count(*) FROM comms_channels)`); got != "0 0 0" {
 		t.Errorf("bots let in, settings and channels = %s, want none", got)
-	}
-	exec(`INSERT INTO bot_comms_settings (account_id) VALUES (1)`)
-	if one(`SELECT bot_comms_paused::text FROM bot_comms_settings`) != "true" {
-		t.Error("an account's settings do not start paused")
 	}
 	exec(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind) SELECT 1, bot_id, id, 'heartbeat' FROM bot_threads`)
 	exec(`UPDATE bot_turns SET start_retry_at = now() WHERE kind = 'heartbeat'`)
@@ -150,7 +146,6 @@ func TestChannelsShowOnlyTheAccountsOwn(t *testing.T) {
 	_, ann, bob := twoAccounts(t, d)
 	seedTopic(t, d, 1)
 	for _, sql := range []string{
-		`INSERT INTO bot_comms_settings (account_id) VALUES (1)`,
 		`INSERT INTO comms_reactions (account_id, message_id, actor_type, emoji) SELECT 1, id, 'owner', '✅' FROM comms_messages`,
 		`INSERT INTO comms_reads (account_id, topic_id, reader_type, last_read_message_id) SELECT 1, topic_id, 'owner', id FROM comms_messages`,
 		`UPDATE comms_topics SET status = 'waiting_owner', waiting_since = now()`,
@@ -159,7 +154,7 @@ func TestChannelsShowOnlyTheAccountsOwn(t *testing.T) {
 			t.Fatalf("%s: %v", sql, err)
 		}
 	}
-	for _, rel := range []string{"bot_comms_settings", "comms_channels", "comms_topics", "comms_messages", "comms_reactions", "comms_reads",
+	for _, rel := range []string{"comms_channels", "comms_topics", "comms_messages", "comms_reactions", "comms_reads",
 		"comms_message_refs", "comms_topic_status", "comms_channel_status", "needs_you"} {
 		for name, c := range map[string]struct {
 			pool interface {

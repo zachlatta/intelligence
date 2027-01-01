@@ -721,7 +721,7 @@ Signing in still happens on the host (an OAuth link to open and a code to paste)
 
 A failed run normally sends its own notice. A bot's failed run that it did not escalate, or
 a canceled run, goes on the next morning's list. Between 8 AM and noon in the owner's last reported
-zone (`owner_time_zones`, else the server's notice zone), `SendEndedRunDigests` checks once
+zone (`settings`, scope `owner`, else the server's notice zone), `SendEndedRunDigests` checks once
 per local day. A missed morning is made up the next day.
 
 Only dropped runs count in the notice. Intelligence follows recorded replacements, completions,

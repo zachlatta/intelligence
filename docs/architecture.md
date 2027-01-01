@@ -410,7 +410,7 @@ The hierarchy is hosts > workspaces > agents:
   delete), `bot_owner_rules` (About you: what every bot of the account knows about its owner),
   `bot_owner_rule_revisions` (each version of it: who wrote it, why, in which turn and on which of the
   owner's messages) and `bot_owner_profile_notes` (what other bots passed on for the primary bot to add): Bots, About
-  you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot, or `whole-` and its id on a bot's answer that was put right; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
+  you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot, or `whole-` and its id on a bot's answer that was put right; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_unsaved_files` (files a turn left that could not be saved, why and where each is kept, and files near the size limit: Bots, Files that were not saved, below),
@@ -442,8 +442,8 @@ The hierarchy is hosts > workspaces > agents:
   `bot_request_steps` (what the owner was told of the parts of a request) and `bot_run_restarts` (new runs that do
   a failed run's work again), with the view `bot_request_parts` (the runs that are its parts, and how each stands):
   Bots, Steps of a request, below;
-  `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions`, `comms_reads` and
-  `bot_comms_settings`, with the views `comms_topic_status`, `comms_channel_status` and
+  `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions` and `comms_reads`,
+  with the views `comms_topic_status`, `comms_channel_status` and
   `comms_message_refs` (Bots, Channels, below); `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
@@ -675,14 +675,27 @@ The hierarchy is hosts > workspaces > agents:
   the last log lines from its disk, scrubbed, in its history. The same trigger announces each state
   change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an
   ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
-- `devbox_spend_limits` (what an account's owner saved in Settings: `monthly_usd`, `box_usd` and
-  `max_active`, NULL for the server's value) and `devbox_spend_limit_server` (the server's own values,
-  which the reconciler writes when they change). The view
-  `devbox_spend_limit_history` has every change (`unit` `usd` or `count`, old and new value, who, when),
-  from `devbox_spend_limit_changes` for the two in dollars and `audit_events` for `max_active`.
-  Settings, below.
-- `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
-  need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
+- `settings`: what somebody chose, and what there is one of. One row per setting, of an account or, with
+  `account_id` NULL, of the whole server, by `scope` and `key`. `value` is an object; `updated_by` and `updated_at`
+  say who chose it and when it last changed. The Go package `internal/settings` has one type for each kind of row,
+  which checks what it may hold, and is the only way the server writes one. An account reads its own rows, and the
+  server's in the scopes `provider` and `devbox`:
+
+  | scope / key | value | whose |
+  |---|---|---|
+  | `provider` / the provider | `enabled`: whether agents may be started with it. No row: on (Plan usage, below) | the server |
+  | `devbox` / `limits` | `monthly_usd`, `box_usd`, `max_active` and `auto_approve`, as saved in Settings (below). null: the server's value | an account |
+  | `devbox` / `server_limits` | `monthly_usd`, `box_usd`, `max_active`: the server's own values, which the reconciler writes when they change | the server |
+  | `devbox` / `quote_defaults` | `min_ram_gib`, `min_cpus`, `max_hourly_usd`, `locations`, `prefer_fast`: what a quote asks for. null: the server's value | an account |
+  | `devbox` / `device_ids` | the one device that the account's devboxes present to the providers, made once | an account |
+  | `devbox_work` / `<workflow id>/<owner>/<name>` | `workflow_id`, `repository`: work known to need no login, which the system may put on a burst devbox | an account |
+  | `channels` / `bot_wakes` | `paused`: a bot's post in a topic wakes no other bot. No row: paused (Bots, Channels) | an account |
+  | `owner` / `time_zone` | `time_zone`: the one the owner's page last reported with a message, which was sent at `updated_at` | an account |
+
+- The view `devbox_spend_limit_history` has every change of an account's devbox limits (`unit` `usd` or `count`, old
+  and new value, who, when), from `devbox_spend_limit_changes` for the two in dollars and `audit_events` for
+  `max_active`. In force is each field of `limits`, else of `server_limits`.
+- Nothing but the work listed in `settings` (scope `devbox_work`) goes to a burst devbox by itself. The
   function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
   `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, `landing`: it left
   one to land, or `scheduled_landing`: the first and the last) and `burst_accepted_at` (a person
@@ -1119,7 +1132,7 @@ workspace.
 
 ### Plan usage
 
-`provider_plan_settings` holds deployment-wide subscription availability. Unlisted providers
+`settings` (scope `provider`) holds deployment-wide subscription availability. Unlisted providers
 are enabled; Muse and standalone Gemini are disabled because their subscriptions
 ended. Disabled providers stay supported: their meters and history are retained, but Plans, quota
 totals, model-group suggestions and new launches exclude them, and a command that would start or

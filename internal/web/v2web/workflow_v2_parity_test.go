@@ -386,8 +386,7 @@ func TestV2RunRefusesADisabledProvider(t *testing.T) {
 	t.Parallel()
 	g := newV2Rig(t)
 	wf := g.workflow("Off provider", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo}))
-	if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO provider_plan_settings (provider, enabled) VALUES ('codex', false)
-		ON CONFLICT (provider) DO UPDATE SET enabled = false`); err != nil {
+	if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO settings (scope, key, value) VALUES ('provider', 'codex', '{"enabled": false}') ON CONFLICT (account_id, scope, key) DO UPDATE SET value = excluded.value`); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(map[string]any{"workflowId": wf, "name": "Off", "input": "Check things.", "every": "24h", "provider": "codex", "model": "gpt-5.5"})

@@ -20,6 +20,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/settings"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -436,7 +437,7 @@ func (d *Detector) quoteRequest(ctx context.Context, q queryRunner, b QuoteBound
 // bounds it may ask within: the Hosts page's propose form shows them.
 type ProposeDefaults struct {
 	Defaults QuoteRequest
-	Saved    bool // the account has saved defaults (devbox_quote_defaults)
+	Saved    bool // the account has saved defaults (settings.DevboxQuoteDefaults)
 	// SavedFields are the saved fields alone (unset: the server's default applies), so a form can
 	// save a change on top of them without pinning the rest.
 	SavedFields       QuoteOverrides
@@ -464,7 +465,7 @@ func (d *Detector) ProposeDefaults(ctx context.Context, accountID int64) (Propos
 		Locations: slices.Clone(b.Locations), HardLifetimeMin: d.hardLifetimeMin()}, nil
 }
 
-// SaveQuoteDefaults saves the account's quote defaults (devbox_quote_defaults), each set field in
+// SaveQuoteDefaults saves the account's quote defaults (settings.DevboxQuoteDefaults), each set field in
 // place of the env's for every later proposal; saving none clears them. by names who saved them.
 func (d *Detector) SaveQuoteDefaults(ctx context.Context, accountID int64, by string, o QuoteOverrides) error {
 	prov, err := d.provider()
@@ -482,7 +483,7 @@ func (d *Detector) SaveQuoteDefaults(ctx context.Context, accountID int64, by st
 			return err
 		}
 		if o.Empty() {
-			if _, err := tx.Exec(ctx, `DELETE FROM devbox_quote_defaults WHERE account_id = $1`, accountID); err != nil {
+			if _, err := settings.Delete(ctx, tx, accountID, settings.DevboxQuoteDefaults{}); err != nil {
 				return err
 			}
 			summary := map[string]any{"cleared": true}
@@ -498,16 +499,10 @@ func (d *Detector) SaveQuoteDefaults(ctx context.Context, accountID int64, by st
 				Summary:    summary,
 			})
 		}
-		var locs []string
-		if len(o.Locations) > 0 {
-			locs = o.Locations
+		if len(o.Locations) == 0 {
+			o.Locations = nil
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO devbox_quote_defaults
-			(account_id, min_ram_gib, min_cpus, max_hourly_usd, locations, prefer_fast, updated_at, updated_by)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-			ON CONFLICT (account_id) DO UPDATE SET min_ram_gib = $2, min_cpus = $3, max_hourly_usd = $4,
-				locations = $5, prefer_fast = $6, updated_at = $7, updated_by = $8`,
-			accountID, o.MinRAMGiB, o.MinCPUs, o.MaxHourlyUSD, locs, o.PreferFast, now, by); err != nil {
+		if err := settings.Put(ctx, tx, accountID, settings.DevboxQuoteDefaults(o), by, now); err != nil {
 			return err
 		}
 		summary := map[string]any{"after": quoteOverrideSummary(o)}
@@ -551,19 +546,9 @@ func quoteOverrideSummary(o QuoteOverrides) map[string]any {
 }
 
 func loadQuoteDefaults(ctx context.Context, q queryRunner, accountID int64) (QuoteOverrides, bool, error) {
-	var o QuoteOverrides
-	var locs []string
-	err := q.QueryRow(ctx, `SELECT min_ram_gib, min_cpus, max_hourly_usd, locations, prefer_fast
-		FROM devbox_quote_defaults WHERE account_id = $1`, accountID).
-		Scan(&o.MinRAMGiB, &o.MinCPUs, &o.MaxHourlyUSD, &locs, &o.PreferFast)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return QuoteOverrides{}, false, nil
-	}
-	if err != nil {
-		return QuoteOverrides{}, false, err
-	}
-	o.Locations = locs
-	return o, true, nil
+	var saved settings.DevboxQuoteDefaults
+	found, err := settings.Get(ctx, q, accountID, &saved)
+	return QuoteOverrides(saved), found, err
 }
 
 // split is the overrides one field each, so one out of bounds drops alone.

@@ -276,5 +276,5 @@ export const HOSTS_QUERY = `SELECT name FROM host_status WHERE NOT archived ORDE
 /** ROUTINE_HOSTS_QUERY is the hosts that a routine may be given for its own (internal/bot checkRoutineHost): always on, with a folder for each lane. */
 export const ROUTINE_HOSTS_QUERY = `SELECT s.name FROM host_status s JOIN hosts h ON h.name = s.name WHERE NOT s.archived AND NOT h.ephemeral AND NOT h.intermittent AND h.bot_lanes ORDER BY s.name`;
 export const MODELS_QUERY = `SELECT DISTINCT ON (p.provider, p.id) p.provider || '/' || p.id, p.provider || ' · ' || coalesce(nullif(p.label, ''), p.id)
-FROM provider_models p WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = p.provider AND NOT ps.enabled)
+FROM provider_models p WHERE NOT EXISTS (SELECT 1 FROM settings ps WHERE ps.account_id IS NULL AND ps.scope = 'provider' AND ps.key = p.provider AND ps.value->>'enabled' = 'false')
 ORDER BY p.provider, p.id, p.position`;

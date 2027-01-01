@@ -59,7 +59,7 @@ func TestVoiceMemoDisabledProviderSendsOneWebPush(t *testing.T) {
 	if _, err := eng.CreateWorkflow(ctx, acct.ID, "MemoMuse", "d", def); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `UPDATE provider_plan_settings SET enabled=false WHERE provider='muse'`); err != nil {
+	if _, err := d.Owner.Exec(ctx, `UPDATE settings SET value='{"enabled":false}' WHERE scope='provider' AND key='muse'`); err != nil {
 		t.Fatal(err)
 	}
 

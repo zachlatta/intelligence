@@ -584,7 +584,7 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 			return def, nil
 		}
 		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f <= 0 {
+		if err != nil || !(f > 0) || math.IsInf(f, 0) {
 			return 0, fmt.Errorf("%s %q: want a positive number", name, v)
 		}
 		return f, nil

@@ -239,12 +239,10 @@ func TestGuardedAutoApprove(t *testing.T) {
 	if limits.AutoApprove {
 		t.Fatal("AutoApprove should default to false")
 	}
+	const inSQL = `SELECT coalesce((SELECT (value->>'auto_approve')::boolean FROM settings WHERE account_id = $1 AND scope = 'devbox' AND key = 'limits'), false)`
 	var sqlAuto bool
-	if err := ro.QueryRow(ctx, `SELECT coalesce(bool_or(auto_approve), false) FROM devbox_spend_limits WHERE account_id = $1`, f.accountID).Scan(&sqlAuto); err != nil {
-		t.Fatal(err)
-	}
-	if sqlAuto {
-		t.Fatal("devbox_spend_limits.auto_approve should default to false")
+	if err := ro.QueryRow(ctx, inSQL, f.accountID).Scan(&sqlAuto); err != nil || sqlAuto {
+		t.Fatalf("SQL auto_approve = %v (%v), want false", sqlAuto, err)
 	}
 
 	// Enable guarded auto-approve and check audit + SQL.
@@ -255,7 +253,7 @@ func TestGuardedAutoApprove(t *testing.T) {
 	if !limits.AutoApprove {
 		t.Fatal("limits.AutoApprove = false after enabling")
 	}
-	if err := ro.QueryRow(ctx, `SELECT auto_approve FROM devbox_spend_limits WHERE account_id = $1`, f.accountID).Scan(&sqlAuto); err != nil || !sqlAuto {
+	if err := ro.QueryRow(ctx, inSQL, f.accountID).Scan(&sqlAuto); err != nil || !sqlAuto {
 		t.Fatalf("SQL auto_approve = %v (%v), want true", sqlAuto, err)
 	}
 

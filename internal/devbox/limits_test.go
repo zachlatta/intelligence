@@ -3,6 +3,7 @@ package devbox_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -88,12 +89,6 @@ func TestSaveSpendLimitRefusesBadAmounts(t *testing.T) {
 	}
 	if _, err := rec.SaveSpendLimit(context.Background(), f.accountID, "zach", "weekly", ptr(5.0), true); !errors.Is(err, devbox.ErrInvalidLimit) {
 		t.Errorf("an unknown limit: %v, want ErrInvalidLimit", err)
-	}
-	// The table refuses them too, whatever writes it.
-	for _, v := range []string{"0", "-1", "'NaN'", "'Infinity'"} {
-		if _, err := f.d.Owner.Exec(context.Background(), `INSERT INTO devbox_spend_limits (account_id, monthly_usd) VALUES ($1, `+v+`)`, f.accountID); err == nil {
-			t.Errorf("devbox_spend_limits took monthly_usd = %s", v)
-		}
 	}
 }
 
@@ -356,37 +351,36 @@ func TestRaisingTheMonthlyLimitRearmsBudgetAlerts(t *testing.T) {
 	}
 }
 
-// SQL can read what the server enforces: what the account saved (devbox_spend_limits), else the
-// server's own value (devbox_spend_limit_server).
-func TestSpendLimitTablesMatchTheServer(t *testing.T) {
+// inForceSQL reads an account's limits as the server enforces them: each saved one, else the server's own.
+const inForceSQL = `SELECT concat_ws(' ', coalesce(l.value->>'monthly_usd', s.value->>'monthly_usd'), coalesce(l.value->>'box_usd', s.value->>'box_usd'),
+		coalesce(l.value->>'max_active', s.value->>'max_active'))
+	FROM settings s LEFT JOIN settings l ON l.account_id = $1 AND l.scope = 'devbox' AND l.key = 'limits'
+	WHERE s.account_id IS NULL AND s.scope = 'devbox' AND s.key = 'server_limits'`
+
+// SQL reads what the server enforces, the server's own values included.
+func TestSQLReadsTheLimitsTheServerEnforces(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	now := time.Now().UTC()
 	rec, _ := newTestDetector(f, devbox.NewFakeProvider("hetzner_auction"), &fakePush{}, &now)
 	rec.MonthlyBudgetUSD, rec.BoxSpendCapUSD, rec.MaxActiveBoxes = 75, 5, 2
 	ctx := context.Background()
-	check := func(step string, want devbox.SpendLimits) {
+	check := func(step, want string) {
 		t.Helper()
 		if err := rec.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
-		var got devbox.SpendLimits
-		if err := f.d.Owner.QueryRow(ctx, `SELECT coalesce(l.monthly_usd, s.monthly_usd), coalesce(l.box_usd, s.box_usd), coalesce(l.max_active, s.max_active)
-			FROM devbox_spend_limit_server s LEFT JOIN devbox_spend_limits l ON l.account_id = $1`, f.accountID).
-			Scan(&got.MonthlyUSD, &got.BoxUSD, &got.MaxActive); err != nil {
-			t.Fatal(err)
+		var got string
+		if err := f.d.Owner.QueryRow(ctx, inForceSQL, f.accountID).Scan(&got); err != nil || got != want {
+			t.Errorf("%s: SQL reads %q (%v), want %q", step, got, err, want)
 		}
-		if got.MonthlyUSD != want.MonthlyUSD || got.BoxUSD != want.BoxUSD || got.MaxActive != want.MaxActive {
-			t.Errorf("%s: the tables say %+v, want %+v", step, got, want)
-		}
-		l, err := rec.SpendLimits(ctx, f.accountID)
-		if err != nil || l.MonthlyUSD != got.MonthlyUSD || l.BoxUSD != got.BoxUSD || l.MaxActive != got.MaxActive {
-			t.Errorf("%s: the tables say %+v, the server enforces %+v (%v)", step, got, l, err)
+		if l, err := rec.SpendLimits(ctx, f.accountID); err != nil || fmt.Sprint(l.MonthlyUSD, l.BoxUSD, l.MaxActive) != want {
+			t.Errorf("%s: the server enforces %+v (%v), want %q", step, l, err, want)
 		}
 	}
-	check("nothing saved", devbox.SpendLimits{MonthlyUSD: 75, BoxUSD: 5, MaxActive: 2})
+	check("nothing saved", "75 5 2")
 	saveLimit(t, rec, f, devbox.LimitMonthly, ptr(12.0))
 	saveMaxActive(t, rec, f, ptr(4))
 	rec.BoxSpendCapUSD, rec.MaxActiveBoxes = 4, 3 // a deploy changed the env
-	check("$12 and 4 saved, and new server values", devbox.SpendLimits{MonthlyUSD: 12, BoxUSD: 4, MaxActive: 4})
+	check("$12 and 4 boxes saved", "12 4 4")
 }

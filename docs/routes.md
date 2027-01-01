@@ -57,9 +57,9 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   workflow's runs there need no login, so they may go to a burst devbox. `DELETE
   /api/devbox/allowed-work/{workflow id}/{owner}/{name}` takes it back: a run that has started on a box stays,
   a queued one goes home. Both answer 204, for the signed-in owner only; read the list from
-  `devbox_allowed_work`.
+  `settings` (scope `devbox_work`).
 - `POST /api/devbox/quote-defaults` `{"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?, "locations"?,
-  "preferFast"?}`: saves the account's quote defaults (`devbox_quote_defaults`; `{}` clears them),
+  "preferFast"?}`: saves the account's quote defaults (`settings`, scope `devbox`, key `quote_defaults`; `{}` clears them),
   checked as above, and answers with the propose form's defaults (`propose_defaults` in
   `GET /api/devboxes`). It replaces the saved row: an absent field is unset, so the server's default
   (and, for RAM, the queue's 64 GiB, or 128 with six runs queued if a listing has it) applies to

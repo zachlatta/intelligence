@@ -101,7 +101,7 @@ func TestHostAutoWithOnlyABoxConnected(t *testing.T) {
 
 	if id, err := eng.StartRun(ctx, f.accountID, f.workflow, "fix the login page", workflow.HostAuto); err == nil {
 		t.Errorf("StartRun put the run on %s", f.hostOf(id))
-	} else if !strings.Contains(err.Error(), "devbox_allowed_work") {
+	} else if !strings.Contains(err.Error(), "scope devbox_work") {
 		t.Errorf("the refusal does not say why the box is no use: %v", err)
 	}
 	waiting := f.insertRun("seed-host", workflow.WaitingDependency, now)

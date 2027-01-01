@@ -313,7 +313,7 @@ func TestUsageViews(t *testing.T) {
 func TestPlansShowEachLoginsWindowsWhereItIsActiveAndItsProblems(t *testing.T) {
 	t.Parallel()
 	r := usageRig(t)
-	if _, err := r.p.Exec(ctx, `UPDATE provider_plan_settings SET enabled=true WHERE provider='muse'`); err != nil {
+	if _, err := r.p.Exec(ctx, `UPDATE settings SET value='{"enabled":true}' WHERE scope='provider' AND key='muse'`); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)

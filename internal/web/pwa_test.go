@@ -409,7 +409,7 @@ func TestDisabledProviderFailureSendsWebPushNotification(t *testing.T) {
 	var wf struct{ ID string }
 	_ = json.Unmarshal(wfRec.Body.Bytes(), &wf)
 
-	if _, err := d.Owner.Exec(context.Background(), `UPDATE provider_plan_settings SET enabled=false WHERE provider='muse'`); err != nil {
+	if _, err := d.Owner.Exec(context.Background(), `UPDATE settings SET value='{"enabled":false}' WHERE scope='provider' AND key='muse'`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -505,7 +505,7 @@ func TestProposalApproveRunDisabledProviderSendsWebPush(t *testing.T) {
 	var prop struct{ ID string }
 	_ = json.Unmarshal(propRec.Body.Bytes(), &prop)
 
-	if _, err := d.Owner.Exec(context.Background(), `UPDATE provider_plan_settings SET enabled=false WHERE provider='muse'`); err != nil {
+	if _, err := d.Owner.Exec(context.Background(), `UPDATE settings SET value='{"enabled":false}' WHERE scope='provider' AND key='muse'`); err != nil {
 		t.Fatal(err)
 	}
 

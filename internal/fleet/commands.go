@@ -15,6 +15,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 var (
@@ -336,7 +337,7 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 			-- a bot's turn or gate goes to no host that has stopped being allowed to run them since it was queued
 			AND (status <> 'queued' OR kind NOT IN ('bot_turn_start', 'bot_gate_run') OR EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND bot_turns_allowed))
 			-- one that may have reached the host is not sent again for a provider that is off now; its result still counts
-			AND (status <> 'sent' OR NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE NOT ps.enabled AND ps.provider = lower(`+launchProviderSQL+`)))
+			AND (status <> 'sent' OR NOT EXISTS (`+settings.ProvidersOffSQL+` AND key = lower(`+launchProviderSQL+`)))
 			AND (status = 'queued' OR (status IN ('sent', 'running')
 				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' AND NOT args ? 'handover' AND kind <> 'devbox_save_branch' THEN $3::boolean ELSE $6::boolean END))
 			AND kind <> 'devbox_push_branch'

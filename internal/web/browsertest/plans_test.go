@@ -17,7 +17,7 @@ INSERT INTO demo VALUES
   ('codex','alice@example.com','7d',20,45,8,5),
   ('codex','bob@example.com','7d',44,53,8,5),
   ('antigravity','alice@example.com','group/7d',90,0,6,6);
-UPDATE provider_plan_settings SET enabled=true WHERE provider='antigravity';
+UPDATE settings SET value='{"enabled":true}' WHERE scope='provider' AND key='antigravity';
 INSERT INTO usage_accounts (provider,account,label,plan,first_seen,last_seen)
 SELECT provider,login,login,'Pro',now()-interval '20 days',now() FROM demo;
 INSERT INTO usage_sources (host,provider,account,ok,auth_source,received_at,observed_at)

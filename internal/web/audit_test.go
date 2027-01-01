@@ -1268,7 +1268,7 @@ func TestAuditRecordsChannelsSettings(t *testing.T) {
 		}
 	}
 	var kept bool
-	if err := d.Owner.QueryRow(t.Context(), `SELECT NOT (SELECT bot_comms_paused FROM bot_comms_settings) AND NOT EXISTS (SELECT 1 FROM comms_channels WHERE slug = 'lost')`).Scan(&kept); err != nil || !kept {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT value->>'paused' = 'false' FROM settings WHERE scope = 'channels' AND key = 'bot_wakes') AND NOT EXISTS (SELECT 1 FROM comms_channels WHERE slug = 'lost')`).Scan(&kept); err != nil || !kept {
 		t.Errorf("a change that was not recorded was kept (%v)", err)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/settings"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -103,7 +104,15 @@ func (f *fixture) allowOnBoxes(dir, slug string) {
 	f.exec(`UPDATE hosts SET projects = coalesce((SELECT jsonb_agg(p) FROM jsonb_array_elements(projects) p WHERE p->>'directory' <> $1), '[]')
 		|| jsonb_build_array(jsonb_build_object('directory', $1::text, 'name', 'app', 'kind', 'git', 'originUrl', 'https://github.com/' || $2::text))
 		WHERE name = 'seed-host'`, dir, slug)
-	f.exec(`INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) VALUES ($1, $2, lower($3)) ON CONFLICT DO NOTHING`, f.accountID, f.workflow, slug)
+	f.allowWork(f.workflow, slug)
+}
+
+// allowWork lists workflow's runs on the GitHub repository slug as work that may use a burst devbox.
+func (f *fixture) allowWork(workflow, slug string) {
+	f.t.Helper()
+	if _, err := settings.Add(f.t.Context(), f.d.Owner, f.accountID, settings.DevboxWork{WorkflowID: workflow, Repository: strings.ToLower(slug)}, "", t0); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // queueForBox inserts a run queued on seed-host since at that a burst devbox may take.

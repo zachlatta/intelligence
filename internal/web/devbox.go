@@ -332,7 +332,7 @@ func (a *app) devboxEnd(v viewer) http.HandlerFunc {
 	}
 }
 
-// devboxQuoteDefaultsSave saves the account's quote defaults (devbox_quote_defaults): each set
+// devboxQuoteDefaultsSave saves the account's quote defaults (settings.DevboxQuoteDefaults): each set
 // field replaces the server's default for its later proposals; an empty body clears them. It
 // answers with the propose form's defaults as they now are.
 func (a *app) devboxQuoteDefaultsSave(v viewer) http.HandlerFunc {

@@ -13,7 +13,7 @@ import (
 // A burst devbox has none of the account's logins: no PDW, no vault agent, nothing the account's
 // own computers were signed in to by hand. At most it reads PDW, through this server
 // (internal/pdwtokens), which placement does not count on. So the system puts a run on one only when its workflow
-// and repository are recorded as working without them (devbox_allowed_work), and never a scheduled
+// and repository are recorded as working without them (settings.DevboxWork), and never a scheduled
 // one. The rule itself is the SQL function devbox_allows, which every placement path asks (through
 // eligibleHosts, newRunHost and offDevbox here, and in internal/devbox's detector), so a run no one
 // recorded stays on its own host. A person can still pick a box by name, once warned.

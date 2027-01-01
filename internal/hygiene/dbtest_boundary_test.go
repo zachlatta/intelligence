@@ -42,6 +42,7 @@ var allowedDBTestPackages = map[string]bool{
 	"internal/schedule":          true,
 	"internal/scheduler":         true,
 	"internal/secretbroker":      true,
+	"internal/settings":          true,
 	"internal/subbroker":         true,
 	"internal/timing":            true,
 	"internal/voicememo":         true,

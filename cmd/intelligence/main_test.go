@@ -849,6 +849,13 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	if _, err := serverConfig(env(full)); err == nil {
 		t.Fatal("DEVBOXES_MAX_ACTIVE_BOXES=0 should fail")
 	}
+	full["DEVBOXES_MAX_ACTIVE_BOXES"] = "2"
+	for _, no := range []string{"inf", "NaN"} { // neither can be saved as JSON
+		full["DEVBOXES_MONTHLY_BUDGET_USD"] = no
+		if _, err := serverConfig(env(full)); err == nil || !strings.Contains(err.Error(), "DEVBOXES_MONTHLY_BUDGET_USD") {
+			t.Errorf("DEVBOXES_MONTHLY_BUDGET_USD=%s: %v, want it refused", no, err)
+		}
+	}
 }
 
 // Every Linux host syncs its broker leases into RAM: a devbox into /run/devbox-secrets, any other

@@ -1,5 +1,5 @@
 // "Work allowed on devboxes" in the Devboxes section of /hosts: which workflow and repository the
-// system may put on a burst devbox (devbox_allowed_work). The server renders the list; a change goes
+// system may put on a burst devbox (settings, scope devbox_work). The server renders the list; a change goes
 // through /api/devbox/allowed-work and reloads the page.
 
 import { allowDevboxWork, disallowDevboxWork } from "../api/devboxes";

@@ -486,7 +486,8 @@ func TestAnAccountCannotChangeItsOwnRole(t *testing.T) {
 // devbox_budget_alerts) introduced for ephemeral burst hosts, devbox_credential_leases (and its
 // constraints and indexes): an ephemeral burst host's lease of broker credentials, and
 // devbox_images: the root filesystem image those hosts install, devbox_allowed_work: the work
-// known to run on them without the account's logins, and devbox_spend_limit*: what they may cost.
+// known to run on them without the account's logins, and devbox_spend_limit*: what they may cost. In settings
+// it is the name of two scopes.
 func TestTheSchemaSaysHostNotBox(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -501,10 +502,10 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
 			WHERE connamespace = 'public'::regnamespace AND conname ~ 'box'
 			  AND conname !~ '^devbox_(proposals|instances|instance_events|budget_alerts|credential_leases|images|quote_defaults|allowed_work|spend_limits|spend_limit_changes|spend_limit_server)_'
 		UNION ALL SELECT 'policy ' || polname || ': ' || pg_get_expr(polqual, polrelid) FROM pg_policy
-			WHERE polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box'
+			WHERE (polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box') AND polrelid <> 'settings'::regclass
 		UNION ALL SELECT 'comment ' || d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid
 			WHERE c.relnamespace = 'public'::regnamespace AND d.description ~ 'box'
-			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')`)
+			  AND c.relname NOT IN ('settings', 'ephemeral_host_device_ids', 'devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')`)
 	if err != nil {
 		t.Fatal(err)
 	}

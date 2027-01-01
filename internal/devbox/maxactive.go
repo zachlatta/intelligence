@@ -8,12 +8,12 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 const (
-	// MaxMaxActive is the most boxes at once an owner may save: more is no one's intent. The
-	// devbox_spend_limits table refuses more too.
-	MaxMaxActive = 50
+	// MaxMaxActive is the most boxes at once an owner may save: more is no one's intent.
+	MaxMaxActive = settings.MaxActiveDevboxes
 	// LargeRaiseActive is when raising the count is asked about once more, beside LargeRaiseFactor:
 	// by this many boxes.
 	LargeRaiseActive = 5
@@ -82,10 +82,7 @@ func (r *Reconciler) SaveMaxActive(ctx context.Context, accountID int64, by stri
 			return &LargeActiveRaiseError{From: from, To: to}
 		}
 		now := r.now()
-		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limits (account_id, max_active, updated_at, updated_by)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (account_id) DO UPDATE SET max_active = $2, updated_at = $3, updated_by = $4`,
-			accountID, n, now, by); err != nil {
+		if err := settings.PutField(ctx, tx, accountID, l.saved(), "max_active", by, now); err != nil {
 			return err
 		}
 		action := "spending_limit.update"

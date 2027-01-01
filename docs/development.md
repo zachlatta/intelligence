@@ -297,7 +297,8 @@ queries again; without any, the big packages take twice as long), verifies a
 schema/trigger/function/index/role fingerprint, and clears touched tables with
 `DELETE` + `setval` on each slot's own reset connection, where `session_replication_role = replica`
 skips the FK cascade triggers (dropping and recreating any slot whose DDL, role, or seeded rows
-changed). Nothing in a reset is DDL, so the reset connection keeps its cached plans. Before it
+changed; a row that a test adds to a seeded table, such as `settings`, is cleared like any other).
+Nothing in a reset is DDL, so the reset connection keeps its cached plans. Before it
 makes a database, `dbtest` drops what other migration versions no longer use: each slot no process
 holds (under the slot's own lock, so nobody claims it meanwhile), and a version's template and roles
 once none of its slots is held. So the warm container never fills up with what other runs left.

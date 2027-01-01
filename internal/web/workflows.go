@@ -25,6 +25,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/settings"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -2053,7 +2054,7 @@ func readFollowUpModels(ctx context.Context, p *pgxpool.Pool, host string) ([]fo
 	rows, err := p.Query(ctx, `SELECT DISTINCT ON (p.provider, p.id) p.provider, p.id, coalesce(nullif(p.label, ''), p.id)
 		FROM provider_models p
 		WHERE p.host = $1
-		  AND NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = p.provider AND NOT ps.enabled)
+		  AND NOT EXISTS (`+settings.ProvidersOffSQL+` AND key = p.provider)
 		ORDER BY p.provider, p.id, p.position`, host)
 	if err != nil {
 		return nil, err

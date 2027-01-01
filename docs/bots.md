@@ -1139,7 +1139,7 @@ turn settling asks for the next as soon as it is due:
   "Done" (other approvals it checks itself). These shared rules are no
   longer than they were before replies had details (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
   Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
-  their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
+  their phone or browser last reported when they sent a bot a message (`settings`, scope `owner`). When the home
   zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests, and an example shows how to write both
   to the owner (a message for someone else gives only the time where they or the place are; commands, schedules and files keep their format). With no
   zone known, neither is given. Both are in the turn, not in the rules that `prompt_rules_hash` covers, and
@@ -2506,7 +2506,7 @@ decision as summed up) and how many more turns bots may start in it.
   database default stays `false` for older servers. Existing bots keep their setting through
   updates, archiving, restoration and undo. With it off, even the owner cannot wake the bot in a
   topic. Its prompt omits Channels and its Channels routes return 403.
-- *Pause bot wakes* applies to the whole account (`bot_comms_settings.bot_comms_paused`, on
+- *Pause bot wakes* applies to the whole account (`settings`, scope `channels`, key `bot_wakes`, on
   initially and when there is no row). While paused, a bot's post is saved and wakes nobody.
   The owner can still wake bots that allow it. Only the signed-in owner can change either
   switch. Agent tokens and proposals that specify `commsWakesEnabled` on create or update

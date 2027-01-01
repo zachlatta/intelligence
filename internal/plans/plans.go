@@ -26,6 +26,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/settings"
 	"github.com/zachlatta/intelligence/internal/usage"
 )
 
@@ -41,10 +42,10 @@ func (e *DisabledProviderError) Error() string {
 	return fmt.Sprintf("provider %s is disabled", e.Provider)
 }
 
-// DisabledProviders reads deployment plan policy from provider_plan_settings; installed CLIs do
+// DisabledProviders reads deployment plan policy (settings.Provider); installed CLIs do
 // not imply paid subscriptions.
 func DisabledProviders(ctx context.Context, q Querier) ([]string, error) {
-	rows, err := q.Query(ctx, `SELECT provider FROM provider_plan_settings WHERE NOT enabled ORDER BY provider`)
+	rows, err := q.Query(ctx, settings.ProvidersOffSQL+` ORDER BY key`)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +147,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 	var v View
 	rows, err := q.Query(ctx, `SELECT a.provider, a.account, a.label, a.plan, coalesce(a.slot, 0), a.last_seen
 		FROM usage_accounts a
-		WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = a.provider AND NOT ps.enabled)`)
+		WHERE NOT EXISTS (`+settings.ProvidersOffSQL+` AND key = a.provider)`)
 	if err != nil {
 		return v, err
 	}
@@ -200,7 +201,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 	rows, err = q.Query(ctx, `SELECT provider, account, host, host_online, active, switchable, coalesce(slot, 0), auth_source,
 		ok, stale, status, error, note, observed_at, received_at, login_expires_at, incident_reason, incident_message, coalesce(incident_id::text, '')
 		FROM plan_host_auth
-		WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = plan_host_auth.provider AND NOT ps.enabled)
+		WHERE NOT EXISTS (`+settings.ProvidersOffSQL+` AND key = plan_host_auth.provider)
 		ORDER BY provider, account, active DESC, host`)
 	if err != nil {
 		return v, err
@@ -249,7 +250,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 
 	rows, err = q.Query(ctx, `SELECT host || ': ' || provider || ': ' || error FROM usage_sources
 		WHERE account = '' AND NOT ok AND received_at > now() - interval '`+recent+`'
-		AND NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = usage_sources.provider AND NOT ps.enabled)
+		AND NOT EXISTS (`+settings.ProvidersOffSQL+` AND key = usage_sources.provider)
 		ORDER BY host, provider`)
 	if err != nil {
 		return v, err

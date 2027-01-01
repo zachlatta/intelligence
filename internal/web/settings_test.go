@@ -257,7 +257,7 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 	unchanged := func(who string) {
 		t.Helper()
 		var n int
-		if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM devbox_spend_limits) + (SELECT count(*) FROM devbox_spend_limit_history)`).Scan(&n); err != nil || n != 0 {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM settings WHERE scope = 'devbox' AND key = 'limits') + (SELECT count(*) FROM devbox_spend_limit_history)`).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("%s changed a spend limit: %d rows, %v", who, n, err)
 		}
 	}
@@ -308,15 +308,14 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 	}
 
 	// SQL, the way MCP, bots and hosts read everything, reads the limits and writes nothing.
-	const read = `SELECT s.monthly_usd, s.box_usd, l.monthly_usd, s.max_active, l.max_active FROM devbox_spend_limit_server s LEFT JOIN devbox_spend_limits l ON true`
+	const read = `SELECT s.value->'monthly_usd', s.value->'box_usd', l.value->'monthly_usd', s.value->'max_active', l.value->'max_active'
+		FROM settings s LEFT JOIN settings l ON l.scope = 'devbox' AND l.key = 'limits' WHERE s.scope = 'devbox' AND s.key = 'server_limits'`
 	writes := []string{
-		`UPDATE devbox_spend_limits SET monthly_usd = 500`,
-		`INSERT INTO devbox_spend_limits (account_id, monthly_usd) SELECT id, 500 FROM accounts`,
-		`WITH w AS (INSERT INTO devbox_spend_limits (account_id, monthly_usd) SELECT id, 500 FROM accounts RETURNING 1) SELECT * FROM w`,
-		`UPDATE devbox_spend_limit_server SET monthly_usd = 500`,
-		`UPDATE devbox_spend_limits SET max_active = 9`,
-		`INSERT INTO devbox_spend_limits (account_id, max_active) SELECT id, 9 FROM accounts`,
-		`UPDATE devbox_spend_limit_server SET max_active = 9`,
+		`UPDATE settings SET value = value || '{"monthly_usd": 500}' WHERE scope = 'devbox'`,
+		`UPDATE settings SET value = value || '{"max_active": 9}' WHERE key = 'server_limits'`,
+		`DELETE FROM settings`,
+		`INSERT INTO settings (account_id, scope, key, value) SELECT id, 'devbox', 'limits', '{"monthly_usd": 500}' FROM accounts`,
+		`WITH w AS (INSERT INTO settings (account_id, scope, key, value) SELECT id, 'devbox', 'limits', '{"monthly_usd": 500}' FROM accounts RETURNING 1) SELECT * FROM w`,
 	}
 	for _, who := range []string{"host key", "SQL token"} {
 		header := map[string]string{"Authorization": "Bearer " + bearers[who]}
@@ -356,7 +355,7 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 	if l := limitsNow(t, h, rec); l.SavedMonthlyUSD != nil || l.SavedMaxActive != nil {
 		t.Errorf("bob's limit reached this account: %+v", l)
 	}
-	if code, sr := sqlPost(t, h, q(`SELECT account_id FROM devbox_spend_limits UNION ALL SELECT account_id FROM devbox_spend_limit_history`)); code != http.StatusOK || sr.RowCount != 0 {
+	if code, sr := sqlPost(t, h, q(`SELECT account_id FROM settings WHERE scope = 'devbox' AND key = 'limits' UNION ALL SELECT account_id FROM devbox_spend_limit_history`)); code != http.StatusOK || sr.RowCount != 0 {
 		t.Errorf("this account reads bob's limits: %d %+v", code, sr.Rows)
 	}
 

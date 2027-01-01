@@ -118,7 +118,7 @@ func TestTheOwnersZoneIsTheirLastMessages(t *testing.T) {
 			t.Errorf("%s prompt lacks the owner's time:\n%s", part, prompt)
 		}
 	}
-	if f.scalar(`SELECT count(*) FROM owner_time_zones`) != 2 {
+	if f.scalar(`SELECT count(*) FROM settings WHERE scope = 'owner' AND key = 'time_zone'`) != 2 {
 		t.Error("an account keeps more than its last zone")
 	}
 }

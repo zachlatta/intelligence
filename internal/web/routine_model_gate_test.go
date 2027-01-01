@@ -173,7 +173,7 @@ func TestSettingsTokens(t *testing.T) {
 		"another provider":          {planTok, plan("claude", false), false},
 		"a routine with a selected": {scopedBotToken(t, h, ts.acct.ID, "workflows", "", "approve"), routine("scout", r.ID, map[string]any{"every": "5h"}), false},
 	} {
-		if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO provider_plan_settings VALUES ('antigravity', false) ON CONFLICT (provider) DO UPDATE SET enabled = false`); err != nil {
+		if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO settings (scope, key, value) VALUES ('provider', 'antigravity', '{"enabled": false}') ON CONFLICT (account_id, scope, key) DO UPDATE SET value = excluded.value`); err != nil {
 			t.Fatal(err)
 		}
 		before := ts.oneText(t, `SELECT count(*) FROM workflow_proposals`)

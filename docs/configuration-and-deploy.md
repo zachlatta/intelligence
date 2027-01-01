@@ -517,7 +517,7 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   just so, to the server with its own host key, and a permanent host with `HOST_RUNNER=on` collects them for its
   own PDW uploader (`INTELLIGENCE_SECRETS_KEY` seals them on the way; `deploy/devbox/README.md`,
   Session relay). Every box of an account also presents
-  one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,
+  one synthetic device to each provider (`settings`, scope `devbox`, key `device_ids`: Claude's `machineID` and `userID`,
   Codex's and agy's `installation_id`, written into the box before its first boot), not a new
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a

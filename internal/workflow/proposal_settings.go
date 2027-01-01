@@ -12,6 +12,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 // Proposals for model groups (model_group_*) and for the plan of a provider (plan_update). A model group's
@@ -34,7 +35,7 @@ type ProposedMember struct {
 	Enabled       *bool      `json:"enabled,omitempty"`
 }
 
-// PlanSetting is whether agents may be started with a provider (provider_plan_settings).
+// PlanSetting is whether agents may be started with a provider (settings.Provider).
 type PlanSetting struct {
 	Provider string `json:"provider"`
 	Enabled  *bool  `json:"enabled"`
@@ -274,11 +275,12 @@ func (e *Engine) settingsFreshTx(ctx context.Context, tx pgx.Tx, account int64, 
 
 // planTx is whether provider's plan is on. One change to plans at a time: the setting may have no row to lock.
 func planTx(ctx context.Context, tx pgx.Tx, provider string) (on bool, err error) {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('provider_plan_settings'))`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('settings/provider'))`); err != nil {
 		return false, err
 	}
-	err = tx.QueryRow(ctx, `SELECT coalesce((SELECT enabled FROM provider_plan_settings WHERE provider = $1), true)`, provider).Scan(&on)
-	return on, err
+	plan := settings.Provider{Name: provider, Enabled: true}
+	_, err = settings.Get(ctx, tx, settings.Server, &plan)
+	return plan.Enabled, err
 }
 
 // checkPlanAccountTx refuses any account but the server's first. A plan's setting is the whole server's, and
@@ -297,12 +299,12 @@ func checkPlanAccountTx(ctx context.Context, tx pgx.Tx, account int64) error {
 // knownProviderTx is provider, when a host of account's reports it or it has a setting.
 func knownProviderTx(ctx context.Context, tx pgx.Tx, account int64, provider string) (string, error) {
 	var known bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM provider_plan_settings WHERE provider = $1)
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM settings WHERE account_id IS NULL AND scope = 'provider' AND key = $1)
 		OR EXISTS (SELECT 1 FROM provider_models m JOIN host_keys k ON k.host = m.host WHERE m.provider = $1 AND k.account_id = $2)`, provider, account).Scan(&known); err != nil {
 		return "", err
 	}
 	if !known {
-		return "", bad("unknown provider %q: name one that a host of yours reports (provider_models) or that has a setting (provider_plan_settings)", provider)
+		return "", bad("unknown provider %q: name one that a host of yours reports (provider_models) or that has a setting (settings, scope provider)", provider)
 	}
 	return provider, nil
 }
@@ -334,7 +336,7 @@ func (e *Engine) savePlanTx(ctx context.Context, tx pgx.Tx, account int64, p pla
 	if err := checkPlanAccountTx(ctx, tx, account); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO provider_plan_settings (provider, enabled) VALUES ($1, $2) ON CONFLICT (provider) DO UPDATE SET enabled = excluded.enabled`, p.Provider, p.Enabled); err != nil {
+	if err := settings.Put(ctx, tx, settings.Server, settings.Provider{Name: p.Provider, Enabled: p.Enabled}, "", e.Now()); err != nil {
 		return err
 	}
 	if !p.Enabled { // what waits for a host starts nothing, and hosts pause the schedules they have

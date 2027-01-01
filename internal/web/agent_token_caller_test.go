@@ -52,7 +52,7 @@ func callerState(t *testing.T, d dbtest.DB) string {
 		(SELECT string_agg(concat_ws(',', slug, name, role, deleted_at), ';' ORDER BY id) FROM bots),
 		(SELECT string_agg(concat_ws(',', id, name, status, every_seconds), ';' ORDER BY id) FROM bot_routines),
 		(SELECT string_agg(concat_ws(',', id, name, revision, deleted_at), ';' ORDER BY id) FROM model_groups),
-		(SELECT string_agg(concat_ws(',', provider, enabled), ';' ORDER BY provider) FROM provider_plan_settings),
+		(SELECT string_agg(concat_ws(',', account_id, scope, key, value), ';' ORDER BY account_id, scope, key) FROM settings),
 		(SELECT string_agg(concat_ws(',', id, use_count, last_used_at, revoked_at), ';' ORDER BY id) FROM agent_approval_tokens))`)
 }
 

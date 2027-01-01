@@ -317,7 +317,7 @@ var (
 // "burst workstation"), not a new machine per box: the same Claude machineID and userID
 // (~/.claude.json), Codex installation_id and Antigravity installation_id, in each box's overlay
 // before its first boot, so no CLI makes its own. They are made once per account, kept in
-// ephemeral_host_device_ids, and differ from any other host's (they are random) and other accounts'.
+// settings, and differ from any other host's (they are random) and other accounts'.
 func TestProvisionedRobotBoxesShareOneDeviceIdentity(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
@@ -387,12 +387,12 @@ func TestProvisionedRobotBoxesShareOneDeviceIdentity(t *testing.T) {
 
 	// the account reads its own (read-only SQL), and no other account's
 	var n int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM ephemeral_host_device_ids WHERE account_id = $1 AND claude_machine_id = $2`,
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM settings WHERE account_id = $1 AND scope = 'devbox' AND key = 'device_ids' AND value->>'claude_machine_id' = $2`,
 		f.accountID, ids.ClaudeMachineID).Scan(&n); err != nil || n != 1 {
-		t.Errorf("ephemeral_host_device_ids rows %d, %v", n, err)
+		t.Errorf("device_ids rows %d, %v", n, err)
 	}
 	reader := dbtest.Reader(t, f.d, "seed-host")
-	if err := reader.QueryRow(ctx, `SELECT count(*) FROM ephemeral_host_device_ids`).Scan(&n); err != nil || n != 1 {
+	if err := reader.QueryRow(ctx, `SELECT count(*) FROM settings WHERE scope = 'devbox' AND key = 'device_ids'`).Scan(&n); err != nil || n != 1 {
 		t.Errorf("the account's reader sees %d rows, %v; want its own 1", n, err)
 	}
 }

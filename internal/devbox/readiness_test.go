@@ -212,7 +212,7 @@ func TestDetectorDefaultReposFromQueuedRunsAndApprovalOverride(t *testing.T) {
 		f.accountID, wfID, now.Add(-15*time.Minute))
 
 	f.allowOnBoxes("/home/someone/dev/org/service", "org/service")
-	f.exec(`UPDATE devbox_allowed_work SET workflow_id = $1`, wfID)
+	f.allowWork(wfID, "org/service")
 	props, err := det.Detect(ctx)
 	if err != nil || len(props) != 1 {
 		t.Fatalf("Detect = %v, %v; want 1 proposal", len(props), err)
@@ -282,8 +282,9 @@ func TestDetectorDefaultReposResolvesGitHubOriginWhenLocalFolderOwnerDiffers(t *
 		       ($1, $2, 'run', 'pending', 'mcp', 'primary-1', '/home/someone/dev/org-e/fallback-repo', 'Task 3', 'Work on fallback-repo', $5, $4)`,
 		f.accountID, wfID, now.Add(-5*time.Minute), now.Add(30*time.Minute), now.Add(-4*time.Minute))
 
-	f.exec(`INSERT INTO devbox_allowed_work (account_id, workflow_id, repository)
-		VALUES ($1, $2, 'org-b/my-repo'), ($1, $2, 'org-d/other-repo'), ($1, $2, 'org-e/fallback-repo')`, f.accountID, wfID)
+	for _, slug := range []string{"org-b/my-repo", "org-d/other-repo", "org-e/fallback-repo"} {
+		f.allowWork(wfID, slug)
+	}
 	props, err := det.Detect(ctx)
 	if err != nil || len(props) != 1 {
 		t.Fatalf("Detect = %d proposals, err=%v; want 1", len(props), err)

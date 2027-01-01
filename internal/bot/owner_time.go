@@ -2,15 +2,16 @@ package bot
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 // The owner's time zone is the one their phone or browser last reported with a message
-// (owner_time_zones). A turn gives the time there, so that a bot gives them times in it.
+// (settings.OwnerTimeZone). A turn gives the time there, so that a bot gives them times in it.
 
 // loadZone is the IANA zone name, or nil when there is none by that name. "Local" is the server's
 // own, which says nothing of the owner.
@@ -31,22 +32,16 @@ func reportZone(ctx context.Context, tx pgx.Tx, account int64, name string, now 
 	if loadZone(name) == nil {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO owner_time_zones (account_id, time_zone, reported_at) VALUES ($1, $2, $3)
-		ON CONFLICT (account_id) DO UPDATE SET time_zone = EXCLUDED.time_zone, reported_at = EXCLUDED.reported_at`, account, name, now)
-	return err
+	return settings.Put(ctx, tx, account, settings.OwnerTimeZone{TimeZone: name}, "", now)
 }
 
 // ownerZone is the zone the account's owner last reported, or nil when none is known.
 func ownerZone(ctx context.Context, q querier, account int64) (*time.Location, error) {
-	var name string
-	err := q.QueryRow(ctx, `SELECT time_zone FROM owner_time_zones WHERE account_id = $1`, account).Scan(&name)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	var zone settings.OwnerTimeZone
+	if _, err := settings.Get(ctx, q, account, &zone); err != nil {
 		return nil, err
 	}
-	return loadZone(name), nil
+	return loadZone(zone.TimeZone), nil
 }
 
 // timeNote tells a turn the time where the owner is and, when the home zone's clock differs, the

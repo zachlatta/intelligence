@@ -244,7 +244,7 @@ JSON) is applied at once, or refused (403) with nothing filed.
 `modelGroupId` is the group's id or token, `baseRevision` an optional guard, and `members` the whole list in order
 (each `enabled` unless it says false). A proposal is refused for whatever the Model groups editor would refuse,
 when it is filed and again when it is approved, and goes stale when the group's `revision` changes. `plan_update`
-turns agents of a provider on or off (`provider_plan_settings`). That is a setting of the whole server, so only the
+turns agents of a provider on or off (`settings`, scope `provider`). That is a setting of the whole server, so only the
 account that was made first on it can propose or approve one. Turned off, commands that wait for a host and would
 start or resume an agent of that provider fail (`provider <name> is disabled`), also one queued at that moment, which
 is checked again as it would be delivered; hosts pause the schedules they keep for it; and what already runs goes on.
@@ -1880,7 +1880,7 @@ reported provider catalog (`provider_models`) has the orchestrator's provider an
 the provider's models when the plan names none) and, while a matched project is not chosen, the
 project finder's; and its daemon has not refused that provider (`host_provider_refusals`). A host
 that has not reported its catalog yet (a fresh devbox, before its daemon lists its providers) has
-none of them. A provider the deployment disables (`provider_plan_settings`) is not waited for: the
+none of them. A provider the deployment disables (`settings`, scope `provider`) is not waited for: the
 start refuses it and fails the run. An agent on a model group needs a host where the group has an
 eligible model (Model groups, below). Host auto passes such a host over; a run on a named one waits
 there with a queue reason that names the host and the missing provider (or says the host has not
@@ -1915,7 +1915,7 @@ queue for a run on host auto or one nobody named a host for, `replace` after a l
 **Burst devboxes and logins.** A burst devbox (`hosts.ephemeral`) has no PDW login, vault agent or
 other login of the account's; at most it reads PDW through this server (Subscription broker, PDW
 access), which placement does not count on. So the system puts a run on one only when its workflow is listed in
-`devbox_allowed_work` for the GitHub repository of every directory it works in, matched by the origin
+`settings` (scope `devbox_work`) for the GitHub repository of every directory it works in, matched by the origin
 the account's hosts report. A scheduled run never qualifies, nor does one that retries or continues a
 scheduled run, or one whose project is not chosen yet; whatever is not listed waits for its own
 host. The first entry is Factory Task on Intelligence's own repository. The owner changes the list
