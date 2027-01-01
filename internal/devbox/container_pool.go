@@ -14,7 +14,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
-	"github.com/zachlatta/intelligence/internal/repolimit"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -41,9 +40,9 @@ type poolPressure struct {
 }
 
 // waitingContainerRuns returns unplaced V2 container runs in run_placements (host IS NULL) for
-// accountID that a CPU burst devbox can serve: no host affinity pin, no GPU requirement, not
-// waiting on a model group quota, and not held by repository limits.
-func (d *Detector) waitingContainerRuns(ctx context.Context, q queryRunner, accountID int64, now time.Time) ([]containerCandidate, error) {
+// accountID that a CPU burst devbox can serve: no host affinity pin, no GPU requirement, and not
+// waiting on a model group quota.
+func (d *Detector) waitingContainerRuns(ctx context.Context, q queryRunner, accountID int64) ([]containerCandidate, error) {
 	rows, err := q.Query(ctx, `SELECT p.run_id::text, p.pool, p.req_cpus, (p.req_mem + p.services_mem)::bigint, p.queued_at
 		FROM run_placements p
 		JOIN workflow_runs r ON r.id = p.run_id
@@ -59,21 +58,10 @@ func (d *Detector) waitingContainerRuns(ctx context.Context, q queryRunner, acco
 	if err != nil {
 		return nil, err
 	}
-	all, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (containerCandidate, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (containerCandidate, error) {
 		var c containerCandidate
 		return c, row.Scan(&c.ID, &c.Pool, &c.CPUs, &c.MemBytes, &c.QueuedAt)
 	})
-	if err != nil {
-		return nil, err
-	}
-	if d.RepositoryLimit {
-		held, err := repolimit.Held(ctx, q, now)
-		if err != nil {
-			return nil, err
-		}
-		all = slices.DeleteFunc(all, func(c containerCandidate) bool { _, ok := held[c.ID]; return ok })
-	}
-	return all, nil
 }
 
 // checkContainerPoolPressure checks whether any V2 container pool of accountID has sustained
@@ -93,7 +81,7 @@ func (d *Detector) checkContainerPoolPressure(ctx context.Context, q queryRunner
 	if err != nil {
 		return poolPressure{}, false, err
 	}
-	waiting, err := d.waitingContainerRuns(ctx, q, accountID, now)
+	waiting, err := d.waitingContainerRuns(ctx, q, accountID)
 	if err != nil || len(waiting) == 0 {
 		return poolPressure{}, false, err
 	}

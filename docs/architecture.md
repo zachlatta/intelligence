@@ -647,9 +647,8 @@ The hierarchy is hosts > workspaces > agents:
   which the test command reads: Test capacity).
 - Room on a host (The run queue): `admission_checks` (what the static and the dynamic check each say
   of a run, and what they read).
-- Open runs per repository (The run queue): `repository_limit_holds` (each new run that its
-  repository's limit held, or with the switch off would have held: from when, until when and why) and
-  the view `repository_open_runs` (each repository's open runs, landings and limit now).
+- Nothing uses `repository_limit_holds` and the view `repository_open_runs`: a repository's open runs have no
+  limit.
 - Landings (V1 and V2): `repo_land_requests` (each change handed to the merge queue, with its `handover`
   and `train_id`; each V2 run's ask to the land service; and each push that a V1 run makes itself, from when it is
   told to push. `direct_why` is why one did not go through the queue: Workflows, Where a landing goes). It

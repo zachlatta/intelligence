@@ -102,8 +102,7 @@ func TestARepositorysOpenRunsAgainstWhatItLands(t *testing.T) {
 	want("a slow repository still takes four", "/w/other", "6 0 0 4 t")
 }
 
-// The queue counts a repository's open runs under a host's lock, and every start of an agent's run asks:
-// it must not read every run's events.
+// Counting the open runs does not read every run's events.
 func TestOpenRunsAreCountedByIndex(t *testing.T) {
 	t.Parallel()
 	f := newFlight(t)

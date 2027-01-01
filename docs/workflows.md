@@ -4793,51 +4793,6 @@ its runs in tier 6, back in line by age, for background work such as an audit.
   more room is passed over, and the scheduled runs go on. `workflow_run_queue` shows the order without
   the turn.
 
-**Open runs per repository.** A repository lands its runs one at a time. With more open on it than it
-lands, each one that lands makes the others rebase and test again. So a new run that an agent launches
-waits while its repository has as many open runs as it lands in a day (`internal/repolimit`). **For now
-it only records**: `WORKFLOW_QUEUE_REPOSITORY_LIMIT=on` makes runs wait, for every host, when the
-server starts. While it is off, the default, every run starts as before.
-
-- **The limit** is the runs that landed on the repository in the last three days, a day, rounded up,
-  and at least 4. Runs that another run landed for them count. A repository on which none has landed in
-  14 days has no limit. Each repository is counted alone, by its origin, whichever hosts its checkouts
-  are on. Only runs of workflows with a land step (id `land`, or `land-...`) count, on both sides.
-- **Open** is a run that began and has neither landed nor ended. A run that waits for another run
-  (approved and held for it at its sign-off, or `status --waiting-on <run id>`) takes no place, so runs
-  that wait cannot fill the limit against the run they wait for. A run that nothing has touched for
-  three days takes none either. One that waits for a person does.
-- **Only the start of new work waits.** What began goes on: answered, signed, landing or tried again.
-  With the queue's order above, what is closest to landing so still goes first.
-- **Never held:** a run the owner started, or whose proposal they approved themselves; one started by
-  hand or of immediate priority; one whose blocked dependency they overrode (**Start anyway**); a
-  scheduled one; one that a live run waits for; and one that carries a
-  release train, a rollback or a fix of something broken live. Such a run says so in its brief, on a
-  line of its own: `Carries: release train`, `Carries: rollback` or `Carries: live fix`. Its title or
-  summary saying so in words does too (`workflow_run_carries`).
-- **Why it waits** is its queue reason: “example-org/app already has 9 open runs still to land, and
-  takes 8 at a time because it landed 23 in the last 3 days: this new run waits until enough of them
-  land or end”. It holds no one behind it, no other host takes it, and no burst devbox is rented for
-  it. **Start now** starts it. A V1 run whose finder is still to choose the repository waits once it has.
-  Two hosts that start runs at the same moment may each start one, so a repository may briefly have one
-  more than its limit.
-- **V2 runs** whose repository is known when they are launched wait in their pool in the same way. One
-  whose finder chooses it has begun by then, in its container: it is neither held nor recorded, and
-  counts as open from its choice on.
-
-`repository_open_runs` shows each repository now: its open runs, how many landed, its limit and whether
-it is `full`. `repository_limit_holds` has a row for each time a run was held (`enforced`), or with the
-switch off would have been: from when (`held_at`, when it started instead) until when (`released_at`),
-and why. A run that would still be waiting is not counted as open, for it would not have begun; as the
-record cannot know when a run that started too early would have ended, its waits are estimates.
-
-```sql
-SELECT h.repository, coalesce(nullif(r.task_summary, ''), r.title) AS run, h.open_runs, h.run_limit, h.held_at,
-       round(extract(epoch FROM coalesce(h.released_at, now()) - h.held_at) / 60) AS minutes, h.release_reason
-FROM repository_limit_holds h JOIN workflow_runs r ON r.id = h.run_id
-WHERE NOT h.enforced AND h.held_at > now() - interval '3 days' ORDER BY h.held_at;
-```
-
 **Room by what the host reports.** The limits above guess twice: a run whose workflow has no CPU
 history is charged a fixed 10% CPU and 0.15 load, and a host that takes too many runs is given a cap by
 hand. The **dynamic check** (`internal/workflow/dynamic.go`) reads the host instead. **For now it only

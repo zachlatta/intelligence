@@ -37,7 +37,6 @@ var allowedDBTestPackages = map[string]bool{
 	"internal/lead":              true,
 	"internal/pdwtokens":         true,
 	"internal/plans":             true,
-	"internal/repolimit":         true,
 	"internal/runcreds":          true,
 	"internal/runtimeimage":      true,
 	"internal/schedule":          true,

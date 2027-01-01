@@ -30,7 +30,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
-	"github.com/zachlatta/intelligence/internal/repolimit"
 )
 
 // Defaults for a request that leaves a number out, and for the scheduler's settings.
@@ -169,9 +168,6 @@ type Scheduler struct {
 	// pool transaction. Its notifications run only after the transaction commits.
 	QueueFailure func(context.Context, pgx.Tx, string, string) (afterCommit func(), err error)
 	Logf         func(format string, args ...any)
-	// RepositoryLimit makes new runs that agents launch wait while their repository has as many open
-	// runs as it lands in a day. Off, which of them would have waited is only recorded (repolimit).
-	RepositoryLimit bool
 }
 
 func (s *Scheduler) now() time.Time {
@@ -657,7 +653,6 @@ func decide(ctx context.Context, tx pgx.Tx, at time.Time, account int64, sub sub
 // waiting is a run waiting in its pool for a host.
 type waiting struct {
 	id, title, workflow, lostHost, reason string
-	repo                                  string // its clone URL ("" while its finder is to choose one)
 	rescheduled                           bool
 	req                                   Request
 }
@@ -705,7 +700,7 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 	now := s.now()
 	rows, err := tx.Query(ctx, `SELECT p.run_id::text, r.title, r.workflow_id::text, p.affinity, p.req_cpus, p.req_mem, p.services_mem, p.req_disk,
 			p.gpus, p.gpu_min_vram, p.gpu_model, p.labels, p.arch, p.oci_runtime, p.lost_host,
-			p.lost_host <> '' AND p.placed_at IS NOT NULL AND p.placed_at <= p.queued_at, p.queue_reason, r.repo
+			p.lost_host <> '' AND p.placed_at IS NOT NULL AND p.placed_at <= p.queued_at, p.queue_reason
 		FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
 		WHERE p.account_id = $1 AND p.pool = $2 AND p.host IS NULL AND r.status = 'queued' AND r.runtime = 'container'
 		ORDER BY r.started_by_hand DESC, (r.priority = 'immediate') DESC, (p.lost_host <> '') DESC,
@@ -718,7 +713,7 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 		var w waiting
 		var labels []byte
 		err := row.Scan(&w.id, &w.title, &w.workflow, &w.req.Host, &w.req.CPUs, &w.req.Mem, &w.req.services, &w.req.Disk, &w.req.GPUs,
-			&w.req.GPUMinVRAM, &w.req.GPUModel, &labels, &w.req.Arch, &w.req.OCIRuntime, &w.lostHost, &w.rescheduled, &w.reason, &w.repo)
+			&w.req.GPUMinVRAM, &w.req.GPUModel, &labels, &w.req.Arch, &w.req.OCIRuntime, &w.lostHost, &w.rescheduled, &w.reason)
 		if err == nil {
 			err = json.Unmarshal(labels, &w.req.Labels)
 		}
@@ -768,19 +763,6 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 			}
 			continue
 		}
-		hold, err := s.repositoryHold(ctx, tx, run, now)
-		if err != nil {
-			return launchErrs, err
-		}
-		if hold != "" {
-			if hold == run.reason {
-				continue
-			}
-			if err := s.wait(ctx, tx, now, account, run, pool, hold, nil, w); err != nil {
-				return launchErrs, err
-			}
-			continue
-		}
 		sticky, err := lastHost(ctx, tx, run.workflow)
 		if err != nil {
 			return launchErrs, err
@@ -803,14 +785,7 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 		}
 		p := Placement{RunID: run.id, AccountID: account, Title: run.title, Pool: pool, Host: best.name, CPUs: run.req.CPUs,
 			Mem: run.req.Mem, Disk: run.req.Disk, GPUs: gpus, LostHost: lost}
-		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
-			if !s.RepositoryLimit && run.repo != "" { // in the savepoint: a run whose launch fails did not start
-				if err := repolimit.Record(ctx, sp, run.id, "", run.repo, now); err != nil {
-					s.logf("scheduler: recording the repository limit for run %s: %v", run.id, err)
-				}
-			}
-			return s.place(ctx, sp, now, p, cands, w)
-		})
+		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { return s.place(ctx, sp, now, p, cands, w) })
 		var lerr *launchError
 		switch {
 		case errors.As(err, &lerr):
@@ -838,19 +813,6 @@ func (s *Scheduler) wait(ctx context.Context, tx pgx.Tx, now time.Time, account 
 		return err
 	}
 	return decide(ctx, tx, now, account, run.subject(), pool, "queued", "", reason, cands, w)
-}
-
-// repositoryHold is why run waits for its repository, or "": only the switch makes it wait. Each run
-// placed is open for the next one asked.
-func (s *Scheduler) repositoryHold(ctx context.Context, tx pgx.Tx, run waiting, now time.Time) (string, error) {
-	if !s.RepositoryLimit {
-		return "", nil
-	}
-	h, err := repolimit.At(ctx, tx, run.id, "", run.repo, now)
-	if err != nil || h == nil {
-		return "", err
-	}
-	return h.Reason(), nil
 }
 
 type launchError struct {

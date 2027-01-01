@@ -64,7 +64,6 @@ var (
 	reviewDigest             = webtest.SSHReviewDigest
 	runBunTest               = webtest.RunBunTest
 	runField                 = webtest.RunField
-	runScheduleNowAPI        = webtest.RunScheduleNowAPI
 	sameOriginFetch          = webtest.SameOriginFetch
 	scheduleStatus           = webtest.ScheduleStatus
 	scheduleWorkflow         = webtest.ScheduleWorkflow

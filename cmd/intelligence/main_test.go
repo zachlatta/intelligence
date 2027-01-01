@@ -447,20 +447,6 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 			t.Errorf("heavy start checks %q: limits = %+v, %v; want only the checks set, to %v", v, c.QueueLimits, err, want)
 		}
 	}
-	if workflow.DefaultLimits().RepositoryLimit {
-		t.Error("the limit on a repository's open runs is on by default, want it only recorded")
-	}
-	for v, want := range map[string]bool{"": false, "0": false, "off": false, "1": true, "on": true} {
-		one := map[string]string{"WORKFLOW_QUEUE_REPOSITORY_LIMIT": v}
-		for k, v := range base {
-			one[k] = v
-		}
-		wantLimits := workflow.DefaultLimits()
-		wantLimits.RepositoryLimit = want
-		if c, err := serverConfig(env(one)); err != nil || c.QueueLimits != wantLimits {
-			t.Errorf("repository limit %q: limits = %+v, %v; want only it set, to %v", v, c.QueueLimits, err, want)
-		}
-	}
 	if workflow.DefaultLimits().DynamicAdmission {
 		t.Error("the dynamic check decides by default, want it only recorded")
 	}
@@ -475,7 +461,7 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 			t.Errorf("dynamic admission %q: limits = %+v, %v; want only it set, to %v", v, c.QueueLimits, err, want)
 		}
 	}
-	for k, v := range map[string]string{"WORKFLOW_QUEUE_DYNAMIC_ADMISSION": "maybe", "WORKFLOW_QUEUE_REPOSITORY_LIMIT": "maybe", "WORKFLOW_QUEUE_CPU_PCT": "lots", "WORKFLOW_QUEUE_MEM_PEAKS": "1.5", "WORKFLOW_QUEUE_MEM_PEAK_PCT": "-1",
+	for k, v := range map[string]string{"WORKFLOW_QUEUE_DYNAMIC_ADMISSION": "maybe", "WORKFLOW_QUEUE_CPU_PCT": "lots", "WORKFLOW_QUEUE_MEM_PEAKS": "1.5", "WORKFLOW_QUEUE_MEM_PEAK_PCT": "-1",
 		"WORKFLOW_QUEUE_MIN_DISK_FREE": "10", "WORKFLOW_QUEUE_REPLACE_AFTER": "soon", "WORKFLOW_QUEUE_HEAVY_START_CHECKS": "maybe"} {
 		bad := map[string]string{k: v}
 		for k, v := range base {

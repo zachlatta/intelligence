@@ -13,14 +13,6 @@ import (
 // Where a run nobody named a machine for waits when none has room: on its workflow's own only when that
 // has the run's repository, whatever else keeps it from starting there now, else on the first that does.
 
-// otherOnly is newPlacementFleet, whose host-c alone has /w/other, with the queue's limits set by set.
-func otherOnly(t *testing.T, set func(*workflow.Limits)) *placementFleet {
-	t.Helper()
-	limits := workflow.DefaultLimits()
-	set(&limits)
-	return newPlacementFleet(t, func(c *Config) { c.QueueLimits = &limits })
-}
-
 // startIn asks for a run of wf in repo, naming no machine.
 func (f *placementFleet) startIn(t *testing.T, wf, repo string) (code int, body string) {
 	t.Helper()
@@ -52,38 +44,14 @@ func (f *placementFleet) waitsIn(t *testing.T, wf, repo, host string) (run strin
 	return run
 }
 
-func TestARunHeldForItsRepositoryWaitsOnAMachineWithIt(t *testing.T) {
-	t.Parallel()
-	f := otherOnly(t, func(l *workflow.Limits) { l.RepositoryLimit = true })
-	idle := busy{5, 0.2}
-	f.loads(t, idle, idle, idle)
-	wf := f.matched(t, "host-a")
-	// /w/other takes four open runs, and has four
-	ownerExec(t, f.d, `WITH made AS (
-			INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, repo, project_selected, orchestrator_id, workspace_id, created_at, updated_at, finished_at)
-			SELECT account_id, id, version, 'host-c', 'Other work', 'Other work', CASE n WHEN 0 THEN 'succeeded' ELSE 'running' END, '/w/other', true, 'orch-' || n, 'w-' || n, $2, $2, CASE n WHEN 0 THEN $2::timestamptz END
-			FROM workflows, generate_series(0, 4) n WHERE id = $1 RETURNING id, account_id, status)
-		INSERT INTO workflow_run_events (run_id, account_id, at, kind, text) SELECT id, account_id, $2, 'landed', '' FROM made WHERE status = 'succeeded'`, wf, f.clock.Now())
-	_, token := issueAgentToken(t, f.h, keyOf(t, f.h, "host-a"), `{"scope":"workflow","scopeValue":"`+wf+`","actions":["launch"]}`)
-	rec := call(t, anon(f.h), http.MethodPost, "/api/agent-token/workflows/"+wf+"/runs", `{"input":"Fix it","repo":"/w/other"}`, launchJSON(token, "launch-key-000001"))
-	var out struct {
-		RunID string `json:"runId"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusCreated {
-		t.Fatalf("launch = %d %s, want it queued on host-c", rec.Code, rec.Body)
-	}
-	f.on(t, out.RunID, "host-c", true)
-	if why := fmt.Sprint(runField(t, f.h, out.RunID, "queue_reason")); !strings.Contains(why, "/w/other already has 4 open runs still to land") {
-		t.Errorf("queue_reason = %q, want the repository's limit", why)
-	}
-}
-
 func TestARunWaitsForAFullMachineWithItsRepository(t *testing.T) {
 	t.Parallel()
 	for check, dynamic := range map[string]bool{"static": false, "dynamic": true} {
 		t.Run(check, func(t *testing.T) {
 			t.Parallel()
-			f := otherOnly(t, func(l *workflow.Limits) { l.DynamicAdmission = dynamic })
+			limits := workflow.DefaultLimits()
+			limits.DynamicAdmission = dynamic
+			f := newPlacementFleet(t, func(c *Config) { c.QueueLimits = &limits }) // host-c alone has /w/other
 			idle := busy{5, 0.2}
 			f.loads(t, idle, idle, full)
 			run := f.waitsIn(t, f.matched(t, "host-a"), "/w/other", "host-c")

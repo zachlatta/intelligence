@@ -90,12 +90,20 @@ const ProposalEmailRule = `When this run files a run proposal for Zach to approv
 
 type proposalKey struct{}
 
+type launchTokenKey struct{}
+
 type retryOfKey struct{}
 
 // withProposal marks ctx as approving run proposal id, so the run it starts is linked to it
 // (linkOriginTx) before its orchestrator's prompt is written in the same transaction.
 func withProposal(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, proposalKey{}, id)
+}
+
+// withLaunchToken marks ctx as launching a run with agent token id, so the run is linked to it
+// (linkOriginTx).
+func withLaunchToken(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, launchTokenKey{}, id)
 }
 
 // withRetryOf marks ctx as retrying failed run id, so the retry is linked to it (linkOriginTx)
@@ -115,8 +123,8 @@ func linkOriginTx(ctx context.Context, tx pgx.Tx, r run) error {
 			return err
 		}
 	}
-	if token := agentLaunchFrom(ctx).token; token != "" {
-		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET agent_token_id = $2 WHERE id = $1", r.ID, token); err != nil {
+	if id, _ := ctx.Value(launchTokenKey{}).(string); id != "" {
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET agent_token_id = $2 WHERE id = $1", r.ID, id); err != nil {
 			return err
 		}
 	}

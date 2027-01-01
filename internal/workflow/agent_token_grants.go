@@ -371,7 +371,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if err != nil {
 			return err
 		}
-		runID, err := e.startRunWithDepsAndSecretsTx(withAgentLaunch(withOwnerBot(ctx, ownerBotID, ownerBotSlug), cur.ID, input), tx, cur.Account, workflowID, input, "", repo, time.Time{}, deps, nil)
+		runID, err := e.startRunWithDepsAndSecretsTx(withLaunchToken(withOwnerBot(ctx, ownerBotID, ownerBotSlug), cur.ID), tx, cur.Account, workflowID, input, "", repo, time.Time{}, deps, nil)
 		if err != nil {
 			return err
 		}
