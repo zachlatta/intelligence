@@ -72,7 +72,8 @@ additional commands separately, including when the base advances after review.
 `make test-affected` uses the same diff as `make test-host`. Preview it with
 `go run ./cmd/testgate -list-affected`. Standard output lists packages and standard error
 explains each decision. A failed comparison, empty diff, unowned input, missing package
-or empty plan stops the command. For a clean checkout, supply the intended range with
+or empty plan stops the command. A removed package is no missing one when nothing imports it and
+no file but a document names its directory. For a clean checkout, supply the intended range with
 `INTELLIGENCE_LAND_RANGE=<base>..<head>` and run on the head tree.
 
 - Go files and assets select their owning package and production importers recursively.
