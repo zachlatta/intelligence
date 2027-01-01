@@ -164,10 +164,10 @@ func TestV2ContainerStartRetrySucceedsOnSecondAttempt(t *testing.T) {
 	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'error'`, run); n != 0 {
 		t.Fatalf("error event count = %d, want 0", n)
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id = $1`, run); n != 0 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id = $1`, run); n != 0 {
 		t.Fatalf("failure alert count = %d, want 0", n)
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM notification_events WHERE conversation_id = $1 AND kind = 'workflow_failed'`, "workflow-"+run); n != 0 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE conversation = $1 AND kind = 'workflow_failed'`, "workflow-"+run); n != 0 {
 		t.Fatalf("workflow_failed notification count = %d, want 0", n)
 	}
 }
@@ -217,10 +217,10 @@ func TestV2ContainerStartRetryFailsOnSecondFailure(t *testing.T) {
 	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'start_retry'`, run); n != 1 {
 		t.Fatalf("start_retry event count = %d, want 1", n)
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id = $1`, run); n != 1 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id = $1`, run); n != 1 {
 		t.Fatalf("failure alert count = %d, want 1", n)
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM notification_events WHERE conversation_id = $1 AND kind = 'workflow_failed'`, "workflow-"+run); n != 1 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE conversation = $1 AND kind = 'workflow_failed'`, "workflow-"+run); n != 1 {
 		t.Fatalf("workflow_failed notification count = %d, want 1", n)
 	}
 }
@@ -272,10 +272,10 @@ func TestV2ContainerStartNonTransientFailsImmediately(t *testing.T) {
 	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'start_retry'`, run); n != 0 {
 		t.Fatalf("start_retry event count = %d, want 0", n)
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id = $1`, run); n != 1 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id = $1`, run); n != 1 {
 		t.Fatalf("failure alert count = %d, want 1", n)
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM notification_events WHERE conversation_id = $1 AND kind = 'workflow_failed'`, "workflow-"+run); n != 1 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE conversation = $1 AND kind = 'workflow_failed'`, "workflow-"+run); n != 1 {
 		t.Fatalf("workflow_failed notification count = %d, want 1", n)
 	}
 }

@@ -169,7 +169,7 @@ func DecideSignoff(t *testing.T, h http.Handler, run, action string, form url.Va
 
 func SignoffAttempts(t *testing.T, h http.Handler, run string) map[string]int {
 	t.Helper()
-	rows, err := serverOf(t, h).DB.Owner.Query(t.Context(), `SELECT action || ':' || outcome FROM signoff_inline_attempts WHERE run_id = $1 ORDER BY id`, run)
+	rows, err := serverOf(t, h).DB.Owner.Query(t.Context(), `SELECT (data->>'decision') || ':' || (data->>'outcome') FROM audit WHERE action = 'request.password_try' AND run_id = $1 ORDER BY id`, run)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -43,8 +43,4 @@ func TestRecordSchedulesKeepsWhatTheHostLastListed(t *testing.T) {
 			t.Errorf("%s: error %q, as wanted %v, %d active", step.name, reason, same, active)
 		}
 	}
-	var old int
-	if err := r.p.QueryRow(ctx, `SELECT (SELECT count(*) FROM schedules) + (SELECT count(*) FROM schedule_runs)`).Scan(&old); err != nil || old != 0 {
-		t.Errorf("%d rows written to the tables that the next release drops: %v", old, err)
-	}
 }

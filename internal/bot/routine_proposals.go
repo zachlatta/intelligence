@@ -432,15 +432,19 @@ func recordOwnRoutineTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, b
 }
 
 // recordRoutine is recordDirect for a change to routine id of b, which was before: what (op) as its own proposal, so it
-// is shown and undone as any.
+// is shown and undone as any. What changed nothing leaves only the use of the token.
 func (s *Store) recordRoutine(ctx context.Context, tx pgx.Tx, account int64, actor Actor, actions []string, what string, b Bot, id string, before []byte) error {
 	if actor.TokenID == "" {
 		return nil
 	}
 	was, after, summary, changed, err := routineRecordTx(ctx, tx, b, what, id, before)
-	if err != nil || !changed {
+	if err != nil {
 		return err
 	}
+	if !changed {
+		return s.recordUse(ctx, tx, account, actor, what, b.ID)
+	}
 	return workflow.RecordDirectWriteTx(ctx, tx, s.now(), workflow.DirectWrite{Account: account, TokenID: actor.TokenID, AgentID: actor.AgentID,
-		Grant: heldGrant(actions, what), Operation: what, Summary: summary, BotID: b.ID, Before: was, Proposed: after, After: after})
+		Grant: heldGrant(actions, what), Operation: what, Summary: summary, BotID: b.ID, Before: was, Proposed: after, After: after,
+		Use: s.tokenUse(account, actor, what, b.ID)})
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -85,9 +86,10 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 		recent, h.Fixture.Account.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, secret_name) VALUES ($1, 'fetch', 'vault/BROKER_TOKEN'), ($1, 'fetch', '')`,
-		h.Fixture.Account.ID); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"vault/BROKER_TOKEN", ""} {
+		if err := audit.RecordSecret(ctx, d.Owner, audit.SecretEvent{Account: h.Fixture.Account.ID, Kind: "fetch", Name: name}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	b := openStream(t, h, "host-1")

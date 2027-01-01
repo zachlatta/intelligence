@@ -52,13 +52,14 @@ one for a wrong table the names most like it: correct the query from it.
 | Prefilled suggestions and drafted ask replies, and which still wait on the human | `workflow_prefills` (filter `active`; `source` is `mcp`) |
 | Synced transcript metadata and full entries | `transcripts`, `transcript_entries` |
 | Commands and their results | `commands` |
-| Schedules that a host's own Paseo daemon has (recurring work runs as workflow schedules) | `hosts.engine_schedules` (`id`, `name`, `status`, `provider`, `next_run_at` of each) |
+| Schedules that a host's own Paseo daemon has (recurring work runs as workflow schedules) | `hosts.engine_schedules` (a JSON array: id, name, status, provider and next_run_at of each) |
 | Workflow schedules, their firings, V2 end requests, and which wait for approval | `workflow_schedules`, `workflow_schedule_status`, `workflow_schedule_firings`, `workflow_schedule_end_requests` |
 | Whether each workflow schedule slot of the last 30 days ran on time, and why not | `workflow_schedule_slots` (`outcome`, `cause`, `reason`), `workflow_schedule_periods` |
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_minutes`, `usage_current`, `workspace_diffs` (`files`, a JSON array) |
 | What a succeeded V2 run costs by workflow, provider, model and agent role, last 7 days, and which pair costs over twice the others | `succeeded_run_costs` (`outlier`; NULL: nothing to compare with) |
 | Where ended runs' tokens and cost went (succeeded, canceled, failed) | `run_llm_usage` joined to `workflow_runs`; query below |
-| Released features (What's New), newest first by `published_at`, and which this account has not seen | `whats_new`, `whats_new_unseen` |
+| What the owner was told: bot replies and alerts, asks, failures, hosts, limits (`stream_id` is set on what devices got) | `notices` |
+| Released features (What's New), newest first by `created_at`, and which this account has not seen (`read_at IS NULL`) | `notices` where `kind = 'release_note'` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
 | Weekly cards closed without owner action, by Monday UTC week of closure | `needs_you_weekly` (zero if absent), `needs_you_history` for individual outcomes |
 | What waits on the owner now, in one list: asks, proposals, permissions, runs, unanswered messages | `needs_you` (`NOT older` for the last 7 days) |
@@ -66,8 +67,9 @@ one for a wrong table the names most like it: correct the query from it.
 | A bot's own files and their history (siloed per bot) | `bot_files` (filter `bot_id`; full-text: `to_tsvector('english', path \|\| ' ' \|\| content) @@ websearch_to_tsquery('english', ...)`), `bot_file_revisions`; files a turn could not save, and those near the size limit: `bot_unsaved_files` |
 | Bot threads, messages and turns | `bot_threads`, `bot_messages` (order by id), `bot_turns` (status, outcome, host) |
 | Bot routines and their firings | `bot_routine_status`, `bot_routines`, `bot_routine_firings` |
-| What agents did to bots with agent approval tokens | `agent_approval_token_uses` (`bot_id`, actions `bot_*`) |
-| Audit trail across the account: who did what, when, from which session/device/IP, and what was deleted | `audit_log` (unified view over `audit_events` and all domain event trails), `audit_events` |
+| What agents did, or were refused, with agent approval tokens and bot sessions | `audit` where `action = 'grant.use'`: `permission` (`launch`, `approve`, `bot_*`), `result`, `data->>'refusal'`, `grant_id` (the token), `agent_id`, `turn_id`, and what it touched: `run_id`, `bot_id`, `request_id` (a proposal) |
+| What became of a proposal, and who did it | `audit` where `action LIKE 'request.%'` and `request_id` is the proposal (`data->>'decision'`, `data->>'actor'`) |
+| Audit trail across the account: who did what, when, from which session/device/IP, and what was deleted | `audit_log` (unified view over `audit` and the trails that are tables of their own), `audit` |
 
 Host and agent IDs form a composite key: join on both, never agent ID alone. Run `step`
 is a zero-based index into the saved `workflow_versions.definition` JSON's `steps` array.
@@ -372,7 +374,7 @@ WHERE object_type IN ('host', 'host_key', 'broker_lease_host') AND object_id = '
 ORDER BY created_at DESC LIMIT 50
 ```
 
-See everything one actor did between two timestamps across `audit_events` and all domain trails:
+See everything one actor did between two timestamps across `audit` and all domain trails:
 
 ```sql
 SELECT created_at, source, action, object_type, object_id, result, device, summary

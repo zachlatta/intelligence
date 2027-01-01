@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 // decide has turn decide on request id as its bot's agent does.
@@ -453,7 +455,7 @@ func TestRequestOpenedSilentEnd(t *testing.T) {
 func TestRequestOpenedWithAGoalThatWaits(t *testing.T) {
 	t.Parallel()
 	f := newGivenGoal(t)
-	f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id=$1`, f.waits)
+	dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action='grant.use' AND run_id=$1`, f.waits)
 	f.waitsForHours(5)
 	id := int64(f.count(`SELECT asked_message_id FROM bot_goals WHERE id=$1`, f.work.ID))
 	f.opensAgain(id, "scout")

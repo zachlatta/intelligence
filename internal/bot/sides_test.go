@@ -422,13 +422,13 @@ func TestBackgroundWorkReachesTheOwnerAsAPostWithAReason(t *testing.T) {
 	if u.Post != PostPosted {
 		t.Fatalf("urgent = %+v", u)
 	}
-	if c := f.count(`SELECT count(*) FROM notification_events e JOIN bot_owner_posts p ON p.message_id = e.message_id WHERE p.id = $1 AND e.id = $2`, n.PostID, n.EventID); c != 1 {
+	if c := f.count(`SELECT count(*) FROM notices e JOIN bot_owner_posts p ON p.message_id = e.message_id WHERE p.id = $1 AND e.id = $2`, n.PostID, n.EventID); c != 1 {
 		t.Error("the notice does not know its post")
 	}
 	var reason, url string
 	var msg, asked int64
 	var about []int64
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT p.reason, p.message_id, p.asked_message_id, p.about_message_ids, e.url FROM bot_owner_posts p, notification_events e WHERE p.id = $1 AND e.id = $2`,
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT p.reason, p.message_id, p.asked_message_id, p.about_message_ids, e.url FROM bot_owner_posts p, notices e WHERE p.id = $1 AND e.id = $2`,
 		n.PostID, n.EventID).Scan(&reason, &msg, &asked, &about, &url); err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +562,7 @@ func TestAGoalsQuestionIsAnsweredInTheMainChat(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE goal_id = $1 AND status = 'withdrawn'`, g.ID); n != 1 {
 		t.Error("the question of a goal that is over is still open")
 	}
-	if n := f.count(`SELECT count(DISTINCT e.card_post_id) FROM notification_events e JOIN bot_owner_posts p ON p.id=e.card_post_id WHERE p.goal_id=$1 AND e.card_closed_at IS NOT NULL`, g.ID); n != 3 {
+	if n := f.count(`SELECT count(DISTINCT e.card_post_id) FROM notices e JOIN bot_owner_posts p ON p.id=e.card_post_id WHERE p.goal_id=$1 AND e.cleared_at IS NOT NULL`, g.ID); n != 3 {
 		t.Errorf("closed %d round notices, want 3", n)
 	}
 }
@@ -593,7 +593,7 @@ func TestCardNoticeGoal(t *testing.T) {
 			if f.count(owners) != before {
 				t.Fatal("manufactured an owner reply")
 			}
-			if n := f.count(`SELECT count(*) FROM notification_events WHERE card_post_id=$1 AND card_closed_at IS NULL`, post); (n == 1) != (how == "joined") {
+			if n := f.count(`SELECT count(*) FROM notices WHERE card_post_id=$1 AND cleared_at IS NULL`, post); (n == 1) != (how == "joined") {
 				t.Fatalf("%d open alerts", n)
 			}
 			if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE id=$1 AND status='posted'`, post); (n == 1) != (how == "joined") {
@@ -762,7 +762,7 @@ func TestTheEndOfAGoalComesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.says(m.TurnID, "Scout does it.")
-	events := f.count(`SELECT count(*) FROM notification_events WHERE conversation_id = 'bot-' || $1`, b.ID)
+	events := f.count(`SELECT count(*) FROM notices WHERE conversation = 'bot-' || $1`, b.ID)
 	finish(b, *res.Goal, "Eight boxes, labelled.")
 	id := f.queued(a.BackgroundThreadID)
 	f.pass()
@@ -776,7 +776,7 @@ func TestTheEndOfAGoalComesBack(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1`, b.ID); n != 0 {
 		t.Errorf("%d posts by B", n)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE conversation_id = 'bot-' || $1`, b.ID); n != events {
+	if n := f.count(`SELECT count(*) FROM notices WHERE conversation = 'bot-' || $1`, b.ID); n != events {
 		t.Error("B told the owner as well")
 	}
 
@@ -816,8 +816,8 @@ func TestTheEndOfARunComesBack(t *testing.T) {
 	f.exec(`INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at) VALUES ($1, '00000000-0000-4000-8000-0000000000aa', 1, '{"steps":[]}', now())`, f.ann)
 	f.exec(`INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
 		VALUES ('00000000-0000-4000-8000-0000000000bb', $1, '00000000-0000-4000-8000-0000000000aa', 1, 'host-1', 'Fix the page', 'x', 0, 'running', now(), now())`, f.ann)
-	f.exec(`INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, at, allowed, bot_turn_id)
-		VALUES ($1, $2, '00000000-0000-4000-8000-0000000000bb', 'launch', $3, true, $4)`, tok, f.ann, f.clock.Now(), m.TurnID)
+	f.exec(`INSERT INTO audit (grant_id, account_id, run_id, action, permission, at, actor_kind, turn_id)
+		VALUES ($1, $2, '00000000-0000-4000-8000-0000000000bb', 'grant.use', 'launch', $3, 'bot_turn', $4)`, tok, f.ann, f.clock.Now(), m.TurnID)
 	f.pass()
 	f.wantChat("background", b.BackgroundThreadID)
 	f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $1`, f.clock.Now())
@@ -996,7 +996,7 @@ func TestTheOwnerIsToldOnceThatTheBackgroundIsStuck(t *testing.T) {
 	stuck := func() int {
 		f.pass()
 		f.pass()
-		return f.count(`SELECT count(*) FROM notification_events WHERE title LIKE '%background work is stuck%'`)
+		return f.count(`SELECT count(*) FROM notices WHERE title LIKE '%background work is stuck%'`)
 	}
 	f.clock.Add(50 * time.Minute)
 	if n := stuck(); n != 0 {
@@ -1385,14 +1385,14 @@ func TestAPausedGoalReachesWhoeverAskedForIt(t *testing.T) {
 
 	f.post1("scout", owner, NewMessage{Text: "/goal Wax the floor"})
 	own := f.goal(b, f.count1(`SELECT id::text FROM bot_goals WHERE title = 'Wax the floor'`), GoalActive)
-	events := f.count(`SELECT count(*) FROM notification_events WHERE conversation_id = 'bot-' || $1`, b.ID)
+	events := f.count(`SELECT count(*) FROM notices WHERE conversation = 'bot-' || $1`, b.ID)
 	stall(b, own)
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts p JOIN bot_messages m ON m.id = p.message_id WHERE p.bot_id = $1 AND p.title = 'Paused: Wax the floor' AND m.thread_id = $2 AND m.body LIKE '%Half of the boxes%'`, b.ID, b.DefaultThreadID); n != 1 {
 		t.Errorf("%d posts on the owner's paused goal", n)
 	}
 	f.clock.Add(time.Hour)
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE conversation_id = 'bot-' || $1`, b.ID); n != events+1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE conversation = 'bot-' || $1`, b.ID); n != events+1 {
 		t.Errorf("told %d times", n-events)
 	}
 	// stopped by the bot itself, in the background

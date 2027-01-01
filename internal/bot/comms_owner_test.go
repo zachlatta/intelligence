@@ -42,7 +42,7 @@ func (f *engineFixture) wantOwed(when, want string) {
 // told is the notices sent but for those of ordinary replies: "title -> url".
 func (f *engineFixture) told() string {
 	f.t.Helper()
-	return f.count1(`SELECT coalesce(string_agg(title || ' -> ' || url, '; ' ORDER BY id), '') FROM notification_events WHERE kind <> 'bot_reply'`)
+	return f.count1(`SELECT coalesce(string_agg(title || ' -> ' || url, '; ' ORDER BY id), '') FROM notices WHERE kind <> 'bot_reply'`)
 }
 
 // A topic's question is one row of Needs you and one notice: of its post in the main chat with OwnerMain on, of the

@@ -153,9 +153,9 @@ func TestPrune(t *testing.T) {
 	}
 	// Each account's rows are recorded as its own, and those of no account apart.
 	var own, none int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(max((deleted_counts->>'page_loads')::int) FILTER (WHERE account_id = $1), 0),
-			coalesce(max((deleted_counts->>'http_requests')::int) FILTER (WHERE account_id IS NULL), 0)
-		FROM audit_events WHERE action = 'server_cleanup.prune_request_timings'`, acct).Scan(&own, &none); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(max((data->'deleted_counts'->>'page_loads')::int) FILTER (WHERE account_id = $1), 0),
+			coalesce(max((data->'deleted_counts'->>'http_requests')::int) FILTER (WHERE account_id IS NULL), 0)
+		FROM audit WHERE action = 'server_cleanup.prune_request_timings'`, acct).Scan(&own, &none); err != nil {
 		t.Fatal(err)
 	}
 	if own != 1 || none != 1 {

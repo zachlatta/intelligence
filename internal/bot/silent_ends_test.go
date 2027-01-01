@@ -76,7 +76,7 @@ func (f *askedFixture) want(when string, posts, woken int) {
 			f.t.Errorf("posted: %s", got)
 		}
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE kind <> 'bot_reply'`); n != posts {
+	if n := f.count(`SELECT count(*) FROM notices WHERE kind <> 'bot_reply'`); n != posts {
 		f.t.Errorf("%s: %d notices, want %d", when, n, posts)
 	}
 	if n := f.count(`SELECT count(*) FROM bot_messages WHERE asked_message_id = $1 AND untold AND thread_id = $2`, f.asked.ID, f.chief.BackgroundThreadID); n != woken {

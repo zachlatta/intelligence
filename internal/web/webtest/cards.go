@@ -359,7 +359,7 @@ func (s *WaitingCards) CheckGroupUndo(t *testing.T, ids [2]string) {
 			t.Errorf("member %d: %q, want %q", i, got, want)
 		}
 	}
-	if s.SQL(t, `SELECT count(*)::text FROM workflow_proposal_events WHERE proposal_id=ANY($1) AND kind IN ('approved','undone') AND caller->>'via'='bots_chat' AND caller->>'session_id' IS NOT NULL`, ids[:]) != "3" {
+	if s.SQL(t, `SELECT count(*)::text FROM audit WHERE request_id=ANY($1) AND (data->>'decision'='approved' OR action='request.undone') AND client->>'via'='bots_chat' AND client->>'session_id' IS NOT NULL`, ids[:]) != "3" {
 		t.Fatal("expected both approvals and one undo from Bots chat")
 	}
 }

@@ -224,13 +224,6 @@ func (g *verdictRig) next() string {
 	return g.must(g.orch, "next", "--summary", "done")
 }
 
-func (g *verdictRig) setting(enforced bool) {
-	g.t.Helper()
-	if rec := call(g.t, g.h, http.MethodPut, "/api/gate-reviews", fmt.Sprintf(`{"enforced":%t}`, enforced), sameOriginFetch); rec.Code != http.StatusOK {
-		g.t.Fatalf("PUT /api/gate-reviews = %d %s", rec.Code, rec.Body)
-	}
-}
-
 var pass, fail = []string{"review", "pass", "--summary", "does what was asked"}, []string{"review", "fail", "--summary", "the page is blank"}
 
 func forGate(args []string, more ...string) []string { return append(slices.Clone(args), more...) }
@@ -922,45 +915,6 @@ func TestARetriedReviewIsOneVerdict(t *testing.T) {
 	}
 	if n := g.count(`SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'back'`); n != 1 {
 		t.Errorf("%d back events, want 1", n)
-	}
-}
-
-func TestTheOwnerTurnsGateVerdictsOffAndOn(t *testing.T) {
-	t.Parallel()
-	g := newVerdictRig(t)
-	g.built()
-	key := map[string]string{"Authorization": "Bearer " + keyOf(t, g.h, "host-1"), "Sec-Fetch-Site": "same-origin"}
-	if rec := call(t, g.h, http.MethodPut, "/api/gate-reviews", `{"enforced":false}`, key); rec.Code != http.StatusForbidden {
-		t.Errorf("a host's key turned it off: %d", rec.Code)
-	}
-	if rec := call(t, g.h, http.MethodPut, "/api/gate-reviews", `{}`, sameOriginFetch); rec.Code != http.StatusBadRequest {
-		t.Errorf("an empty setting = %d", rec.Code)
-	}
-	if page := get(t, g.h, "/settings", nil).Body.String(); !strings.Contains(page, `data-gate-reviews="off"`) {
-		t.Error("/settings does not offer to turn it off")
-	}
-	g.refused(g.orch, []string{"next", "--summary", "x"}, "no verdict is recorded")
-	g.setting(false)
-	if page := get(t, g.h, "/settings", nil).Body.String(); !strings.Contains(page, `data-gate-reviews="on"`) {
-		t.Error("/settings does not offer to turn it on")
-	}
-	g.next() // from the next move on, also for a run under way
-	g.at("fit")
-	if n := g.count(`SELECT count(*) FROM gate_passes WHERE run_id = $1 AND unchecked LIKE 'the setting%'`); n != 1 {
-		t.Errorf("%d unchecked passes, want 1", n)
-	}
-	g.setting(true)
-	g.refused(g.orch, []string{"next", "--summary", "x"}, "no verdict is recorded for gate fit")
-	if n := countRows(t, g.d, `SELECT count(*) FROM audit_events WHERE action = 'gate_reviews.update' AND actor_kind = 'browser'`); n != 2 {
-		t.Errorf("%d audit records, want 2", n)
-	}
-
-	// A run created while it is off is never held to it.
-	g.setting(false)
-	id := startRun(t, g.h, g.wf, "Another change")
-	g.setting(true)
-	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_runs WHERE id = $1 AND NOT gate_reviews`, id); n != 1 {
-		t.Error("a run created while the setting was off is held to it")
 	}
 }
 

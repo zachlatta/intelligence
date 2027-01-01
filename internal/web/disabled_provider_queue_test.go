@@ -20,7 +20,7 @@ func TestOrchestratorGetsSubscriptionPolicyOnce(t *testing.T) {
 		t.Run(map[bool]string{true: "disabled", false: "all_enabled"}[disabled], func(t *testing.T) {
 			h, d := dbServer(t)
 			if !disabled {
-				if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=true`); err != nil {
+				if _, err := d.Owner.Exec(t.Context(), `UPDATE settings SET value='{"enabled":true}' WHERE scope='provider'`); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -61,7 +61,7 @@ func TestDisabledOrchestratorCannotStrandProjectFinder(t *testing.T) {
 				if provider == "antigravity" {
 					def.Orchestrator.Thinking = ""
 				}
-				if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=$2 WHERE provider=$1`, provider, alreadyRunning); err != nil {
+				if _, err := d.Owner.Exec(t.Context(), `UPDATE settings SET value=jsonb_build_object('enabled',$2::boolean) WHERE scope='provider' AND key=$1`, provider, alreadyRunning); err != nil {
 					t.Fatal(err)
 				}
 				run := startRun(t, h, createWorkflow(t, h, def), "Match a project")
@@ -71,7 +71,7 @@ func TestDisabledOrchestratorCannotStrandProjectFinder(t *testing.T) {
 					if ack.Error != "" {
 						t.Fatal(ack.Error)
 					}
-					if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=false WHERE provider=$1`, provider); err != nil {
+					if _, err := d.Owner.Exec(t.Context(), `UPDATE settings SET value='{"enabled":false}' WHERE scope='provider' AND key=$1`, provider); err != nil {
 						t.Fatal(err)
 					}
 					code, msg := move(t, h, keyOf(t, h, "host-1"), run, map[string]string{"move": "project", "directory": "none"})
@@ -158,7 +158,7 @@ func TestDisabledProviderDoesNotBlockHostQueue(t *testing.T) {
 						}
 					}
 					wf := createWorkflow(t, h, def)
-					if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=$2 WHERE provider=$1`, provider, retry); err != nil {
+					if _, err := d.Owner.Exec(t.Context(), `UPDATE settings SET value=jsonb_build_object('enabled',$2::boolean) WHERE scope='provider' AND key=$1`, provider, retry); err != nil {
 						t.Fatal(err)
 					}
 					if !retry {
@@ -172,7 +172,7 @@ func TestDisabledProviderDoesNotBlockHostQueue(t *testing.T) {
 						if ack.Error != "" {
 							t.Fatal(ack.Error)
 						}
-						if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=false WHERE provider=$1`, provider); err != nil {
+						if _, err := d.Owner.Exec(t.Context(), `UPDATE settings SET value='{"enabled":false}' WHERE scope='provider' AND key=$1`, provider); err != nil {
 							t.Fatal(err)
 						}
 					}

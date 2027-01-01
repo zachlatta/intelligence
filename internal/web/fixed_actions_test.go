@@ -258,10 +258,10 @@ func TestFixedActionRefusesStaleAndUnauthorizedInput(t *testing.T) {
 	if runs, writes := f.counts(); runs != 0 || writes != 0 {
 		t.Fatalf("%d runs, %d provider actions after refusals", runs, writes)
 	}
-	if got := f.scalar(`SELECT count(*)::text FROM agent_approval_token_uses WHERE NOT allowed AND bot_turn_id = $1`, f.turn); got == "0" {
+	if got := f.scalar(`SELECT count(*)::text FROM audit WHERE action = 'grant.use' AND result = 'refused' AND turn_id = $1`, f.turn); got == "0" {
 		t.Error("refusals are not recorded")
 	}
-	if got := f.scalar(`SELECT count(*)::text FROM agent_approval_token_uses WHERE refusal LIKE '%ghp_aaaa%'`); got != "0" {
+	if got := f.scalar(`SELECT count(*)::text FROM audit WHERE action = 'grant.use' AND data->>'refusal' LIKE '%ghp_aaaa%'`); got != "0" {
 		t.Error("a refusal holds the secret")
 	}
 
@@ -517,6 +517,25 @@ func TestFixedActionsOffKeepsReceiptsAndWatches(t *testing.T) {
 		t.Errorf("the run that has it = %d %+v", code, a)
 	}
 	f.launch("--input", "An ordinary job")
+}
+
+// With V1 off no new CI retry starts, as it needs a host's own login: the refusal says who can do it. One that
+// has started is followed to its end.
+func TestV1OffStartsNoFixedAction(t *testing.T) {
+	t.Parallel()
+	f := newFixedLab(t)
+	sent := f.started(ciRequest)
+	f.engine().HostRuntimeOff = true
+	f.settle(sent)
+	if f.action(sent, "outcome") != "succeeded" || f.writes != 1 {
+		t.Errorf("outcome %s, %d provider actions", f.action(sent, "outcome"), f.writes)
+	}
+	if code, _, raw := f.ask(otherRequest); code != http.StatusBadRequest || !strings.Contains(raw, "V1 is off") || !strings.Contains(raw, "Re-run failed jobs") {
+		t.Errorf("ask with V1 off = %d %s", code, raw)
+	}
+	if runs, writes := f.counts(); runs != 1 || writes != 1 {
+		t.Errorf("%d runs, %d provider actions", runs, writes)
+	}
 }
 
 // No agent works on such a run, so nothing meant for one reaches it, and saving its workflow does not start it

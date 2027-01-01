@@ -63,7 +63,7 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 	}
 	ids := []string{sqlRes.Rows[0][0].(string), sqlRes.Rows[1][0].(string), sqlRes.Rows[2][0].(string)}
 	otherHeaders, otherKey, otherRun := otherAccount(t, h, d)
-	for _, rel := range []string{"workflow_run_secrets", "workflow_run_secret_fetches"} {
+	for _, rel := range []string{"workflow_run_secrets", "audit WHERE run_id = '" + runID + "'"} {
 		rec := call(t, anon(h), http.MethodPost, "/api/sql", q(`SELECT * FROM `+rel), otherHeaders)
 		var res struct{ Rows [][]any }
 		_ = json.Unmarshal(rec.Body.Bytes(), &res)
@@ -169,7 +169,7 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 		}
 	}
 	var fetches int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secret_fetches WHERE run_id = $1 AND host = 'host-1'`, runID).Scan(&fetches); err != nil || fetches != 3 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'run.secret_fetched' AND run_id = $1 AND host = 'host-1'`, runID).Scan(&fetches); err != nil || fetches != 3 {
 		t.Fatalf("recorded %d fetches (%v), want 3", fetches, err)
 	}
 	var fetchEvents int

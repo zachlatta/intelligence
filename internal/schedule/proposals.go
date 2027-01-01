@@ -76,7 +76,7 @@ func asRefusal(err error) error {
 	case errors.Is(err, ErrNotFound):
 		return workflow.ErrNotFound
 	case errors.As(err, &e):
-		return &workflow.Refusal{Conflict: e.Status == 409 || e.Status == 412, Forbidden: e.Status == 403, ScheduleOverlap: e.Code == "overlap_skip", Msg: e.Msg}
+		return &workflow.Refusal{Conflict: e.Status == 409 || e.Status == 412, Forbidden: e.Status == 403, ScheduleOverlap: e.Code == "overlap_skip", Msg: e.Msg, Reason: e.Reason}
 	}
 	return err
 }

@@ -95,7 +95,7 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/bots/chief/messages", `{"text":"bad"}`, tokenJSON("iapt_unknown")); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unknown token = %d", rec.Code)
 	}
-	code, res := sqlPost(t, h, q(`SELECT string_agg(u.action || ':' || u.allowed, ',' ORDER BY u.id) FROM agent_approval_token_uses u JOIN bots b ON b.id = u.bot_id WHERE b.slug = 'helper'`))
+	code, res := sqlPost(t, h, q(`SELECT string_agg(u.permission || ':' || (u.result = 'done'), ',' ORDER BY u.id) FROM audit u JOIN bots b ON b.id = u.bot_id WHERE u.action = 'grant.use' AND b.slug = 'helper'`))
 	if code != http.StatusOK || res.Rows[0][0] != "bot_create:true,bot_file_put:true,bot_update:false,bot_message:false,bot_routine_create:true,bot_routine_run:true" {
 		t.Fatalf("audit = %d %+v", code, res.Rows)
 	}
@@ -188,7 +188,7 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 
 	// SQL reads it all, as the account.
 	code, res = sqlPost(t, h, q(`SELECT s.files, s.queued_turns, (SELECT count(*) FROM bot_messages m WHERE m.bot_id = s.id),
-		(SELECT kind FROM notification_events WHERE conversation_id = 'bot-' || s.id::text) FROM bot_status s WHERE s.slug = 'chief'`))
+		(SELECT kind FROM notices WHERE conversation = 'bot-' || s.id::text) FROM bot_status s WHERE s.slug = 'chief'`))
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != float64(4) || res.Rows[0][1] != float64(0) || res.Rows[0][2] != float64(2) || res.Rows[0][3] != "bot_alert" {
 		t.Fatalf("bot_status = %d %+v", code, res.Rows)
 	}
@@ -211,8 +211,8 @@ func tokenUses(t *testing.T, h http.Handler, raw string) string {
 	t.Helper()
 	sum := sha256.Sum256([]byte(raw))
 	var out *string
-	if err := h.(*testServer).DB.Owner.QueryRow(t.Context(), `SELECT string_agg(u.action || ':' || u.allowed || ':' || u.refusal, '|' ORDER BY u.id)
-		FROM agent_approval_token_uses u JOIN agent_approval_tokens k ON k.id = u.token_id WHERE k.token_hash = $1`, hex.EncodeToString(sum[:])).Scan(&out); err != nil {
+	if err := h.(*testServer).DB.Owner.QueryRow(t.Context(), `SELECT string_agg(u.permission || ':' || (u.result = 'done') || ':' || coalesce(u.data->>'refusal', ''), '|' ORDER BY u.id)
+		FROM audit u JOIN agent_approval_tokens k ON k.id = u.grant_id WHERE u.action = 'grant.use' AND k.token_hash = $1`, hex.EncodeToString(sum[:])).Scan(&out); err != nil {
 		t.Fatal(err)
 	}
 	if out == nil {
@@ -374,7 +374,7 @@ func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
 	}
 	uses := tokenUses(t, h, tok)
 	for _, want := range []string{
-		"bot_file_put:false:chief is the primary bot", "bot_file_delete:false:chief is the primary bot", "bot_routine_create:false:chief is the primary bot",
+		"bot_file_put:false:… is the primary bot", "bot_file_delete:false:… is the primary bot", "bot_routine_create:false:… is the primary bot",
 	} {
 		if !strings.Contains(uses, want) {
 			t.Errorf("audit lacks %q: %q", want, uses)

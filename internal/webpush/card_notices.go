@@ -18,7 +18,7 @@ func LinkCard(ctx context.Context, tx pgx.Tx, account, event int64, kind, id, po
 	if event == 0 || id == "" {
 		return "", nil
 	}
-	_, err := tx.Exec(ctx, `UPDATE notification_events SET card_kind=$3, card_id=$4,
+	_, err := tx.Exec(ctx, `UPDATE notices SET card_kind=$3, card_id=$4,
    card_post_id=nullif($5,'')::uuid, card_revision=CASE $3
     WHEN 'proposal' THEN (SELECT revision FROM workflow_proposals WHERE id=$4 AND account_id=$1)
     WHEN 'run' THEN coalesce((SELECT max(id) FROM workflow_run_events WHERE run_id=$4 AND account_id=$1 AND kind='ask'),0)
@@ -37,8 +37,8 @@ func LinkCard(ctx context.Context, tx pgx.Tx, account, event int64, kind, id, po
 // (urgent behind an open decision, or of a bot with one chat) has a notice of
 // kind topic with its post: it closes as the question leaves the topic.
 const closeEventsSQL = `WITH settled AS (
- SELECT e.id FROM notification_events e
- WHERE e.card_id IS NOT NULL AND e.card_closed_at IS NULL AND (e.card_kind <> 'topic' OR e.card_post_id IS NOT NULL)
+ SELECT e.id FROM notices e
+ WHERE e.card_id IS NOT NULL AND e.cleared_at IS NULL AND (e.card_kind <> 'topic' OR e.card_post_id IS NOT NULL)
  AND NOT CASE
  WHEN e.card_kind='topic' THEN EXISTS (
    SELECT 1 FROM bot_owner_posts p JOIN bots b ON b.id=p.bot_id JOIN comms_topics t ON t.id=p.topic_id
@@ -78,20 +78,20 @@ const closeEventsSQL = `WITH settled AS (
  ELSE false END
  LIMIT 128 FOR UPDATE OF e SKIP LOCKED
 )
-UPDATE notification_events e SET card_closed_at=now() FROM settled s
+UPDATE notices e SET cleared_at=now() FROM settled s
 WHERE e.id=s.id RETURNING e.account_id, 'event:'||e.id`
 
 const closeDigestsSQL = `WITH settled AS (
- SELECT d.id FROM signoff_digests d WHERE d.closed_at IS NULL
+ SELECT d.id FROM notices d WHERE d.kind='signoff_digest' AND d.cleared_at IS NULL
  AND NOT EXISTS (
    SELECT 1 FROM workflow_runs r JOIN workflow_run_wait_status w ON w.run_id=r.id
-   WHERE r.id=ANY(d.run_ids) AND r.account_id=d.account_id AND r.status='parked_signoff' AND w.needs_owner
+   WHERE r.id=ANY(ARRAY(SELECT jsonb_array_elements_text(d.data->'run_ids')::uuid)) AND r.account_id=d.account_id AND r.status='parked_signoff' AND w.needs_owner
     AND NOT EXISTS (SELECT 1 FROM workflow_run_events a WHERE a.run_id=r.id AND a.at>d.sent_at
       AND a.kind IN ('ask','reply','denied','signoff_approved')))
  LIMIT 128 FOR UPDATE OF d SKIP LOCKED
 )
-UPDATE signoff_digests d SET closed_at=now() FROM settled s
-WHERE d.id=s.id RETURNING d.account_id, 'digest:'||d.id`
+UPDATE notices d SET cleared_at=now() FROM settled s
+WHERE d.id=s.id RETURNING d.account_id, 'digest:'||coalesce(d.data->>'digest', d.id::text)`
 
 // CloseCards runs after post settlement in the existing server sweep. Two
 // servers can share the work. Only the transaction that stamped a row sends
@@ -101,10 +101,10 @@ func CloseCards(ctx context.Context, db *pgxpool.Pool, push Sender) error {
 	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		// An older sender recorded the exact post message, but no card identity.
 		// Never guess from a conversation, title or notification tag.
-		if _, err := tx.Exec(ctx, `UPDATE notification_events e SET card_post_id=p.id,
+		if _, err := tx.Exec(ctx, `UPDATE notices e SET card_post_id=p.id,
  card_kind='decision', card_id=p.id, card_revision=0
  FROM bot_owner_posts p WHERE p.reason='decision' AND p.message_id=e.message_id
-  AND p.account_id=e.account_id AND e.conversation_id='bot-'||p.bot_id AND e.kind='bot_alert'
+  AND p.account_id=e.account_id AND e.bot_id=p.bot_id AND e.kind='bot_alert'
   AND e.card_id IS NULL AND e.created_at>=now()-interval '7 days'`); err != nil {
 			return err
 		}

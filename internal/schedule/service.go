@@ -70,26 +70,30 @@ const (
 type Error struct {
 	Status int
 	Msg    string
-	Stale  bool   // the schedule changed since the version the caller read (asSeen)
-	Code   string // identifies overlap and EndFromRun refusals
+	Stale  bool        // the schedule changed since the version the caller read (asSeen)
+	Code   string      // identifies overlap and EndFromRun refusals
+	Reason audit.Words // Msg without what whoever asked wrote (audit.Reason)
 }
 
 func (e *Error) Error() string { return e.Msg }
 
+// AuditReason is why, as audit keeps it.
+func (e *Error) AuditReason() audit.Words { return e.Reason }
+
+func refusal(status int, format string, a ...any) *Error {
+	return &Error{Status: status, Msg: fmt.Sprintf(format, a...), Reason: audit.Reason(format, a...)}
+}
+
 // ErrNotFound: no such schedule in the account.
 var ErrNotFound = &Error{Status: 404, Msg: "no such schedule in this account"}
 
-func bad(format string, a ...any) error { return &Error{Status: 400, Msg: fmt.Sprintf(format, a...)} }
-func forbidden(format string, a ...any) error {
-	return &Error{Status: 403, Msg: fmt.Sprintf(format, a...)}
-}
+func bad(format string, a ...any) error       { return refusal(400, format, a...) }
+func forbidden(format string, a ...any) error { return refusal(403, format, a...) }
 
 // ErrUnseen refuses a browser that acts on a schedule waiting for approval and does not name the version it read.
 var ErrUnseen = &Error{Status: 400, Msg: "name the version of the schedule you read: reload the page and review it again"}
 
-func conflict(format string, a ...any) error {
-	return &Error{Status: 409, Msg: fmt.Sprintf(format, a...)}
-}
+func conflict(format string, a ...any) error { return refusal(409, format, a...) }
 
 // Actor is who changes a schedule: a signed-in browser (Zach) or a host's key (an agent).
 type Actor struct {
@@ -554,6 +558,9 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 	if !ok {
 		return bad("workflow %s is not one of this account's workflows", sc.WorkflowID)
 	}
+	if err := s.refuseV1(ctx, q, account, *sc); err != nil {
+		return err
+	}
 	sc.Host = strings.TrimSpace(sc.Host)
 	if err := checkHost(ctx, q, account, sc.Host); err != nil {
 		return err
@@ -623,6 +630,16 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 		return bad("expiresAt %s has passed", sc.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	return nil
+}
+
+// refuseV1 refuses to save, approve or resume sc when V1 is off and its workflow is V1, as no slot of it would
+// start a run. To pause or delete it, or turn down a change of it, does not ask here.
+func (s *Service) refuseV1(ctx context.Context, q pgx.Tx, account int64, sc Schedule) error {
+	why, err := s.Engine.WhyNoScheduleTx(ctx, q, account, sc.WorkflowID)
+	if err == nil && why != "" {
+		err = bad("%s", why)
+	}
+	return err
 }
 
 // checkHost refuses a host a schedule of account may not name.
@@ -1001,6 +1018,9 @@ func (s *Service) askHost(ctx context.Context, tx pgx.Tx, account int64, actor A
 	if err := agenttext.Validate(why); err != nil {
 		return bad("why: %v", err)
 	}
+	if err := s.refuseV1(ctx, tx, account, *sc); err != nil {
+		return err
+	}
 	if err := checkHost(ctx, tx, account, host); err != nil {
 		return err
 	}
@@ -1023,7 +1043,10 @@ func (s *Service) auditHost(ctx context.Context, tx pgx.Tx, sc Schedule, action,
 // schedule changed, since is refused (412, Stale).
 func (s *Service) ApproveHost(ctx context.Context, account int64, actor Actor, id, version string) error {
 	return s.decideHost(ctx, account, actor, id, version, func(tx pgx.Tx, sc *Schedule, asked string, now time.Time) error {
-		// Checked again: it may be gone since.
+		// Checked again: it may be gone since, and V1 off.
+		if err := s.refuseV1(ctx, tx, account, *sc); err != nil {
+			return err
+		}
 		if err := checkHost(ctx, tx, account, asked); err != nil {
 			return err
 		}
@@ -1144,16 +1167,19 @@ func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id str
 		return proposeInstead("resume")
 	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		return resumeTx(ctx, tx, sc, actor, now, seen, nil)
+		return s.resumeTx(ctx, tx, sc, actor, now, seen, nil)
 	})
 }
 
-func resumeTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now time.Time, seen *time.Time, details map[string]any) error {
+func (s *Service) resumeTx(ctx context.Context, tx pgx.Tx, sc *Schedule, actor Actor, now time.Time, seen *time.Time, details map[string]any) error {
 	if err := sc.asSeen(actor, seen); err != nil {
 		return err
 	}
 	if sc.Status == StatusActive {
 		return nil
+	}
+	if err := s.refuseV1(ctx, tx, sc.Account, *sc); err != nil {
+		return err
 	}
 	beforeStatus := sc.Status
 	grantedApproval := sc.ApprovedAt == nil
@@ -1244,9 +1270,9 @@ func (s *Service) KeepModelShown(ctx context.Context, account int64, actor Actor
 // (internal/web/ts/mcp_app.ts) reads the same.
 const neverApproved = `s.status IN ('pending_approval','paused') AND s.approved_at IS NULL AND s.pending_model IS NULL AND s.fired_count = 0
 	AND NOT EXISTS (SELECT 1 FROM workflow_schedule_firings f WHERE f.schedule_id = s.id)
-	AND EXISTS (SELECT 1 FROM audit_events e WHERE e.account_id = s.account_id AND e.object_type = 'workflow_schedule' AND e.object_id = s.id::text
+	AND EXISTS (SELECT 1 FROM audit e WHERE e.account_id = s.account_id AND e.object_kind = 'workflow_schedule' AND e.object_id = s.id::text
 		AND e.action = 'workflow_schedule.create' AND e.actor_kind <> 'browser')
-	AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.account_id = s.account_id AND e.object_type = 'workflow_schedule' AND e.object_id = s.id::text
+	AND NOT EXISTS (SELECT 1 FROM audit e WHERE e.account_id = s.account_id AND e.object_kind = 'workflow_schedule' AND e.object_id = s.id::text
 		AND e.result = 'done' AND e.action IN ('workflow_schedule.approve', 'workflow_schedule.approve_model', 'workflow_schedule.resume'))`
 
 // DeleteNeverApproved deletes the schedule exactly as it was shown, only while it waits for its first
@@ -1300,6 +1326,9 @@ func (s *Service) approveChecked(ctx context.Context, account int64, actor Actor
 	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		if err := check(*sc); err != nil {
+			return err
+		}
+		if err := s.refuseV1(ctx, tx, account, *sc); err != nil {
 			return err
 		}
 		beforeStatus := sc.Status

@@ -329,6 +329,30 @@ func TestEmailFollowUpRefusedWhenV2CannotRun(t *testing.T) {
 	}
 }
 
+// With V1 off an email to a V1 workflow starts nothing, in the thread of an earlier run or not, and is kept with
+// what to do about it. One to a run that is open still reaches it.
+func TestEmailToAV1WorkflowWithV1Off(t *testing.T) {
+	t.Parallel()
+	g := newSwitchRig(t, true, true)
+	run1 := g.firstRun()
+	g.h.srv.wf.HostRuntimeOff = true
+	if d := g.followUp("during", "Also show the steps."); d["decision"] != "added" || d["run_id"] != run1 {
+		t.Fatalf("email to an open run: %v", d)
+	}
+	succeed(t, g.b, g.b.command(), `{}`)
+	g.finish(run1)
+	g.fake.Add(mailMsg("init-2", "thread-2", "christina@example.com", "Another", "And this one?"))
+	for what, d := range map[string]map[string]any{"follow-up": g.followUp("follow-1", "Did you do it?"), "new": continuityDecided(t, g.h, "init-2")} {
+		if reason := fmt.Sprint(d["reason"]); d["decision"] != "ignored" || !strings.Contains(reason, "V1 is off") || !strings.Contains(reason, "Use a V2 workflow") {
+			t.Errorf("%s: %v", what, d)
+		}
+	}
+	if n := g.count(`SELECT count(*) FROM workflow_runs`); n != 1 {
+		t.Errorf("%v runs, want only the first", n)
+	}
+	g.noContinuation()
+}
+
 // A V1-to-V1 edit keeps resuming the same orchestrator, as before.
 func TestEmailFollowUpStillResumesAfterAV1Edit(t *testing.T) {
 	t.Parallel()

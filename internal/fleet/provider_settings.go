@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/plans"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 // DisabledProviderError is a terminal launch refusal, not a transient host failure.
@@ -69,8 +70,8 @@ type execer interface {
 // resume an agent of a provider that is off now: it was on when they were queued.
 func RefuseDisabled(ctx context.Context, tx execer, host string, at time.Time) error {
 	_, err := tx.Exec(ctx, `WITH refused AS (UPDATE commands SET status = 'failed', finished_at = $2, error = 'provider ' || lower(`+launchProviderSQL+`) || ' is disabled'
-		WHERE status = 'queued' AND ($1 = '' OR host = $1) AND EXISTS (SELECT 1 FROM provider_plan_settings WHERE NOT enabled)
-			AND lower(`+launchProviderSQL+`) IN (SELECT provider FROM provider_plan_settings WHERE NOT enabled) RETURNING id)
+		WHERE status = 'queued' AND ($1 = '' OR host = $1) AND EXISTS (`+settings.ProvidersOffSQL+`)
+			AND lower(`+launchProviderSQL+`) IN (`+settings.ProvidersOffSQL+`) RETURNING id)
 		SELECT pg_notify('`+channel+`', 'command:' || id) FROM refused`, host, at)
 	return err
 }

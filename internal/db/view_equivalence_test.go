@@ -3,6 +3,7 @@ package db_test
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 )
 
 // TestModelGroupCandidatesMatchesReference proves that the single-CTE model_group_candidates view
-// produces identical rows, columns, and values to the reference eval_plan_candidate definition
+// produces identical rows, columns, and values to the reference, testdata/eval_plan_candidate.sql,
 // across all eligibility branches, Fable/shared/5h gates, rolling deadlines, elapsed windows,
 // suggestion penalties, login incidents, and RLS account scoping.
 func TestModelGroupCandidatesMatchesReference(t *testing.T) {
@@ -21,6 +22,13 @@ func TestModelGroupCandidatesMatchesReference(t *testing.T) {
 	d := dbtest.New(t)
 	ctx := context.Background()
 
+	reference, err := os.ReadFile("testdata/eval_plan_candidate.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, string(reference)); err != nil {
+		t.Fatal(err)
+	}
 	readerA, readerB := seedQuotaEquivalenceFixture(t, d)
 
 	checkReader := func(label string, reader *pgxpool.Pool) []map[string]any {
@@ -162,11 +170,9 @@ func seedQuotaEquivalenceFixture(t *testing.T, d dbtest.DB) (readerA, readerB *p
 		}
 	}
 
-	// Disable muse in provider_plan_settings to exercise "Provider disabled".
+	// Turn muse's plan off to exercise "Provider disabled".
 	if _, err := d.Owner.Exec(ctx, `
-		INSERT INTO provider_plan_settings (provider, enabled)
-		VALUES ('muse', false)
-		ON CONFLICT (provider) DO UPDATE SET enabled = false`); err != nil {
+		INSERT INTO settings (scope, key, value) VALUES ('provider', 'muse', '{"enabled": false}') ON CONFLICT (account_id, scope, key) DO UPDATE SET value = excluded.value`); err != nil {
 		t.Fatal(err)
 	}
 

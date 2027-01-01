@@ -1,7 +1,7 @@
 // PDW settings' standing read-only access for V2 workflows: its status, the grants that keep
 // deciding (exceptions) with the owner's choice of which read-only workflow grants to move to it,
 // a deliberate confirmation, and its revocation. It reads pdw_standing_read and
-// secret_policy_events through /api/sql and writes with POST and DELETE /api/pdw/standing-read,
+// audit through /api/sql and writes with POST and DELETE /api/pdw/standing-read,
 // naming the review it decided on (review_token) so a change since is refused as stale. While it is
 // on, the owner may raise it to full access, or return it to read-only, the same way (access
 // "full"; pdw_standing_full).
@@ -77,6 +77,7 @@ export interface StandingPDWRead {
 export interface PolicyEvent {
   at: string;
   actor: string;
+  /** audit.action without its "grant.". */
   action: string;
   scope: string;
 }
@@ -108,8 +109,8 @@ function terms(e: StandingException): string {
 const actionText: Record<string, string> = {
   standing_read_enabled: "Turned standing read-only PDW on",
   standing_read_revoked: "Revoked standing read-only PDW",
-  grant_superseded: "Moved a workflow grant to standing read",
-  grant_restored: "Restored a workflow grant",
+  superseded: "Moved a workflow grant to standing read",
+  restored: "Restored a workflow grant",
   standing_full_enabled: "Allowed full PDW access",
   standing_full_revoked: "Returned standing PDW to read-only",
 };
@@ -266,7 +267,7 @@ export function standingHTML(s: StandingState): string {
 export async function loadStanding(): Promise<{ row: StandingPDWRead | null; events: PolicyEvent[] }> {
   const [rows, events] = await Promise.all([
     querySQLRows(`SELECT to_jsonb(s) || to_jsonb(f) FROM pdw_standing_read s JOIN pdw_standing_full f USING (account_id)`),
-    querySQLRows(`SELECT at, actor, action, scope FROM secret_policy_events ORDER BY at DESC, id DESC LIMIT 50`),
+    querySQLRows(`SELECT at, data->>'actor', substr(action, 7), data->>'scope' FROM audit WHERE object_kind = 'secret_policy' ORDER BY at DESC, id DESC LIMIT 50`),
   ]);
   const raw = rows[0]?.[0];
   const row = raw && typeof raw === "object" ? (raw as StandingPDWRead) : typeof raw === "string" ? (JSON.parse(raw) as StandingPDWRead) : null;

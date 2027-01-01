@@ -937,7 +937,7 @@ func TestTheWaitForAnAgentOnAnotherHostEnds(t *testing.T) {
 			f.alerts(1, "before 10 minutes") // of the turn that failed
 			f.waits15(15*time.Second, c.stop)
 			f.alerts(2, "at 10 minutes")
-			if body := f.text(`SELECT title FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`); !strings.Contains(body, "cannot start") {
+			if body := f.text(`SELECT title FROM notices WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`); !strings.Contains(body, "cannot start") {
 				t.Errorf("the alert says %q", body)
 			}
 			f.waits15(15*time.Second, c.stop)
@@ -1164,7 +1164,7 @@ func TestKeepHostIsASetting(t *testing.T) {
 	if b, err = f.s.Update(f.ctx, f.ann, owner, "rover", Patch{Role: str("Counts herons")}); err != nil || !b.KeepHost {
 		t.Fatalf("another update = %+v, %v", b, err)
 	}
-	if n := f.count(`SELECT count(*) FROM audit_events WHERE action = 'bot.update' AND summary->'after'->>'keep_host' = 'true' AND summary->'before'->>'keep_host' = 'false'`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM audit WHERE action = 'bot.update' AND data->'after'->>'keep_host' = 'true' AND data->'before'->>'keep_host' = 'false'`); n != 1 {
 		t.Fatalf("%d audit records of the change", n)
 	}
 }

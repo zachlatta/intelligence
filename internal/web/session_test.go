@@ -203,11 +203,11 @@ func TestFailedSignInsMakeTheirAddressWait(t *testing.T) {
 	}
 
 	var known, unknown int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE account_id = $1), count(*) FILTER (WHERE account_id IS NULL) FROM audit_events
-		WHERE action = 'session.sign_in' AND result = 'refused' AND client_addr = $2 AND summary->>'reason' = 'too_many_attempts'`, h.acct.ID, here).Scan(&known, &unknown); err != nil || known != 2 || unknown != 2 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE account_id = $1), count(*) FILTER (WHERE account_id IS NULL) FROM audit
+		WHERE action = 'session.sign_in' AND result = 'refused' AND client->>'client_addr' = $2 AND data->>'reason' = 'too_many_attempts'`, h.acct.ID, here).Scan(&known, &unknown); err != nil || known != 2 || unknown != 2 {
 		t.Errorf("recorded %d refusals on the account and %d on none (%v), want 2 and 2", known, unknown, err)
 	}
-	if n := countRows(t, d, `SELECT count(*) FROM audit_events e WHERE to_jsonb(e)::text LIKE '%nobody-by%'`) +
+	if n := countRows(t, d, `SELECT count(*) FROM audit e WHERE to_jsonb(e)::text LIKE '%nobody-by%'`) +
 		countRows(t, d, `SELECT count(*) FROM sign_in_backoffs b WHERE to_jsonb(b)::text LIKE '%nobody-by%'`); n != 0 {
 		t.Errorf("a username nobody has is stored in %d rows", n)
 	}

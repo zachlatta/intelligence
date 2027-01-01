@@ -73,7 +73,7 @@ func TestGrantedPermissionsAreNotAskedForAgain(t *testing.T) {
 	wantStatus(t, err, 409)
 	has(t, "the refusal", err.Error(), "the owner approved it", "not needed")
 	f.wantPosts("suppressed", "")
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices`); n != 0 {
 		t.Errorf("%d notices", n)
 	}
 	f.verdicts("notice sent_back", "notice suppressed")
@@ -178,7 +178,7 @@ func TestAnOwnersStepIsAskedOnceWithItsCard(t *testing.T) {
 	if err != nil || n.Post != PostPosted {
 		t.Fatalf("asked = %+v, %v", n, err)
 	}
-	if got := f.count1(`SELECT card_kind || ' ' || card_id FROM notification_events`); got != "run "+f.run {
+	if got := f.count1(`SELECT card_kind || ' ' || card_id FROM notices`); got != "run "+f.run {
 		t.Errorf("its card is %q", got)
 	}
 	f.says(turn, "Asked.")
@@ -190,7 +190,7 @@ func TestAnOwnersStepIsAskedOnceWithItsCard(t *testing.T) {
 		has(t, "the refusal", err.Error(), "asks the owner this already", n.PostID, "--join")
 		f.says(turn, "I wait.")
 	}
-	if n := f.count(`SELECT count(*) FROM needs_you`); n != f.count(`SELECT count(DISTINCT kind || id) FROM needs_you`) || f.count(`SELECT count(*) FROM notification_events`) != 1 {
+	if n := f.count(`SELECT count(*) FROM needs_you`); n != f.count(`SELECT count(DISTINCT kind || id) FROM needs_you`) || f.count(`SELECT count(*) FROM notices`) != 1 {
 		t.Error("it is before the owner more than once")
 	}
 	f.exec(`INSERT INTO workflow_run_events (run_id, account_id, kind, at) VALUES ($1, $2, 'signoff_approved', now())`, f.run, f.ann)
@@ -394,7 +394,7 @@ func TestQuestionsSettledElsewhereCloseBeforeAndAfterTheyAreShown(t *testing.T) 
 		if got := f.count1(`SELECT status || ' ' || withdraw_reason FROM bot_owner_posts WHERE id = '` + n.PostID + `'`); !strings.HasPrefix(got, "withdrawn settled already") {
 			t.Errorf("shown %v: the question is %q", shown, got)
 		}
-		if open := f.count(`SELECT count(*) FROM notification_events WHERE card_post_id = $1 AND card_closed_at IS NULL`, n.PostID); open != 0 {
+		if open := f.count(`SELECT count(*) FROM notices WHERE card_post_id = $1 AND cleared_at IS NULL`, n.PostID); open != 0 {
 			t.Errorf("shown %v: %d notices of it are still open", shown, open)
 		}
 		if told := f.count(`SELECT count(*) FROM bot_messages WHERE origin_class = 'system' AND body LIKE 'Your question to the owner, "Turn the queue on?", is closed%'`); told != 1 {
@@ -628,7 +628,7 @@ func TestAGoalsQuestionWaitsBehindTheSameOne(t *testing.T) {
 	}, "")
 	f.pass()
 	f.wantPosts("both asked", "posted Turn the queue on?; waiting Faster landings")
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE card_post_id IS NOT NULL`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE card_post_id IS NOT NULL`); n != 1 {
 		t.Errorf("%d notices", n)
 	}
 	f.exec(`UPDATE repo_queue_settings SET mode = 'land'`)
@@ -690,7 +690,7 @@ func TestAQueuedQuestionThatIsNeverReadableHoldsUpNothing(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_messages WHERE origin_class = 'system' AND body LIKE 'The question to the owner "Turn the queue on?" is blocked%'`); n != 1 {
 		t.Errorf("what asked was told %d times", n)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE card_post_id = $1`, stuck.PostID); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE card_post_id = $1`, stuck.PostID); n != 0 {
 		t.Error("the owner was asked it")
 	}
 	if n := f.count(`SELECT count(*) FROM bot_ask_log WHERE verdict = 'blocked'`); n != 2 {
@@ -752,7 +752,7 @@ func TestAGoalsTurnSettlesWhenItsQuestionIsNeverReadable(t *testing.T) {
 		if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE goal_id = $1 AND status = 'waiting' AND blocked_at IS NOT NULL`, g.ID); (n == 1) != main {
 			t.Errorf("main %v: %d questions are kept as blocked", main, n)
 		}
-		if n := f.count(`SELECT count(*) FROM needs_you WHERE title LIKE '%Faster landings%'`) + f.count(`SELECT count(*) FROM notification_events WHERE title LIKE '%needs your input%'`); n != 0 {
+		if n := f.count(`SELECT count(*) FROM needs_you WHERE title LIKE '%Faster landings%'`) + f.count(`SELECT count(*) FROM notices WHERE title LIKE '%needs your input%'`); n != 0 {
 			t.Errorf("main %v: the owner is asked it", main)
 		}
 		if f.count(`SELECT count(*) FROM bot_ask_log WHERE verdict = 'blocked'`) == 0 {
@@ -854,7 +854,7 @@ func TestAQueuedQuestionIsNotShownOnceAPartIsSettled(t *testing.T) {
 		if got := f.one(`SELECT status FROM bot_owner_posts WHERE id = $1`, n.PostID); got != want {
 			t.Errorf("%d settled: it is %s, want %s", settled, got, want)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE card_post_id = $1`, n.PostID); (n == 1) != (settled == 0) {
+		if n := f.count(`SELECT count(*) FROM notices WHERE card_post_id = $1`, n.PostID); (n == 1) != (settled == 0) {
 			t.Errorf("%d settled: %d notices of it", settled, n)
 		}
 		told := f.one(`SELECT coalesce(string_agg(body, ' '), '') FROM bot_messages WHERE origin_class = 'system' AND body LIKE 'Your question to the owner, "Two things", is closed%'`)

@@ -668,7 +668,7 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 			return conflict("this turn was dismissed")
 		}
 		if resume {
-			actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotUpdate, b.ID)
+			actions, err := s.checkToken(ctx, tx, account, actor, ActionBotUpdate, b.ID)
 			if err != nil {
 				return err
 			}
@@ -688,6 +688,8 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 				if err := s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, ActionBotUpdate, "Resume the bot "+b.Name, &before, snapshotFromBot(b, false, nil)); err != nil {
 					return err
 				}
+			} else if err := s.recordUse(ctx, tx, account, actor, ActionBotUpdate, b.ID); err != nil {
+				return err
 			}
 		}
 		if t.Kind == KindReflect {

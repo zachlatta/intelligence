@@ -57,7 +57,7 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 		t.Fatalf("bob RevokeAlertKey on ann's bot = %v, want ErrNotFound", err)
 	}
 
-	// Send alert with zero hosts online: succeeds, creates notification_events, starts NO turn or run.
+	// Send alert with zero hosts online: succeeds, creates notices, starts NO turn or run.
 	auth, err := f.s.AuthenticateAlertKey(f.ctx, key.Key)
 	if err != nil {
 		t.Fatalf("AuthenticateAlertKey: %v", err)
@@ -75,12 +75,12 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 
-	// Verify notification_events row and push payload.
+	// Verify notices row and push payload.
 	var kind, convID, convTitle, title, body, link, tag, urgency string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id, conversation_title, title, body, url, tag, urgency
-		FROM notification_events WHERE id = $1`, res.EventID).
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation, data->>'conversation_title', title, body, url, data->>'tag', urgency
+		FROM notices WHERE id = $1`, res.EventID).
 		Scan(&kind, &convID, &convTitle, &title, &body, &link, &tag, &urgency); err != nil {
-		t.Fatalf("read notification_events: %v", err)
+		t.Fatalf("read notices: %v", err)
 	}
 	if kind != "bot_alert" || convID != "bot-"+b.ID || convTitle != "Ops Watch" || link != "/bots/ops-watch" || tag != "bot-"+b.ID || urgency != "urgent" {
 		t.Fatalf("unexpected notification row: kind=%q conv=%q title=%q link=%q tag=%q urgency=%q", kind, convID, convTitle, link, tag, urgency)
@@ -99,7 +99,7 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 		t.Fatalf("unexpected push: count=%d msg=%+v", pushCount, lastPush)
 	}
 
-	// Verify NO turn or workflow run was started, and raw key is nowhere in notification_events.
+	// Verify NO turn or workflow run was started, and raw key is nowhere in notices.
 	if n := countRows(t, f, `SELECT count(*) FROM bot_turns WHERE bot_id = $1`, b.ID); n != 0 {
 		t.Fatalf("expected 0 bot_turns, got %d", n)
 	}
@@ -139,8 +139,8 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 	if pushCount != 1 {
 		t.Fatalf("push count after replay = %d, want 1", pushCount)
 	}
-	if n := countRows(t, f, `SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
-		t.Fatalf("notification_events count = %d, want 1", n)
+	if n := countRows(t, f, `SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
+		t.Fatalf("notices count = %d, want 1", n)
 	}
 
 	// Making and revoking a key are each on the audit log once, without the key.
@@ -150,12 +150,12 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 		}
 	}
 	for _, action := range []string{"bot_alert_key.create", "bot_alert_key.revoke"} {
-		if n := f.scalar(`SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = $2 AND object_id = $3
-			AND summary->>'device_name' = 'garage-ups' AND summary->>'bot_id' = $4`, f.ann, action, key.ID, b.ID); n != 1 {
+		if n := f.scalar(`SELECT count(*) FROM audit WHERE account_id = $1 AND action = $2 AND object_id = $3
+			AND data->>'device_name' = 'garage-ups' AND data->>'bot_id' = $4`, f.ann, action, key.ID, b.ID); n != 1 {
 			t.Errorf("%s is on the audit log %d times, want once", action, n)
 		}
 	}
-	if n := f.scalar(`SELECT count(*) FROM audit_events WHERE position($1 in summary::text) > 0`, key.Key); n != 0 {
+	if n := f.scalar(`SELECT count(*) FROM audit WHERE position($1 in data::text) > 0`, key.Key); n != 0 {
 		t.Errorf("the raw key is in %d audit rows", n)
 	}
 }
@@ -226,8 +226,8 @@ func TestDeviceAlertConcurrentIdempotency(t *testing.T) {
 	if pushCount != 1 {
 		t.Fatalf("push count = %d, want 1", pushCount)
 	}
-	if n := countRows(t, f, `SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
-		t.Fatalf("notification_events count = %d, want 1", n)
+	if n := countRows(t, f, `SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
+		t.Fatalf("notices count = %d, want 1", n)
 	}
 }
 
@@ -774,11 +774,11 @@ func TestDeviceAlertNotifyPolicyAndQuietHours(t *testing.T) {
 	if Status(err) != 409 || !strings.Contains(err.Error(), "quiet hours") {
 		t.Fatalf("quiet + normal err = %v (status=%d), want 409 quiet hours", err, Status(err))
 	}
-	if n := countRows(t, f, `SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
-		t.Fatalf("expected 0 notification_events, got %d", n)
+	if n := countRows(t, f, `SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
+		t.Fatalf("expected 0 notices, got %d", n)
 	}
-	if n := countRows(t, f, `SELECT count(*) FROM bot_alert_deliveries WHERE key_id = $1`, key.ID); n != 0 {
-		t.Fatalf("expected 0 bot_alert_deliveries, got %d", n)
+	if n := countRows(t, f, `SELECT count(*) FROM notices WHERE dedupe_key LIKE 'device:' || $1 || ':%'`, key.ID); n != 0 {
+		t.Fatalf("expected 0 notices of the key, got %d", n)
 	}
 	f.push.mu.Lock()
 	pushCount := len(f.push.msgs)
@@ -835,8 +835,8 @@ func TestDeviceAlertNotifyPolicyAndQuietHours(t *testing.T) {
 	if Status(err) != 409 || !strings.Contains(err.Error(), "notify policy") {
 		t.Fatalf("none + urgent err = %v (status=%d), want 409 notify policy", err, Status(err))
 	}
-	if n := countRows(t, f, `SELECT count(*) FROM bot_alert_deliveries WHERE key_id = $1 AND idempotency_key = 'policy-none-1'`, key.ID); n != 0 {
-		t.Fatalf("policy-none-1 should not be stored in bot_alert_deliveries")
+	if n := countRows(t, f, `SELECT count(*) FROM notices WHERE dedupe_key = 'device:' || $1 || ':policy-none-1'`, key.ID); n != 0 {
+		t.Fatalf("policy-none-1 should not be stored in notices")
 	}
 }
 

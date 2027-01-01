@@ -78,7 +78,7 @@ note. His reply or stored secrets reach the orchestrator as a message whenever h
 the run is running, stalled or waiting on model quota or the gateway (an answer does not end those
 waits). If the run reaches that step with the ask still open, whoever moved it there, it waits
 there (`waiting`, agents parked) like any ask. He was notified when it was asked, and is not again: one
-ask alerts once (`notification_events.ask_event_id`). One ask ahead is open at a
+ask alerts once (`notices.dedupe_key`, `ask:<its event>`). One ask ahead is open at a
 time; a plain `ask` made while one is open carries its question and its secret fields, and
 Intelligence resolving that plain ask by itself (model quota) leaves the ask ahead open. Answers
 stay Zach's: an ask ahead is for what he must provide, never a decision an agent takes for him, and
@@ -253,7 +253,7 @@ shows it as archived with **Unarchive**; the task composer does not offer it.
 It takes no new work: a run for it waits in the queue saying why (`queue_reason`: "is archived"),
 also at immediate priority, **Start now** answers 409, a start retry does not go to it, and `host auto`
 never picks it. It raises no silent-host or daemon alert,
-and an alert left open from before it was archived leaves the red banner (`host_silence_current`).
+and an alert left open from before it was archived leaves the red banner.
 Its own logins, broken or expiring, leave `login_alerts` too, until it is unarchived; so do those of a
 burst devbox that is retired, being torn down, deleted or failed.
 
@@ -721,7 +721,7 @@ Signing in still happens on the host (an OAuth link to open and a code to paste)
 
 A failed run normally sends its own notice. A bot's failed run that it did not escalate, or
 a canceled run, goes on the next morning's list. Between 8 AM and noon in the owner's last reported
-zone (`owner_time_zones`, else the server's notice zone), `SendEndedRunDigests` checks once
+zone (`settings`, scope `owner`, else the server's notice zone), `SendEndedRunDigests` checks once
 per local day. A missed morning is made up the next day.
 
 Only dropped runs count in the notice. Intelligence follows recorded replacements, completions,
@@ -750,8 +750,9 @@ the caller, including the session for a browser. With an agent token, the notice
 who used it, as the Agent tokens page does (Agent approval tokens: Who used it). Read all recorded handoffs and owner stops in
 `workflow_run_handoffs`.
 
-`ended_run_digest_runs` records each run's first list. `ended_run_digests` records the check and
-its distinct `dropped_run_ids` before sending, so two servers or a restart cannot send twice.
+`ended_run_digest_runs` records each run's first list. A row of `notices` of kind `runs.ended`, one a day
+(`dedupe_key`), records the check and its distinct `dropped_run_ids` (in `data`) before sending, so two servers
+or a restart cannot send twice. Its `status` is `moot` when nothing was dropped.
 The notice keeps kind `workflow_failed` for the phone app. It opens `/ended-runs/<day>`, with
 dropped runs first and other ended runs below. A quiet morning still has a page. Older lists
 keep their runs and have no recorded drop count.
@@ -764,7 +765,7 @@ lock). A host is silent when the server has not heard from it (`hosts.last_seen`
 ping on its stream) for 8 minutes (`hostwatch.After`), so that with the check each minute the alert
 is out before 10 have passed, counted from no earlier than the server's own start, so a server
 that was down itself does not alert on every host. A silent host gets one row in
-`host_silence_alerts`: when it was last heard from, the active runs it holds up by kind (`queued`,
+`notices`, for its account, of kind `host_silent`. Its `data` has when it was last heard from, the active runs it holds up by kind (`queued`,
 `finding_project`, `starting`, `running`, `waiting`, `parked_signoff` or `stalled`; there may be
 none; `waiting_runs` counts those waiting on Zach, sign-offs included, and `bot_waiting_runs` those
 waiting on the bot that owns them), the bots pinned to it (`pinned_bots`, from `bots.host`), and the OOM kills
@@ -774,25 +775,25 @@ alert: one that comes and goes (`hosts.intermittent`, above), an archived one (`
 Archived hosts above), an ephemeral devbox (`hosts.ephemeral`) and a draining host
 (`hosts.draining`). Nor does a host with no active runs that was last heard from over 24 hours ago
 (`hostwatch.GoneAfter`): it is long gone, not newly silent.
-There is one open row per host (a unique index), so the alert never repeats while the host stays
+There is one open row per host (`incident_key`, a unique index), so the alert never repeats while the host stays
 down, on any instance or after a restart. When the host is heard from again the row
-gets `recovered_at`.
+gets `cleared_at`.
 
 A host can also keep reporting while its Paseo daemon is disconnected, so it is not silent, yet no
 run can start or move there. Its reports record since when (`hosts.disconnected_since`, the first
 report saying the daemon is not connected; NULL once connected). A host (by the same rules, and
 not a container-only one, which has no daemon) whose daemon has been disconnected for the same 8 minutes, while it still reports, gets a row of kind
-`daemon` (`host_silence_alerts.kind`; silent ones are `silent`), whose `last_seen` is when the daemon
+`host_engine_down`, whose `last_seen` is when the daemon
 disconnected, with the same feed row, phone notification and Web Push ("'s Paseo daemon is disconnected",
-tag `host-daemon-<host>`) and one more when it reconnects (`recovered_at` is when the check saw
+tag `host-daemon-<host>`) and one more when it reconnects (`cleared_at` is when the check saw
 it connected). One open row per host and kind. A silent host's alert covers its daemon too, and the
 red note below shows silent hosts only. Start retries of runs that have started no agent wait for
 such a host to reconnect, up to `workflow.ReconnectWaitLimit` (see start retries, above).
 
 - **In the notification feed.** The transaction that opens or closes an alert also writes one
-  `notification_events` row for the host's account (kind `host_alert`, then `host_recovered`), which
+  row with a `stream_id` for the host's account (kind `host_alert`, then `host_recovered`), which
   the Android app shows from its own connection to Intelligence. It is exactly one row each
-  (`alert_event_id`, `recovery_event_id`), committed before PDW or Web Push is called, so it arrives
+  (`event_id`, `recovery_event_id` in the alert's `data`), committed before PDW or Web Push is called, so it arrives
   when PDW is down with the host. It links to `/bots`: the bots-only Android app drops any notice
   that is not a bot's and does not link there.
 - **Through PDW.** With `PDW_NOTIFY_KEY` set, each alert on a host of `PDW_INTELLIGENCE_ACCOUNT`'s
@@ -800,13 +801,13 @@ such a host to reconnect, up to `workflow.ReconnectWaitLimit` (see start retries
   time-sensitive, thread `intelligence-hosts`): the host, how long it has been silent, the runs it
   holds up, its bots and the OOM kills. Recovery sends one more ("is reporting again", with how long
   it was away). A send that fails, or that PDW reports reached no device, keeps its error
-  (`alert_error`, `recovery_error`) and is retried (`next_attempt_at`) after 1 minute, then 2, 4, 8,
+  (`send_error`, `recovery_error` in `data`) and is retried (`due_at`) after 1 minute, then 2, 4, 8,
   16 and every 30, until PDW takes it, the host recovers or it is archived. When the host recovers
-  before PDW took the alert, PDW gets one message covering both (`alert_sent_at` stays NULL),
-  tried for up to 24 hours after the recovery. The text sent is kept (`alert_text`,
+  before PDW took the alert, PDW gets one message covering both (`sent_at` stays NULL),
+  tried for up to 24 hours after the recovery. The text sent is kept (`title` and `body`, and
   `recovery_text`). No email. A phone with both the Android app and PDW's notifications shows both.
-- **In the interface.** Every page loads `hostalerts.js`, which reads `host_silence_current` (each
-  open alert, with the host's live silence and active runs) through `/api/sql` and shows a red note
+- **In the interface.** Every page loads `hostalerts.js`, which reads each open
+  `host_silent` notice, with the host's live silence and active runs, through `/api/sql` and shows a red note
   under the top bar for each, with whether the phone notification went out. It goes when the host
   reports again. It shows for every account's own hosts, phone or not.
 
@@ -814,16 +815,16 @@ such a host to reconnect, up to `workflow.ReconnectWaitLimit` (see start retries
 
 When a run that expects an answer (an email or voice memo run) fails, by any path (its start
 retries run out, the queue refuses it, a disabled provider, a `fail` move), the same transaction
-adds one row to `workflow_run_failure_alerts` (the run, its title and error), so the alert is never
-repeated across retries or restarts. A follow-up that stalls (Email, above) gets one too, which says it
+adds one row to `notices` of kind `run.failed` (the run, its title and error; one a run, by `dedupe_key`), so the alert is never
+repeated across retries or restarts. A follow-up that stalls (Email, above) gets one too (`run.stalled`), which says it
 stalled and what can be done, is not sent once the run goes on, and is replaced by that of a later failure.
 Task runs get none. With `PDW_NOTIFY_KEY` set, an alert on a run
-of `PDW_INTELLIGENCE_ACCOUNT`'s (`notify`) goes out as soon as the failure commits, through PDW's
+of `PDW_INTELLIGENCE_ACCOUNT`'s (`status` is `held` until then, and `suppressed` on any other's) goes out as soon as the failure commits, through PDW's
 `notify` tool (time-sensitive, thread `intelligence-workflow-failures`): the workflow, the error in
 plain words and that fixing the workflow re-runs it (Retry, above). One server instance sends at a
-time (a Postgres advisory lock). A send that fails keeps its error (`alert_error`) and is retried by
-the start retry worker every 5 seconds, up to 10 times; the text sent is kept (`alert_text`,
-`alert_sent_at`).
+time (a Postgres advisory lock). A send that fails keeps its error (`data.send_error`) and is retried by
+the start retry worker every 5 seconds, up to 10 times (`data.attempts`); the text sent is kept (`title`, `body`,
+`sent_at`).
 
 ### Self-update
 

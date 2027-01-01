@@ -1,14 +1,17 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
 // startedBotTurn makes a bot (slug) for the account, posts it a message and starts the turn on
@@ -160,8 +163,8 @@ func TestBotAgentSessionManagesRuns(t *testing.T) {
 		t.Fatalf("orchestrator message does not name the bot: %s", cmd.Args)
 	}
 	succeed(t, host, cmd, `{}`)
-	code, res = sqlPost(t, h, q(`SELECT string_agg(action || ':' || allowed || ':' || agent_id || ':' || coalesce(bot_turn_id::text, ''), '|' ORDER BY id)
-		FROM agent_approval_token_uses WHERE token_id = `+sqlString(asked.ID)+` AND allowed`))
+	code, res = sqlPost(t, h, q(`SELECT string_agg(permission || ':' || (result = 'done') || ':' || agent_id || ':' || coalesce(turn_id::text, ''), '|' ORDER BY id)
+		FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(asked.ID)+` AND result = 'done'`))
 	want := "launch:true:bot:example-bot:" + turn + "|approve:true:bot:example-bot:" + turn
 	if code != http.StatusOK || res.Rows[0][0] != want {
 		t.Fatalf("uses = %d %+v, want %s", code, res.Rows, want)
@@ -230,6 +233,34 @@ func TestBotAgentSessionManagesRuns(t *testing.T) {
 		t.Fatalf("after archiving = %d %+v", code, res.Rows)
 	}
 	_ = b
+}
+
+// A bot's request for a session and a notice about the bot do not wait for each other. One transaction can send
+// notices of several bots, and a notice that waits holds up the places in the stream of those before it.
+func TestABotsSessionRequestAndItsNoticeDoNotWait(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	b, turn := startedBotTurn(t, h, "example-bot")
+	tx, err := d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := webpush.RecordEvent(t.Context(), tx, h.(*testServer).acct.ID, webpush.NotificationEvent{Kind: "bot_alert", BotID: b.ID}); err != nil {
+		t.Fatal(err)
+	}
+	waits := time.AfterFunc(20*time.Second, func() {
+		t.Error("the request waits for the notice")
+		_ = tx.Rollback(context.Background())
+	})
+	defer waits.Stop()
+	ask := `{"op":"request","scope":"workflow","scopeValue":"` + wf + `","actions":["launch"],"ttl":"7d","reason":"Manage the docs runs myself"}`
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/agent-session", ask, hostJSON(key)); rec.Code != http.StatusCreated {
+		t.Fatalf("request while a notice of the bot is sent = %d %s, want 201", rec.Code, rec.Body)
+	}
 }
 
 // TestBotAgentSessionApprovedInline: the owner approves a bot's session in the inline review card

@@ -30,13 +30,13 @@ const missingPhone = `WITH since AS (
  SELECT applied_at FROM schema_migrations WHERE version LIKE '%\_needs\_you\_history'
 ), issued AS (
  SELECT account_id,card_kind kind,card_id id,card_revision revision,created_at at
- FROM notification_events e WHERE card_id IS NOT NULL AND card_kind<>'topic' AND created_at>=(SELECT applied_at FROM since)
+ FROM notices e WHERE card_id IS NOT NULL AND card_kind<>'topic' AND created_at>=(SELECT applied_at FROM since)
  AND (card_kind<>'failed' OR EXISTS(SELECT 1 FROM bot_turns t WHERE t.id=e.card_id AND t.status='failed'))
  UNION ALL
  SELECT d.account_id,'run',r.id,coalesce((SELECT max(a.id) FROM workflow_run_events a
  WHERE a.run_id=r.id AND a.kind='ask' AND a.at<=d.sent_at),0),d.sent_at
- FROM signoff_digests d JOIN workflow_runs r ON r.account_id=d.account_id AND r.id=ANY(d.run_ids)
- WHERE d.sent_at>=(SELECT applied_at FROM since)
+ FROM notices d JOIN workflow_runs r ON r.account_id=d.account_id AND r.id=ANY(ARRAY(SELECT jsonb_array_elements_text(d.data->'run_ids')::uuid))
+ WHERE d.kind='signoff_digest' AND d.sent_at>=(SELECT applied_at FROM since)
 )
 SELECT i.account_id,i.kind,i.id::text,i.revision,ARRAY[i.id]::text[],min(i.at)
 FROM issued i WHERE NOT EXISTS (SELECT 1 FROM needs_you_history h
@@ -105,16 +105,16 @@ const closeSQL = `WITH live AS MATERIALIZED (
  WHERE h.account_id=$1 AND h.closed_at IS NULL AND h.kind<>'topic'
  AND (NOT EXISTS(SELECT 1 FROM live l WHERE h.kind=l.kind AND ` + sameExposureSQL + `)
  OR (h.kind='proposal' AND cardinality(h.member_ids)=1 AND EXISTS (
- SELECT 1 FROM workflow_proposal_events e WHERE e.proposal_id=h.id AND e.account_id=$1 AND e.at>=h.shown_at
- AND e.kind IN ('approved','rejected'))))
+ SELECT 1 FROM audit e WHERE e.object_kind='workflow_proposal' AND e.object_id=h.id::text AND e.account_id=$1 AND e.at>=h.shown_at
+ AND e.action='request.decided' AND e.data->>'decision' IN ('approved','rejected'))))
 ), outcomes(kind,id,revision,at,actor,reason) AS (
  SELECT h.kind,h.id,h.revision,coalesce(change.at,p.decided_at,CASE WHEN p.effective_status='expired' THEN p.expires_at END),
- CASE WHEN change.agent_token_id IS NOT NULL OR change.on_behalf_of THEN 'bot'
-      WHEN change.kind IS NOT NULL THEN 'owner'
+ CASE WHEN change.grant_id IS NOT NULL OR (change.data->>'on_behalf_of')::boolean THEN 'bot'
+      WHEN change.action IS NOT NULL THEN 'owner'
       WHEN p.status='withdrawn' OR p.decided_agent_token_id IS NOT NULL THEN 'bot'
       WHEN p.status IN ('applied','rejected','undone') THEN 'owner' ELSE 'state' END,
- CASE WHEN change.kind='edited' THEN 'revised'
-      WHEN change.kind IN ('approved','rejected') THEN 'decided'
+ CASE WHEN change.action='request.edited' THEN 'revised'
+      WHEN change.action='request.decided' THEN 'decided'
       WHEN cardinality(h.member_ids)=1 AND p.revision>h.revision THEN 'revised'
       WHEN EXISTS(SELECT 1 FROM workflow_proposals x WHERE x.account_id=h.account_id AND x.replaces_id=p.id) THEN 'replaced'
       WHEN p.status='withdrawn' THEN 'withdrawn'
@@ -124,8 +124,9 @@ const closeSQL = `WITH live AS MATERIALIZED (
  SELECT s.* FROM workflow_proposal_status s WHERE s.account_id=h.account_id AND s.id=ANY(h.member_ids)
  ORDER BY s.decided_at DESC NULLS LAST,s.expires_at DESC,s.id LIMIT 1) p ON true
  LEFT JOIN LATERAL (
- SELECT e.* FROM workflow_proposal_events e WHERE e.proposal_id=ANY(h.member_ids) AND e.account_id=h.account_id
- AND ((e.kind='edited' AND cardinality(h.member_ids)=1 AND e.revision=h.revision+1) OR (e.kind IN ('approved','rejected') AND e.at>=h.shown_at))
+ SELECT e.* FROM audit e WHERE e.object_kind='workflow_proposal' AND e.object_id=ANY(h.member_ids::text[]) AND e.account_id=h.account_id
+ AND ((e.action='request.edited' AND cardinality(h.member_ids)=1 AND (e.data->>'revision')::bigint=h.revision+1)
+   OR (e.action='request.decided' AND e.data->>'decision' IN ('approved','rejected') AND e.at>=h.shown_at))
  ORDER BY e.at,e.id LIMIT 1) change ON true
  WHERE h.kind='proposal'
  UNION ALL

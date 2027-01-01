@@ -21,7 +21,7 @@ func (b *uploadBox) told() []string {
 			pushed = append(pushed, p.Msg.Title+" | "+p.Msg.Body)
 		}
 	}
-	rows, err := b.d.Owner.Query(b.t.Context(), `SELECT title || ' | ' || body FROM notification_events
+	rows, err := b.d.Owner.Query(b.t.Context(), `SELECT title || ' | ' || body FROM notices
 		WHERE account_id = $1 AND title LIKE '%' || $2 || '%' ORDER BY id`, b.accountID, b.host)
 	if err != nil {
 		b.t.Fatal(err)
@@ -109,7 +109,7 @@ func TestUploadFailedOnceThenSucceeded(t *testing.T) {
 func TestUploadFailedTwiceThenSucceeded(t *testing.T) {
 	t.Parallel()
 	b := newUploadBox(t, devbox.ProvisionOpts{})
-	b.exec(`INSERT INTO owner_time_zones (account_id, time_zone, reported_at) VALUES ($1, 'America/New_York', $2)`, b.accountID, t0)
+	b.exec(`INSERT INTO settings (account_id, scope, key, value, updated_at) VALUES ($1, 'owner', 'time_zone', '{"time_zone": "America/New_York"}', $2)`, b.accountID, t0)
 	b.tick(t0.Add(time.Minute))
 	end := t0.Add(idleEnd)
 	b.tick(end)

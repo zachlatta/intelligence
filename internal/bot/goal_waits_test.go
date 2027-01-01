@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 // givenGoal is a goal that chief gave scout, for something the owner asked, and has been told of nothing yet.
@@ -120,7 +122,7 @@ func TestAPauseThatSaysWhatItWaitsForWakesNobody(t *testing.T) {
 			return "routine:" + id, "waits for routine " + id
 		},
 		"a time, with nothing else open": func(f *givenGoal) (string, string) {
-			f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+			dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 			at := f.clock.Now().Add(5 * time.Hour)
 			return "time:" + at.In(time.FixedZone("", 2*60*60)).Format(time.RFC3339), "waits for " + at.UTC().Format(time.RFC3339)
 		},
@@ -592,7 +594,7 @@ func TestAWaitThatNeverEndsIsNotTheLastWord(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newGivenGoal(t)
-			f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+			dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 			f.waitsForHours(2)
 			f.wantWoken("at the pause", 0)
 			has(t, "chief's turn", f.chats("Is the kettle on?"), waitNote)
@@ -656,7 +658,7 @@ func TestAWaitThatIsOverAndNotResumedWakesItsGiverOnce(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, asked by the owner %v", name, asked), func(t *testing.T) {
 				t.Parallel()
 				f := newGivenGoal(t)
-				f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+				dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 				if !asked {
 					f.exec(`UPDATE bot_goals SET asked_message_id = NULL WHERE id = $1`, f.work.ID)
 				}
@@ -690,7 +692,7 @@ func TestAWaitThatIsOverAndResumedWakesNobody(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newGivenGoal(t)
-			f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+			dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 			option := k.option(f)
 			f.pausesFor(option, "")
 			f.chats("Is the kettle on?")
@@ -706,7 +708,7 @@ func TestAWaitThatIsOverAndResumedWakesNobody(t *testing.T) {
 		})
 	}
 	f := newGivenGoal(t) // a stalled run that goes on again
-	f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+	dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 	f.waitsForRun()
 	f.chats("Is the kettle on?")
 	f.exec(`UPDATE workflow_runs SET status = 'stalled', updated_at = $2 WHERE id = $1`, f.waits, f.clock.Now())
@@ -722,7 +724,7 @@ func TestAWaitThatIsOverAndResumedWakesNobody(t *testing.T) {
 func TestARoutineOnItsWayIsNotOver(t *testing.T) {
 	t.Parallel()
 	f := newGivenGoal(t)
-	f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+	dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 	id := f.aRoutine("scout")
 	f.pausesFor("routine:"+id, "")
 	f.chats("Is the kettle on?")
@@ -744,7 +746,7 @@ func TestAGiverThatWasNotToldIsWokenOnce(t *testing.T) {
 		t.Run(fmt.Sprint(hold, " hours"), func(t *testing.T) {
 			t.Parallel()
 			f := newGivenGoal(t)
-			f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+			dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 			f.waitsForHours(hold)
 			quiet := min(hold+1, 23)
 			f.hours(quiet)
@@ -802,7 +804,7 @@ func TestAnotherPauseIsNotTheWait(t *testing.T) {
 func TestAWaitOfAGoalWithNoRoundIsTold(t *testing.T) {
 	t.Parallel()
 	f := newGivenGoal(t)
-	f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+	dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 	err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
 		at := f.clock.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 		g, err := pauseGoalForTx(f.ctx, tx, f.ann, f.b.ID, f.work.ThreadID, f.work.ID, at, "", "bot:scout", f.clock.Now())
@@ -836,7 +838,7 @@ func TestAGoalThatEndsAsItsNoticeWaits(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newGivenGoal(t)
-			f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id = $1`, f.waits)
+			dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND run_id = $1`, f.waits)
 			f.waitsForHours(2)
 			if err := ends(f); err != nil {
 				t.Fatal(err)

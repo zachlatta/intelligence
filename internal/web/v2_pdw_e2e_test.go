@@ -489,8 +489,8 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 	if err := g.d.Owner.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id = $1`, runs["granted"]).Scan(&access); err != nil || access != "read" {
 		t.Fatalf("the granted run requested %q (%v), want read", access, err)
 	}
-	if err := g.d.Owner.QueryRow(ctx, `SELECT coalesce(e.detail, '') FROM secret_events e
-		JOIN derived_credentials d ON d.id = e.derived_credential_id WHERE e.kind = 'mint' AND d.kind = 'pdw_token'`).Scan(&workflowLabel); err != nil ||
+	if err := g.d.Owner.QueryRow(ctx, `SELECT coalesce(e.data->>'detail', '') FROM audit e
+		JOIN derived_credentials d ON d.id::text = e.data->>'derived_credential_id' WHERE e.action = 'secret.mint' AND d.kind = 'pdw_token'`).Scan(&workflowLabel); err != nil ||
 		!strings.Contains(workflowLabel, granted) {
 		t.Fatalf("the child was not minted for the granted workflow: %q %v", workflowLabel, err)
 	}

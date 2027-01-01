@@ -167,7 +167,7 @@ func TestATopicGoesFromBotToBot(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_status WHERE unread_count > 0 OR last_message_at IS NOT NULL OR active_turn_id IS NOT NULL`); n != 0 {
 		t.Errorf("%d bots' chats show the topic's work", n)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 0 || len(f.push.msgs) != 0 {
+	if n := f.count(`SELECT count(*) FROM notices`); n != 0 || len(f.push.msgs) != 0 {
 		t.Errorf("a topic told a phone: %+v", f.push.msgs)
 	}
 
@@ -515,7 +515,7 @@ func TestATopicWaitsOnTheOwnerOnceAndResolves(t *testing.T) {
 			f.wantMore("asked again", 0)
 		}
 		f.tells(alpha, "Budget", "Telling @_owner in passing")
-		if len(f.push.msgs) != 0 || f.count(`SELECT count(*) FROM notification_events`) != 0 {
+		if len(f.push.msgs) != 0 || f.count(`SELECT count(*) FROM notices`) != 0 {
 			t.Error("a topic that waits told a phone")
 		}
 		if q := f.asks("Budget", "Yes, 20."); q.Topic.Status != TopicOpen || needs() != 0 {

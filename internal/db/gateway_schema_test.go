@@ -13,12 +13,12 @@ import (
 )
 
 // The V2 run-credential and gateway tables: run_credentials (the irt_ root), derived_credentials
-// (everything minted from it, igt_ included), secret_events (the broker's append-only audit), the
+// (everything minted from it, igt_ included), the
 // gateway's request, login-state, affinity and egress tables, and model_prices; with the usage and
 // health views over them. Nothing in the app writes them yet.
 
 var gatewayTables = []string{
-	"run_credentials", "derived_credentials", "secret_events", "gateway_requests",
+	"run_credentials", "derived_credentials", "gateway_requests",
 	"gateway_login_state", "gateway_affinity", "gateway_egress", "gateway_budget_events", "gateway_revocations",
 	"gateway_login_holds",
 }
@@ -61,8 +61,6 @@ func seedGateway(t *testing.T, d dbtest.DB, id int64, name string) gatewayRows {
 		VALUES ($1, $2, 'gateway', $3, sha256(convert_to('igt-' || $4, 'UTF8')), 'exec_env', '{claude}', '{pdw}', now() + interval '1 hour',
 		5000000, 'default') RETURNING id::text`,
 		&r.gateway, id, r.credential, host, name)
-	one(`INSERT INTO secret_events (account_id, kind, run_id, run_credential_id, host, container_id, secret_name, delivery)
-		VALUES ($1, 'fetch', $2, $3, $4, 'c-' || $5, 'example/API_KEY', 'tmpfs_file')`, nil, id, r.run, r.credential, host, name)
 	one(`INSERT INTO gateway_requests (account_id, run_id, agent_id, host, provider, login_id, model, path, status,
 		input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, reasoning_tokens, bytes_up, bytes_down, started_at, ttfb_ms, duration_ms)
 		VALUES ($1, $2, 'agent', $3, 'claude', $4, 'claude-test', '/v1/messages', 200, 1000000, 0, 0, 1000000, 0, 10, 20, now(), 100, 900)`,
@@ -110,7 +108,6 @@ func TestGatewaySchemaIsAccountScoped(t *testing.T) {
 		}
 		// And no account writes any of it.
 		for _, q := range []string{
-			"DELETE FROM secret_events",
 			"UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'manual'",
 			"INSERT INTO model_prices (provider, model, effective_from) VALUES ('x', 'y', now())",
 		} {
@@ -171,40 +168,6 @@ func TestGatewaySchemaStoresNoBodiesOrTokens(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO derived_credentials (account_id, kind, host, token_hash, delivery)
 		VALUES (1, 'gateway', 'h', convert_to('igt_plaintext', 'UTF8'), 'exec_env')`); err == nil {
 		t.Error("derived_credentials took a token_hash that is not 32 bytes")
-	}
-}
-
-func TestSecretEventsAreAppendOnly(t *testing.T) {
-	t.Parallel()
-	d := dbtest.New(t)
-	twoAccounts(t, d)
-	seedGateway(t, d, 1, "ann")
-	for _, q := range []string{
-		"UPDATE secret_events SET secret_name = 'other'",
-		"DELETE FROM secret_events",
-		"TRUNCATE secret_events",
-	} {
-		if _, err := d.Owner.Exec(ctx, q); err == nil {
-			t.Errorf("owner ran %q on the append-only audit", q)
-		}
-	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, secret_name, delivery, destination, use_count, first_use_at, last_use_at)
-		VALUES (1, 'proxy_use', 'example/API_KEY', 'proxy', 'api.example.com', 12, now() - interval '1 minute', now())`); err != nil {
-		t.Fatalf("append: %v", err)
-	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind) VALUES (1, 'peek')`); err == nil {
-		t.Error("secret_events took an unknown kind")
-	}
-	var n int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE account_id = 1`).Scan(&n); err != nil || n != 2 {
-		t.Fatalf("ann has %d secret events (%v), want 2", n, err)
-	}
-	// An account that is deleted takes its audit with it.
-	if _, err := d.Owner.Exec(ctx, `DELETE FROM accounts WHERE id = 1`); err != nil {
-		t.Fatalf("delete account: %v", err)
-	}
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE account_id = 1`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("deleted account keeps %d secret events (%v)", n, err)
 	}
 }
 

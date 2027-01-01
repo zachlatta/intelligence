@@ -10,9 +10,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
-// Which work the system may put on a burst devbox by itself: rows of devbox_allowed_work, read by
+// Which work the system may put on a burst devbox by itself: a row of settings.DevboxWork each, read by
 // SQL and changed here, by the signed-in owner only (an agent's host key cannot widen the list).
 
 var githubRepository = regexp.MustCompile(`^[a-z0-9._-]+/[a-z0-9._-]+$`)
@@ -32,17 +33,13 @@ func (a *app) devboxAllowWork(v viewer) http.HandlerFunc {
 		}
 		var found bool
 		err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
-			// The no-op update makes a second POST count as listed, not as a workflow not found.
-			tag, err := tx.Exec(r.Context(), `INSERT INTO devbox_allowed_work (account_id, workflow_id, repository, created_by)
-				SELECT account_id, id, $3, $4 FROM workflows WHERE id::text = $1 AND account_id = $2 AND deleted_at IS NULL
-				ON CONFLICT (account_id, workflow_id, repository) DO UPDATE SET repository = EXCLUDED.repository`,
-				req.WorkflowID, v.acct.ID, repo, v.acct.Username)
-			if err != nil {
+			if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM workflows WHERE id::text = $1 AND account_id = $2 AND deleted_at IS NULL)`,
+				req.WorkflowID, v.acct.ID).Scan(&found); err != nil || !found {
 				return err
 			}
-			found = tag.RowsAffected() > 0
-			if !found {
-				return nil
+			// A second POST leaves the row as it is: who listed the work first, and when.
+			if _, err := settings.Add(r.Context(), tx, v.acct.ID, settings.DevboxWork{WorkflowID: req.WorkflowID, Repository: repo}, v.acct.Username, a.cfg.Now()); err != nil {
+				return err
 			}
 			return audit.RecordTx(r.Context(), tx, audit.Entry{
 				CreatedAt:  a.cfg.Now(),
@@ -73,15 +70,9 @@ func (a *app) devboxDisallowWork(v viewer) http.HandlerFunc {
 		repo := strings.ToLower(r.PathValue("owner") + "/" + r.PathValue("name"))
 		var found bool
 		err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
-			tag, err := tx.Exec(r.Context(), `DELETE FROM devbox_allowed_work
-				WHERE account_id = $1 AND workflow_id::text = $2 AND repository = $3`,
-				v.acct.ID, wfID, repo)
-			if err != nil {
+			var err error
+			if found, err = settings.Delete(r.Context(), tx, v.acct.ID, settings.DevboxWork{WorkflowID: wfID, Repository: repo}); err != nil || !found {
 				return err
-			}
-			found = tag.RowsAffected() > 0
-			if !found {
-				return nil
 			}
 			return audit.RecordTx(r.Context(), tx, audit.Entry{
 				CreatedAt:     a.cfg.Now(),
@@ -90,7 +81,7 @@ func (a *app) devboxDisallowWork(v viewer) http.HandlerFunc {
 				ObjectType:    "devbox_allowed_work",
 				ObjectID:      wfID + ":" + repo,
 				Summary:       map[string]any{"workflow_id": wfID, "repository": repo},
-				DeletedCounts: map[string]int64{"devbox_allowed_work": tag.RowsAffected()},
+				DeletedCounts: map[string]int64{"devbox_allowed_work": 1},
 			})
 		})
 		if err != nil {
@@ -116,8 +107,8 @@ type devboxWorkView struct {
 
 func readDevboxWork(ctx context.Context, p *pgxpool.Pool) (*devboxWorkView, error) {
 	var out devboxWorkView
-	rows, err := p.Query(ctx, `SELECT a.workflow_id::text, w.name, a.repository FROM devbox_allowed_work a
-		JOIN workflows w ON w.id = a.workflow_id WHERE w.deleted_at IS NULL ORDER BY lower(w.name), a.repository`)
+	rows, err := p.Query(ctx, `SELECT w.id::text, w.name, a.value->>'repository' FROM settings a JOIN workflows w ON w.id = (a.value->>'workflow_id')::uuid
+		WHERE a.scope = 'devbox_work' AND w.deleted_at IS NULL ORDER BY lower(w.name), a.value->>'repository'`)
 	if err != nil {
 		return nil, err
 	}

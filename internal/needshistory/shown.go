@@ -81,9 +81,9 @@ func recordRows(ctx context.Context, tx pgx.Tx, rows pgx.Rows, phone bool) error
 const sameExposureSQL = `h.member_ids && l.group_ids AND CASE
  WHEN h.kind='proposal' AND cardinality(h.member_ids)>1 THEN
    cardinality(l.group_ids)>1 OR NOT EXISTS (
-     SELECT 1 FROM workflow_proposal_events e
-     WHERE e.account_id=h.account_id AND e.proposal_id=l.group_ids[1]
-       AND e.kind IN ('edited','reopened') AND e.at>h.shown_at)
+     SELECT 1 FROM audit e
+     WHERE e.account_id=h.account_id AND e.object_kind='workflow_proposal' AND e.object_id=l.group_ids[1]::text
+       AND e.action IN ('request.edited','request.reopened') AND e.at>h.shown_at)
  ELSE h.revision=l.revision END`
 
 func record(ctx context.Context, tx pgx.Tx, c exposure, phone bool) error {
@@ -114,7 +114,7 @@ func Phone(ctx context.Context, tx pgx.Tx, account, event int64) error {
 	rows, err := tx.Query(ctx, `SELECT e.account_id,e.card_kind,e.card_id::text,e.card_revision,
  coalesce(CASE WHEN e.card_kind='proposal' THEN (SELECT p.group_ids FROM workflow_proposals_pending p
  WHERE p.account_id=e.account_id AND p.id=e.card_id AND p.revision=e.card_revision) END,ARRAY[e.card_id])::text[],e.created_at
- FROM notification_events e WHERE e.id=$2 AND e.account_id=$1 AND e.card_kind<>'topic'
+ FROM notices e WHERE e.id=$2 AND e.account_id=$1 AND e.card_kind<>'topic'
  AND (e.card_kind<>'failed' OR EXISTS(SELECT 1 FROM bot_turns t WHERE t.id=e.card_id AND t.status='failed'))`, account, event)
 	if err != nil {
 		return err

@@ -3,7 +3,7 @@
 //
 // Each gateway process with a database writes its gateway_heartbeats row every HeartbeatEvery
 // (RunHeartbeat). The server's Watcher reads the newest row every minute; once it is older than
-// StaleAfter (DefaultStaleAfter) it opens one gateway_health_alerts row for each account holding a
+// StaleAfter (DefaultStaleAfter) it opens one notice of kind gateway_down for each account holding a
 // live gateway token, records a notification event and sends one push, never repeated while the
 // gateway stays down; a fresh heartbeat closes them, with one more push each. Before any gateway
 // has beaten (none deployed) nothing alerts. All of it is in Postgres, so every server instance
@@ -150,28 +150,29 @@ func (w *Watcher) Check(ctx context.Context) error {
 		var err error
 		stale := now.Sub(*newest) > w.staleAfter()
 		if stale {
-			// ON CONFLICT: the account already has an open alert (gateway_health_alerts_open).
-			rows, err = tx.Query(ctx, `INSERT INTO gateway_health_alerts (account_id, last_heartbeat_at, live_tokens, opened_at)
-				SELECT d.account_id, $2, count(*), $1 FROM derived_credentials d
+			// ON CONFLICT: the account already has an open alert (notices_one_open).
+			rows, err = tx.Query(ctx, `INSERT INTO notices (account_id, kind, incident_key, status, created_at, sent_at, data)
+				SELECT d.account_id, 'gateway_down', 'gateway-down', 'sent', $1, $1,
+					jsonb_build_object('last_heartbeat_at', $2::timestamptz, 'live_tokens', count(*)) FROM derived_credentials d
 				WHERE d.kind = 'gateway' AND d.revoked_at IS NULL AND (d.expires_at IS NULL OR d.expires_at > $1)
 				GROUP BY d.account_id
 				ON CONFLICT DO NOTHING
-				RETURNING id, account_id, last_heartbeat_at, live_tokens, opened_at`, now, *newest)
+				RETURNING id, account_id, (data->>'last_heartbeat_at')::timestamptz, (data->>'live_tokens')::int`, now, *newest)
 		} else {
-			rows, err = tx.Query(ctx, `UPDATE gateway_health_alerts SET recovered_at = $1 WHERE recovered_at IS NULL
-				RETURNING id, account_id, last_heartbeat_at, live_tokens, opened_at`, now)
+			rows, err = tx.Query(ctx, `UPDATE notices SET cleared_at = $1 WHERE kind = 'gateway_down' AND cleared_at IS NULL
+				RETURNING id, account_id, (data->>'last_heartbeat_at')::timestamptz, (data->>'live_tokens')::int`, now)
 		}
 		if err != nil {
 			return err
 		}
 		type alert struct {
-			id, account    int64
-			lastBeat, open time.Time
-			tokens         int
+			id, account int64
+			lastBeat    time.Time
+			tokens      int
 		}
 		alerts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (alert, error) {
 			var a alert
-			return a, r.Scan(&a.id, &a.account, &a.lastBeat, &a.tokens, &a.open)
+			return a, r.Scan(&a.id, &a.account, &a.lastBeat, &a.tokens)
 		})
 		if err != nil {
 			return err
@@ -207,7 +208,7 @@ func (w *Watcher) Check(ctx context.Context) error {
 			if r := []rune(msg); len(r) > 500 {
 				msg = string(r[:499]) + "…"
 			}
-			if _, err := w.DB.Exec(bounded, `UPDATE gateway_health_alerts SET notify_error = $2 WHERE id = $1`, n.alertID, msg); err != nil {
+			if _, err := w.DB.Exec(bounded, `UPDATE notices SET data = data || jsonb_build_object('send_error', $2::text) WHERE id = $1`, n.alertID, msg); err != nil {
 				w.logf("gateway health push (alert %d): record the error: %v", n.alertID, err)
 			}
 		}

@@ -116,7 +116,7 @@ func TestBotsSignoffProtectsAccountPassword(t *testing.T) {
 					t.Fatal("expected pending ask and slot")
 				}
 				html, _ := signoffPanel(t, s.Handler, page+"&err=password_as_secret", s.proofCookie(t))
-				assertNoLeak(t, s.DB, id, map[string]string{"panel": html, "redirect": q.Encode(), "attempts": s.SQL(t, "SELECT string_agg(a::text, ' ') FROM signoff_inline_attempts a")}, testPassword, slotToken)
+				assertNoLeak(t, s.DB, id, map[string]string{"panel": html, "redirect": q.Encode(), "attempts": s.SQL(t, "SELECT string_agg(a::text, ' ') FROM audit a")}, testPassword, slotToken)
 			}
 		}
 	}
@@ -232,7 +232,7 @@ func TestBotsSignoffRefusals(t *testing.T) {
 		t.Errorf("secret field limit: %d %s", code, q.Get("err"))
 	}
 	pending()
-	if got := s.SQL(t, "SELECT count(*)::text FROM audit_events WHERE action='approval_link.use' AND result='refused'"); got == "0" {
+	if got := s.SQL(t, "SELECT count(*)::text FROM audit WHERE action='approval_link.use' AND result='refused'"); got == "0" {
 		t.Error("expected panel refusal audit")
 	}
 

@@ -9,11 +9,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
-// What an agent approval token does to a bot, as agent_approval_token_uses.action records it.
+// What an agent approval token does to a bot, as audit.permission records it.
 const (
 	ActionBotCreate        = "bot_create"
 	ActionBotUpdate        = "bot_update"
@@ -81,12 +82,17 @@ func TokenAllows(actions []string, action string) bool {
 	return false
 }
 
+// TokenLacks is the refusal of action to a token that TokenAllows does not let do it.
+func TokenLacks(action string) *Error {
+	return Refuse(403, "this agent approval token does not allow %s: it needs %s", audit.Words(action), audit.Words(strings.Join(TokenGrants[action], " or ")))
+}
+
 // TokenScopeAllows refuses a token whose scope is narrower than every run of the account (a
 // repository, a workflow, a selection of workflows or one run): such a grant was for those runs
 // only, and must not reach any bot. Bot actions need scope all.
 func TokenScopeAllows(scope string) error {
 	if scope != "all" {
-		return forbidden("this agent approval token is scoped to %s; bot actions need a token with scope all", scope)
+		return forbidden("this agent approval token is scoped to %s; bot actions need a token with scope all", audit.Words(scope))
 	}
 	return nil
 }
@@ -123,10 +129,11 @@ func tokenMayChange(actor Actor, b Bot, actions []string) error {
 	return nil
 }
 
-// useTokenWithActions, for an agent's actor in change or changeSettings, checks under the token's row lock that it is still
-// live and allows action, records the use on botID ("": on no bot) in agent_approval_token_uses in tx, and returns
-// the token's granted actions. For anyone else it does nothing.
-func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) ([]string, error) {
+// checkToken, for an agent's actor in change or changeSettings, checks under the token's row lock that it is still
+// live and allows action on botID ("": on no bot), counts the use in tx, and returns the token's granted actions. The
+// caller records the use, with recordDirect or recordRoutine when it leaves a proposal, else with recordUse. For anyone
+// else it does nothing.
+func (s *Store) checkToken(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) ([]string, error) {
 	if actor.TokenID == "" {
 		return nil, nil
 	}
@@ -149,11 +156,7 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 		return nil, err
 	}
 	if !TokenAllows(actions, action) {
-		return nil, forbidden("this agent approval token does not allow %s: it needs %s", action, strings.Join(TokenGrants[action], " or "))
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, bot_id, action, agent_id, at, allowed)
-		VALUES ($1, $2, nullif($3, '')::uuid, $4, $5, $6, true)`, actor.TokenID, account, botID, action, caller.Clean(actor.AgentID), now); err != nil {
-		return nil, err
+		return nil, TokenLacks(action)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, actor.TokenID, now); err != nil {
 		return nil, err
@@ -161,10 +164,25 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 	return actions, nil
 }
 
-// useToken is useTokenWithActions when the caller does not need the token's full action list.
+// tokenUse is actor's use of its token for action on botID, as audit has it.
+func (s *Store) tokenUse(account int64, actor Actor, action, botID string) audit.GrantUse {
+	return audit.GrantUse{At: s.now(), Account: account, TokenID: actor.TokenID, Permission: action, AgentID: caller.Clean(actor.AgentID), BotID: botID}
+}
+
+// recordUse records the use that checkToken allowed, which left no proposal.
+func (s *Store) recordUse(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) error {
+	if actor.TokenID == "" {
+		return nil
+	}
+	return audit.RecordUse(ctx, tx, s.tokenUse(account, actor, action, botID))
+}
+
+// useToken is checkToken and recordUse, for what leaves no proposal.
 func (s *Store) useToken(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) error {
-	_, err := s.useTokenWithActions(ctx, tx, account, actor, action, botID)
-	return err
+	if _, err := s.checkToken(ctx, tx, account, actor, action, botID); err != nil {
+		return err
+	}
+	return s.recordUse(ctx, tx, account, actor, action, botID)
 }
 
 // SetHostBotTurns says, for actor, whether bots' turns may run on host, one of the account's (fleet.Registry.SetBotTurnsAllowed).
@@ -184,20 +202,17 @@ func (s *Store) RecordTokenRefusal(ctx context.Context, account int64, actor Act
 	if actor.TokenID == "" || errors.Is(err, ErrTokenInvalid) {
 		return err
 	}
-	var botRef any
+	bot := ""
 	if b, lerr := s.Get(ctx, account, ref); lerr == nil {
-		botRef = b.ID
+		bot = b.ID
 	} else if uuidRe.MatchString(ref) { // an archived one
 		if b, lerr := loadBotAny(ctx, s.DB, account, ref); lerr == nil {
-			botRef = b.ID
+			bot = b.ID
 		}
 	}
-	why := err.Error()
-	if len(why) > 500 {
-		why = why[:500]
-	}
-	if _, lerr := s.DB.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, bot_id, action, agent_id, at, allowed, refusal)
-		VALUES ($1, $2, $3, $4, $5, $6, false, $7)`, actor.TokenID, account, botRef, action, caller.Clean(actor.AgentID), s.now(), why); lerr != nil {
+	use := s.tokenUse(account, actor, action, bot)
+	use.Refusal = audit.ReasonOf(err)
+	if lerr := audit.RecordUse(ctx, s.DB, use); lerr != nil {
 		return errors.Join(err, lerr)
 	}
 	return err

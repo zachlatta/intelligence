@@ -22,7 +22,7 @@ import (
 // and seeds bots, writes their files and adds routines with the token's create action, and talks
 // to them, runs their routines and cancels their turns with launch or input, and has them reflect
 // with input or bot_edit; every use is in
-// agent_approval_token_uses. A turn's host acts for the turn it runs, and only for its own bot:
+// audit (grant.use). A turn's host acts for the turn it runs, and only for its own bot:
 // the server finds the bot from the turn and never takes one from the caller. Its file reads
 // (/api/bot-turns/{id}/files) are the one bot read that is not SQL, by design: the turn's runtime
 // boundary. A host key still reads the whole account, every bot included, through /api/sql.
@@ -194,8 +194,7 @@ func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
 			return
 		}
 		if !bot.TokenAllows(t.Actions, action) {
-			err := &bot.Error{Status: http.StatusForbidden, Msg: "this agent approval token does not allow " + action + ": it needs " + strings.Join(bot.TokenGrants[action], " or ")}
-			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))
+			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), bot.TokenLacks(action)))
 			return
 		}
 		rec := &statusRecorder{ResponseWriter: w}
@@ -213,7 +212,7 @@ func (a *app) tokenActor(w http.ResponseWriter, r *http.Request, t workflow.Agen
 	name, err := caller.ForUse(caller.WithUserAgent(r.Context(), r.UserAgent()), r.Header.Get(workflow.AgentHeader), a.cfg.Now())
 	actor := bot.Token(t.ID, name)
 	if err != nil {
-		err = &bot.Error{Status: http.StatusBadRequest, Msg: err.Error()}
+		err = bot.Refuse(http.StatusBadRequest, "%s", err)
 		botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))
 		return actor, false
 	}

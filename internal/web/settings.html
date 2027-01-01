@@ -79,16 +79,6 @@
   </div>
 </section>
 
-<section class="card" id="gate-reviews">
-  <div class="card-head"><h2>Gate verdicts</h2></div>
-  <div class="card-body">
-    <p>{{if .GateReviews}}<b>On.</b> A V1 run leaves a gate only when a reviewing agent has recorded a pass on exactly the work as it stands. An agent that worked on it outside a gate, or one that agent started, cannot be the reviewer; one that only made a small fix during a gate can. A fail sends the run back.{{else}}<b>Off.</b> V1 runs leave their gates on the orchestrator's word.{{end}}</p>
-    <p class="meta">{{if .GateReviews}}Turning it off applies at once to every run, also those under way, and to all runs created while it is off.{{else}}Turning it on applies to runs created from then on, and again to those created before it was turned off.{{end}} V2 runs always need a verdict.</p>
-    <button class="btn" type="button" data-gate-reviews="{{if .GateReviews}}off{{else}}on{{end}}">Turn {{if .GateReviews}}off{{else}}on{{end}}</button>
-    <p class="progress" role="status"></p>
-  </div>
-</section>
-
 <section class="card" id="pdw">
   <div class="card-head"><h2>PDW</h2></div>
   <div class="card-body"><p class="meta">How V2 workflows' runs reach PDW, including standing access, read-only or full, for all of them.</p>

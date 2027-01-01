@@ -19,6 +19,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
@@ -1753,8 +1756,53 @@ func hasKeptCheckout(dir, name string) bool {
 	return false
 }
 
+// dropAttachments removes the attachments the host gave the run's agents (attachment.Dir) from the directories in
+// work, a run's work directory that stays when its container has gone. A link there is the agents' own, and
+// nothing is removed through it.
+func dropAttachments(work string) error {
+	root, err := os.OpenRoot(work)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	entries, err := os.ReadDir(work)
+	errs := []error{err}
+	for _, e := range entries {
+		scratch := filepath.Join(e.Name(), filepath.Dir(attachment.Dir))
+		if st, err := root.Lstat(scratch); e.IsDir() && err == nil && st.IsDir() {
+			_ = root.Chmod(scratch, st.Mode().Perm()|0o700) // one that refuses its owner; what this cannot do fails below
+			errs = append(errs, removeTreeIn(root, filepath.Join(e.Name(), attachment.Dir)))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// removeTreeIn is removeTree for p in root, where a container that still runs can change a directory for a link
+// meanwhile: nothing outside root is removed.
+func removeTreeIn(root *os.Root, p string) error {
+	fi, err := root.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return root.Remove(p)
+	}
+	parent, err := root.OpenFile(filepath.Dir(p), os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	return removeDirIn(int(parent.Fd()), filepath.Join(root.Name(), p))
+}
+
 // keepOnlyCheckout removes all of the run directory dir but its work directory, and from that the
-// saved copies a start did not get to use (givenDirs) and, for the checkout name ("" unknown), the
+// attachments, the saved copies a start did not get to use (givenDirs) and, for the checkout name ("" unknown), the
 // clone in progress beside it (<name>.clone, Prepare). What stays is the work directory and a note
 // naming its checkout (keptName), with no record or credential.
 func keepOnlyCheckout(dir, name string) error {
@@ -1768,7 +1816,7 @@ func keepOnlyCheckout(dir, name string) error {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
-	errs = append(errs, removeGiven(filepath.Join(dir, "work")))
+	errs = append(errs, removeGiven(filepath.Join(dir, "work")), dropAttachments(filepath.Join(dir, "work")))
 	if name != "" {
 		errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", name+".clone")))
 		b, err := json.Marshal(keptCheckout{Checkout: name})
@@ -2392,6 +2440,16 @@ func gatewayNoProxy(gatewayURL string) string {
 		return ""
 	}
 	return imageNoProxy + "," + u.Hostname()
+}
+
+// RunWorkDir is the host directory mounted at WorkDir in the run's container. Its agents can change anything
+// in it, links included, so the host opens what is in it only through an os.Root of it.
+func (m *Manager) RunWorkDir(runID string) (string, error) {
+	r := m.get(runID)
+	if r == nil {
+		return "", ErrNoRun
+	}
+	return filepath.Join(r.dir, "work"), nil
 }
 
 // BotDir is the host directory mounted at BotWorkDir in a container bot's turn's container:

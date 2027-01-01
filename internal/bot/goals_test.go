@@ -115,7 +115,7 @@ func TestGoalLifecycleAuditAndFIFOPromotion(t *testing.T) {
 		t.Fatalf("after premature complete: status=%s round=%d auditDone=%v", got1.Status, got1.RoundCount, got1.AuditDone)
 	}
 	var notifCount int
-	_ = f.d.Owner.QueryRow(f.ctx, `SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann).Scan(&notifCount)
+	_ = f.d.Owner.QueryRow(f.ctx, `SELECT count(*) FROM notices WHERE account_id = $1`, f.ann).Scan(&notifCount)
 	if notifCount != 0 {
 		t.Fatalf("quiet intermediate round sent %d notifications, want 0", notifCount)
 	}
@@ -180,7 +180,7 @@ func TestGoalLifecycleAuditAndFIFOPromotion(t *testing.T) {
 	if got2.Status != GoalActive {
 		t.Fatalf("g2 should have been promoted to active, got %q", got2.Status)
 	}
-	_ = f.d.Owner.QueryRow(f.ctx, `SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).Scan(&notifCount)
+	_ = f.d.Owner.QueryRow(f.ctx, `SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).Scan(&notifCount)
 	if notifCount < 1 {
 		t.Fatalf("expected bot_alert notification on goal completion, got %d", notifCount)
 	}
@@ -281,7 +281,7 @@ func TestGoalNeedsInputAutoResumesOnOwnerReply(t *testing.T) {
 		t.Fatalf("status=%s blocked=%q", got.Status, got.BlockedReason)
 	}
 
-	if f.count(`SELECT count(*) FROM notification_events WHERE card_kind='goal' AND card_id=$1 AND card_closed_at IS NULL`, g.ID) != 1 {
+	if f.count(`SELECT count(*) FROM notices WHERE card_kind='goal' AND card_id=$1 AND cleared_at IS NULL`, g.ID) != 1 {
 		t.Fatal("missing goal notice")
 	}
 	// Owner sends a normal reply in the same thread -> auto-resumes goal and queues a goal turn!
@@ -302,7 +302,7 @@ func TestGoalNeedsInputAutoResumesOnOwnerReply(t *testing.T) {
 	}
 	// Dispatch the turn and verify the prompt carries BOTH the Active Goal and the owner's reply.
 	f.pass()
-	if f.count(`SELECT count(*) FROM notification_events WHERE card_kind='goal' AND card_id=$1 AND card_closed_at IS NOT NULL`, g.ID) != 1 {
+	if f.count(`SELECT count(*) FROM notices WHERE card_kind='goal' AND card_id=$1 AND cleared_at IS NOT NULL`, g.ID) != 1 {
 		t.Fatal("goal notice still open")
 	}
 	cmds := f.commands(hostclient.BotTurnStartKind)
@@ -456,7 +456,7 @@ func TestGoalNotificationBehavior(t *testing.T) {
 
 	countKind := func(kind string) int {
 		var n int
-		_ = f.d.Owner.QueryRow(f.ctx, `SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = $2`, f.ann, kind).Scan(&n)
+		_ = f.d.Owner.QueryRow(f.ctx, `SELECT count(*) FROM notices WHERE account_id = $1 AND kind = $2`, f.ann, kind).Scan(&n)
 		return n
 	}
 

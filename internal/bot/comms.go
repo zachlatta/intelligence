@@ -17,6 +17,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 // Channels (README, Bots: Channels): topics that the account's bots and owner talk in. A bot's post
@@ -205,16 +206,15 @@ type Reader interface {
 
 // EnsureComms makes the account's settings (bots' wakes paused) and default channels, once.
 func (s *Store) EnsureComms(ctx context.Context, account int64) error {
-	var there bool
-	if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_comms_settings WHERE account_id = $1)`, account).Scan(&there); err != nil || there {
+	if there, err := settings.Get(ctx, s.DB, account, &settings.BotWakes{}); err != nil || there {
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error { return ensureCommsTx(ctx, tx, account, s.now()) })
 }
 
 func ensureCommsTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time) error {
-	tag, err := tx.Exec(ctx, `INSERT INTO bot_comms_settings (account_id, updated_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`, account, now)
-	if err != nil || tag.RowsAffected() == 0 {
+	first, err := settings.Add(ctx, tx, account, settings.BotWakes{Paused: true}, "", now)
+	if err != nil || !first {
 		return err
 	}
 	for _, c := range defaultChannels {
@@ -228,9 +228,9 @@ func ensureCommsTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time)
 
 // CommsPaused reports whether bots' posts wake no one in the account: so until its owner says otherwise.
 func CommsPaused(ctx context.Context, q Reader, account int64) (bool, error) {
-	paused := true
-	err := q.QueryRow(ctx, `SELECT coalesce((SELECT bot_comms_paused FROM bot_comms_settings WHERE account_id = $1), true)`, account).Scan(&paused)
-	return paused, err
+	wakes := settings.BotWakes{Paused: true}
+	_, err := settings.Get(ctx, q, account, &wakes)
+	return wakes.Paused, err
 }
 
 // SetCommsPaused pauses, or lets go, the wakes that bots' posts ask for, and records the change.
@@ -240,18 +240,17 @@ func (s *Store) SetCommsPaused(ctx context.Context, account int64, actor Actor, 
 		if err := ensureCommsTx(ctx, tx, account, now); err != nil {
 			return err
 		}
-		var was bool
-		if err := tx.QueryRow(ctx, `SELECT bot_comms_paused FROM bot_comms_settings WHERE account_id = $1 FOR UPDATE`, account).Scan(&was); err != nil {
+		var was settings.BotWakes
+		if _, err := settings.Lock(ctx, tx, account, &was); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_comms_settings SET bot_comms_paused = $2, updated_by = $3, updated_at = $4 WHERE account_id = $1`,
-			account, paused, actor.Name, now); err != nil {
+		if err := settings.Put(ctx, tx, account, settings.BotWakes{Paused: paused}, actor.Name, now); err != nil {
 			return err
 		}
-		if paused != was {
+		if paused != was.Paused {
 			if err := audit.RecordTx(ctx, tx, audit.Entry{
 				CreatedAt: now, AccountID: audit.AccountID(account), Action: "bot_comms.update", ObjectType: "bot_comms", ObjectID: "bot_comms_settings",
-				Summary: map[string]any{"before": map[string]any{"paused": was}, "after": map[string]any{"paused": paused}, "changed_fields": []string{"paused"}},
+				Summary: map[string]any{"before": map[string]any{"paused": was.Paused}, "after": map[string]any{"paused": paused}, "changed_fields": []string{"paused"}},
 			}); err != nil {
 				return err
 			}

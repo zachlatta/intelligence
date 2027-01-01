@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// RefusalLimiter bounds how many refused attempts are written to audit_events, so repeated ones
+// RefusalLimiter bounds how many refused attempts are written to audit, so repeated ones
 // cannot fill a table nobody can delete from: per caller, and per account. Callers who are not
 // signed in have a limit of their own on each account (and one between them on none), so neither
 // their flood nor another account's hides what an account's own callers were refused.
@@ -105,7 +105,7 @@ func (l *RefusalLimiter) evictOldest() {
 	delete(l.callers, oldest)
 }
 
-// RecordRefusal writes a refused attempt of caller to audit_events, if limiter allows it, and
+// RecordRefusal writes a refused attempt of caller to audit, if limiter allows it, and
 // reports whether it did. A row that follows some left out says how many (left_out_before).
 func RecordRefusal(ctx context.Context, db *pgxpool.Pool, limiter *RefusalLimiter, caller string, e Entry) (bool, error) {
 	scope := ""

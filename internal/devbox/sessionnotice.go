@@ -2,11 +2,11 @@ package devbox
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/settings"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -35,12 +35,11 @@ func (r *Reconciler) tellTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, 
 // ownerTime is at in the zone the account's owner last used, else UTC, for a notice.
 func ownerTime(ctx context.Context, tx pgx.Tx, account int64, at time.Time) (string, error) {
 	loc := time.UTC
-	var name string
-	err := tx.QueryRow(ctx, `SELECT time_zone FROM owner_time_zones WHERE account_id = $1`, account).Scan(&name)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	var zone settings.OwnerTimeZone
+	if _, err := settings.Get(ctx, tx, account, &zone); err != nil {
 		return "", err
 	}
-	if l, lerr := time.LoadLocation(name); err == nil && lerr == nil {
+	if l, err := time.LoadLocation(zone.TimeZone); err == nil {
 		loc = l
 	}
 	return at.In(loc).Format("Mon 2 Jan, 3:04 PM MST"), nil

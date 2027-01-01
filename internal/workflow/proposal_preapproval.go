@@ -293,7 +293,7 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 				if !claimed {
 					return nil
 				}
-				notLive = forbidden("nothing was filed: autoApprove needs the owner's pre-approval, a live agent approval token (%s) or the session of the bot whose turn files it. Leave autoApprove out to have the owner decide", AgentTokenHeader)
+				notLive = forbidden("nothing was filed: autoApprove needs the owner's pre-approval, a live agent approval token (%s) or the session of the bot whose turn files it. Leave autoApprove out to have the owner decide", audit.Words(AgentTokenHeader))
 			}
 			if claimed {
 				return notLive
@@ -436,22 +436,22 @@ func filedBefore(ctx context.Context, tx pgx.Tx, account int64, proposer, agent,
 	return out, nil
 }
 
-// accountWorkflowRef is workflow id for a log row, or nil when the account has none by it.
-func (e *Engine) accountWorkflowRef(ctx context.Context, account int64, id string) any {
+// accountWorkflowRef is workflow id for a log row, or "" when the account has none by it.
+func (e *Engine) accountWorkflowRef(ctx context.Context, account int64, id string) string {
 	if !uuidRe.MatchString(id) {
-		return nil
+		return ""
 	}
 	var ok bool
 	if err := e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflows WHERE id = $1 AND account_id = $2)`, id, account).Scan(&ok); err != nil || !ok {
-		return nil
+		return ""
 	}
 	return id
 }
 
 // preapprovalTx is the action of live token t that covers proposal p, which t's holder files, or why none does.
 func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p proposalRow) (string, error) {
-	no := func(why string) (string, error) {
-		return "", forbidden("this agent's grant does not pre-approve this proposal: %s", why)
+	no := func(why string, a ...any) (string, error) {
+		return "", forbidden("this agent's grant does not pre-approve this proposal: %s", bad(why, a...))
 	}
 	if p.op == ChannelPost {
 		return "", errChannelPostOwnerOnly
@@ -462,7 +462,7 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 	if p.hasSecretSlots {
 		return no("it declares secret slots, which only the owner fills")
 	}
-	outside := "it allows " + strings.Join(t.Actions, ", ") + " in its scope (" + AgentTokenScopeLabel(t.Scope, t.ScopeValue) + ")"
+	outside := bad("it allows %s in its scope (%s)", t.allows(), AgentTokenScopeLabel(t.Scope, t.ScopeValue))
 	if settingsActions(p.op) != nil {
 		return preapproveSetting(t, p)
 	}
@@ -472,7 +472,7 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 		case t.BotID != "":
 			return no("a bot's own session never changes bots")
 		case t.Scope != AgentTokenScopeAll || !t.HasAction(grant):
-			return no(p.op + " needs " + grant + " with scope all; " + outside)
+			return no("%s needs %s with scope all; %s", audit.Words(p.op), audit.Words(grant), outside)
 		}
 		var will struct {
 			Primary bool `json:"primary"`
@@ -513,18 +513,18 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 		if t.HasAction(AgentTokenProposalAutoApprove) && inScope {
 			return AgentTokenProposalAutoApprove, nil
 		}
-		return no("starting this run needs launch for this workflow, or proposal-auto-approve; " + outside)
+		return no("starting this run needs launch for this workflow, or proposal-auto-approve; %s", outside)
 	}
 	if p.op != "delete" {
 		if why := beyondPreapproval(was, will); why != "" {
-			return no(why + ", which only the owner approves")
+			return no("%s, which only the owner approves", audit.Words(why))
 		}
 	}
 	if p.op == "create" && t.HasAction(AgentTokenCreate) {
 		return AgentTokenCreate, nil
 	}
 	if !t.HasAction(AgentTokenProposalAutoApprovePrivileged) || !inScope {
-		return no("this change needs proposal-auto-approve-privileged; " + outside)
+		return no("this change needs proposal-auto-approve-privileged; %s", outside)
 	}
 	if p.op != "create" {
 		// What changes a workflow changes the variants that follow it.
@@ -683,7 +683,7 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 	now := e.Now()
 	actor := agentTokenActorLabel(cur, agentID)
 	out := AgentTokenProposalResult{ProposalID: p.id, Status: "applied", Revision: p.rev, WorkflowID: p.workflowID()}
-	stale := func(what string) (AgentTokenProposalResult, error) {
+	stale := func(what audit.Words) (AgentTokenProposalResult, error) {
 		*refusal = conflict("proposal is stale; %s changed", what)
 		_, err := tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'stale', decided_at = $2 WHERE id = $1`, p.id, now)
 		return AgentTokenProposalResult{}, err
@@ -696,7 +696,7 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 			return AgentTokenProposalResult{}, err
 		}
 		if isStale {
-			return stale(ProposalNoun(p.op))
+			return stale(audit.Words(ProposalNoun(p.op)))
 		}
 	} else if IsGroupOperation(p.op) {
 		var changed string
@@ -705,7 +705,7 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 			return AgentTokenProposalResult{}, err
 		}
 		if changed != "" {
-			*refusal = conflict("proposal is stale; %s %s changed (nothing was changed)", groupNoun(p.op), changed)
+			*refusal = conflict("proposal is stale; %s %s changed (nothing was changed)", audit.Words(groupNoun(p.op)), changed)
 			_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'stale', decided_at = $2 WHERE id = $1`, p.id, now)
 			return AgentTokenProposalResult{}, err
 		}
@@ -766,25 +766,17 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 			return AgentTokenProposalResult{}, err
 		}
 	}
-	if err := approvedWithTokenTx(ctx, tx, cur, actor, agentID, p.id, p.rev, now); err != nil {
+	if err := settledWithTokenTx(ctx, tx, cur, "approved", actor, agentID, p.id, p.rev, now); err != nil {
 		return AgentTokenProposalResult{}, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-		return AgentTokenProposalResult{}, err
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses
-		(token_id, account_id, run_id, workflow_id, proposal_id, bot_id, action, agent_id, at, allowed, bot_turn_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10)`,
-		cur.ID, cur.Account, nullableUUID(out.StartedRunID), nullableUUID(out.WorkflowID), p.id, nullableUUID(out.BotID), action, agentID, now, botTurnOf(ctx))
-	return out, err
+	return out, usedTokenTx(ctx, tx, audit.GrantUse{At: now, Account: cur.Account, TokenID: cur.ID, Permission: action, AgentID: agentID,
+		RunID: uuidOnly(out.StartedRunID), WorkflowID: uuidOnly(out.WorkflowID), BotID: uuidOnly(out.BotID), RequestID: p.id})
 }
 
-func approvedWithTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, actor, agentID, proposalID string, rev int, now time.Time) error {
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-		(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at, caller)
-		VALUES ($1, $2, 'approved', $3, $4, $5, $6, $7, $8, true, $9, $10)`,
-		proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, now, audit.Caller(ctx))
-	return err
+// settledWithTokenTx records what an agent did (kind) to revision rev of a proposal with token cur, on the owner's behalf.
+func settledWithTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, kind, actor, agentID, proposalID string, rev int, now time.Time) error {
+	return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: cur.Account, ID: proposalID, Kind: kind, Actor: actor, Revision: rev,
+		OnBehalfOf: true, AgentID: agentID, TokenID: cur.ID, BotID: uuidOnly(cur.BotID), TurnID: botTurnID(ctx)})
 }
 
 func (e *Engine) startProposedRunWithTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, agentID string, p proposalRow, verifyErr error) (string, error) {
@@ -823,7 +815,7 @@ func (e *Engine) applyBotProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur
 	if owners, err := postsToMainChanges(p.op, p.before, p.proposed); err != nil {
 		return "", nil, false, err
 	} else if owners && !cur.HasAction(AgentTokenBotEdit) {
-		return "", nil, false, forbidden("this proposal chooses whether a routine posts to the main chat: only the owner, or a token with %s, approves it", AgentTokenBotEdit)
+		return "", nil, false, forbidden("this proposal chooses whether a routine posts to the main chat: only the owner, or a token with %s, approves it", audit.Words(AgentTokenBotEdit))
 	}
 	botID := ""
 	if p.bid != nil {
@@ -854,10 +846,12 @@ type DirectWrite struct {
 	Before, Proposed, After         []byte // snapshots as a proposal of Operation has them
 	OwnerBotID, OwnerBotSlug        string
 	TokenBotID                      string // for a bot's own session
+	// Use is the token's use of it, which the caller allowed and counted in tx under the token's lock.
+	Use audit.GrantUse
 }
 
-// RecordDirectWriteTx keeps w as a proposal that its grant pre-approved, applied as it was made, and links the
-// token's use of it, which the caller recorded last in tx under the token's lock.
+// RecordDirectWriteTx keeps w as a proposal that its grant pre-approved, applied as it was made, and records the
+// token's use of it.
 func RecordDirectWriteTx(ctx context.Context, tx pgx.Tx, now time.Time, w DirectWrite) error {
 	agentID := w.AgentID
 	actor := agentTokenActorLabel(AgentToken{ID: w.TokenID}, agentID)
@@ -879,12 +873,11 @@ func RecordDirectWriteTx(ctx context.Context, tx pgx.Tx, now time.Time, w Direct
 		cmp.Or(targetObjectID(w.Operation, w.After), targetObjectID(w.Operation, w.Before))).Scan(&id); err != nil {
 		return err
 	}
-	if err := approvedWithTokenTx(ctx, tx, AgentToken{ID: w.TokenID, Account: w.Account, BotID: w.TokenBotID}, actor, agentID, id, 1, now); err != nil {
+	if err := settledWithTokenTx(ctx, tx, AgentToken{ID: w.TokenID, Account: w.Account, BotID: w.TokenBotID}, "approved", actor, agentID, id, 1, now); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE agent_approval_token_uses SET proposal_id = $2
-		WHERE id = (SELECT max(id) FROM agent_approval_token_uses WHERE token_id = $1 AND allowed)`, w.TokenID, id)
-	return err
+	w.Use.RequestID = id
+	return audit.RecordUse(ctx, tx, w.Use)
 }
 
 // shortSummary is s as a proposal's one-line summary.

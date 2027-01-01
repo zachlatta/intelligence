@@ -90,8 +90,8 @@ var waitOver = `(n.created_at <= ` + graceBefore + ` AND CASE split_part(n.decis
 		AND NOT (r.status IN ('succeeded', 'failed', 'canceled', 'stalled') AND coalesce(r.finished_at, r.updated_at) <= ` + graceBefore + `))
 	WHEN 'routine' THEN NOT EXISTS (SELECT 1 FROM bot_routines r WHERE r.id = split_part(n.decision, ' ', 3)::uuid AND (r.status = 'active' OR r.updated_at > ` + graceBefore + `))
 		AND NOT EXISTS (SELECT 1 FROM bot_turns t WHERE t.routine_id = split_part(n.decision, ' ', 3)::uuid AND t.status IN ('queued', 'starting', 'running'))
-		AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.account_id = g.account_id AND a.object_type = 'bot_routine' AND a.object_id = split_part(n.decision, ' ', 3)
-			AND a.action = 'bot_routine.delete' AND a.created_at > ` + graceBefore + `)
+		AND NOT EXISTS (SELECT 1 FROM audit a WHERE a.account_id = g.account_id AND a.object_kind = 'bot_routine' AND a.object_id = split_part(n.decision, ' ', 3)
+			AND a.action = 'bot_routine.delete' AND a.at > ` + graceBefore + `)
 	ELSE split_part(n.decision, ' ', 2)::timestamptz <= ` + graceBefore + ` END)`
 
 var graceBefore = fmt.Sprintf(`$1::timestamptz - interval '%d seconds'`, int(waitOverGrace.Seconds()))

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -83,7 +84,7 @@ func onlyZachAnswers(ctx context.Context, tx pgx.Tx, r run) error {
 	case by == "credential":
 		return conflict("this run asks for a credential only Zach can give: answer it on its page")
 	case by != "":
-		return conflict("this run's ask is blocked by %s (%s), which only Zach can answer, on its page: nothing was sent", by, blockedByMeaning[by])
+		return conflict("this run's ask is blocked by %s (%s), which only Zach can answer, on its page: nothing was sent", audit.Words(by), audit.Words(blockedByMeaning[by]))
 	}
 	return nil
 }
@@ -235,19 +236,25 @@ func (e *Engine) alertAskTx(ctx context.Context, tx pgx.Tx, r run, note string, 
 	// A notice that was closed, or is about to be (webpush.CloseCards), since the run was answered or approved
 	// after this ask, tells him nothing any more.
 	var told bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM notification_events WHERE ask_event_id = $1 AND kind = 'workflow_ask'
-			AND card_closed_at IS NULL AND (NOT $2 OR ask_escalated AND body = $3))
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM notices WHERE run_id = $4 AND kind = 'workflow_ask' AND (data->>'ask')::bigint = $1
+			AND cleared_at IS NULL AND (NOT $2 OR data ? 'escalated' AND body = $3))
 		AND NOT EXISTS (SELECT 1 FROM workflow_run_events WHERE run_id = $4 AND id > $1 AND kind IN ('reply', 'denied', 'signoff_approved'))`,
 		ask, escalated, strings.TrimSpace(p.msg.Body), r.ID).Scan(&told); err != nil || told {
 		return err
 	}
-	if !escalated { // the new notice stands for the ask now (notification_events_ask_once); the old one keeps it as its card_revision
-		if _, err := tx.Exec(ctx, `UPDATE notification_events SET ask_event_id = NULL WHERE ask_event_id = $1 AND NOT ask_escalated`, ask); err != nil {
+	ev := webpush.NotificationEvent{Kind: "workflow_ask", Data: map[string]any{}}
+	if ask != 0 {
+		ev.Data["ask"] = ask
+	}
+	if escalated {
+		ev.Data["escalated"] = true
+	} else if ask != 0 { // the new notice stands for the ask now (notices_once); the old one keeps it as its card_revision
+		ev.DedupeKey = fmt.Sprintf("ask:%d", ask)
+		if _, err := tx.Exec(ctx, `UPDATE notices SET dedupe_key = NULL, data = data - 'ask' WHERE account_id = $1 AND dedupe_key = $2`, r.Account, ev.DedupeKey); err != nil {
 			return err
 		}
 	}
-	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, label, &p.msg,
-		webpush.NotificationEvent{Kind: "workflow_ask", AskEventID: ask, AskEscalated: escalated})
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, label, &p.msg, ev)
 	if e.Push != nil {
 		addPush(ctx, p)
 	}
@@ -332,7 +339,7 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 			return forbidden("this run is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}
 		if r.Status != Waiting && r.Status != ParkedSignoff {
-			return conflict("this run is %s, not waiting on an ask or sign-off", r.Status)
+			return conflict("this run is %s, not waiting on an ask or sign-off", audit.Words(r.Status))
 		}
 		now := e.Now()
 		if err := askUnchanged(ctx, tx, cur.Account, r.ID, now); err != nil {
@@ -359,22 +366,10 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 		if err := e.alertAskTx(ctx, tx, r, pushNote, true); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, r.ID, r.WorkflowID, AgentTokenEscalate, agentID, now, botTurnOf(ctx))
-		return err
+		return e.usedAgentToken(ctx, tx, cur, r, AgentTokenEscalate, agentID)
 	})
 	if err != nil {
-		var runRef, wfRef any
-		if uuidRe.MatchString(runID) {
-			var wf string
-			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
-				runRef, wfRef = runID, wf
-			}
-		}
-		return e.recordAgentTokenRefusal(ctx, t, AgentTokenEscalate, agentID, runRef, wfRef, "", err, "no such run in this account")
+		return e.refusedAgentToken(ctx, t, AgentTokenEscalate, agentID, runID, err)
 	}
 	flushPushes()
 	return nil
@@ -398,7 +393,7 @@ func (e *Engine) cancelWithAgentToken(ctx context.Context, t AgentToken, runID, 
 			return ErrAgentTokenInvalid
 		}
 		if !cur.HasAction(AgentTokenLaunch) {
-			return forbidden("this agent approval token does not allow %s (needed to cancel runs it owns or started; it allows %s)", AgentTokenLaunch, strings.Join(cur.Actions, ", "))
+			return forbidden("this agent approval token does not allow %s (needed to cancel runs it owns or started; it allows %s)", audit.Words(AgentTokenLaunch), cur.allows())
 		}
 		r, err := e.lockQueueAndRun(ctx, tx, cur.Account, runID)
 		if err != nil {
@@ -425,23 +420,10 @@ func (e *Engine) cancelWithAgentToken(ctx context.Context, t AgentToken, runID, 
 		if err := e.cancelRunTx(actx, tx, r, reason); err != nil {
 			return err
 		}
-		now := e.Now()
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, r.ID, r.WorkflowID, AgentTokenCancel, agentID, now, botTurnOf(ctx))
-		return err
+		return e.usedAgentToken(ctx, tx, cur, r, AgentTokenCancel, agentID)
 	})
 	if err != nil {
-		var runRef, wfRef any
-		if uuidRe.MatchString(runID) {
-			var wf string
-			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
-				runRef, wfRef = runID, wf
-			}
-		}
-		return e.recordAgentTokenRefusal(ctx, t, AgentTokenCancel, agentID, runRef, wfRef, "", err, "no such run in this account")
+		return e.refusedAgentToken(ctx, t, AgentTokenCancel, agentID, runID, err)
 	}
 	e.wakeWaitersBestEffort(ctx, t.Account, runID, endedTitle, Canceled)
 	e.reconcileDependenciesBestEffort(ctx)

@@ -218,7 +218,7 @@ func TestBotsOwnRoutinesArePreApproved(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := func(id string) string {
-		return ts.oneText(t, `SELECT p.operation || ' ' || p.status || ' ' || p.pre_approval || ' ' || coalesce((SELECT string_agg(e.kind || ':' || (e.bot_turn_id = $2::uuid)::text, ',') FROM workflow_proposal_events e WHERE e.proposal_id = p.id), '')
+		return ts.oneText(t, `SELECT p.operation || ' ' || p.status || ' ' || p.pre_approval || ' ' || coalesce((SELECT string_agg((e.data->>'decision') || ':' || (e.turn_id = $2::uuid)::text, ',') FROM audit e WHERE e.action = 'request.decided' AND e.request_id = p.id), '')
 			|| ' ' || (p.asker_told_at IS NOT NULL)::text FROM workflow_proposals p WHERE p.id = $1`, id, started.TurnID)
 	}
 	file := func(agent string, body map[string]any) filedForTest {
@@ -250,7 +250,7 @@ func TestBotsOwnRoutinesArePreApproved(t *testing.T) {
 	if got := record(own.ID); got != "bot_routine_update applied own_routine approved:true true" {
 		t.Errorf("on record as %q", got)
 	}
-	if got := ts.oneText(t, `SELECT count(*) FROM audit_events WHERE action = 'bot_routine.update' AND object_id = $1`, mine.ID); got != "1" {
+	if got := ts.oneText(t, `SELECT count(*) FROM audit WHERE action = 'bot_routine.update' AND object_id = $1`, mine.ID); got != "1" {
 		t.Errorf("%s audit rows of the change", got)
 	}
 	if got := ts.oneText(t, `SELECT count(*) FROM needs_you`); got != "0" {
@@ -398,7 +398,7 @@ func TestModelGroupAndPlanProposals(t *testing.T) {
 	}
 
 	// a provider's plan
-	plan := `SELECT enabled FROM provider_plan_settings WHERE provider = 'claude'`
+	plan := `SELECT value->>'enabled' FROM settings WHERE scope = 'provider' AND key = 'claude'`
 	off := fileMCP(t, h, token, map[string]any{"operation": "plan_update", "summary": "Stop paying for it", "plan": map[string]any{"provider": "claude", "enabled": false}})
 	if got := ts.oneText(t, plan); got != "" {
 		t.Fatalf("before approval the plan is %q", got)
@@ -414,7 +414,7 @@ func TestModelGroupAndPlanProposals(t *testing.T) {
 	if got := ts.oneText(t, plan); got != "true" {
 		t.Errorf("undone the plan is %q", got)
 	}
-	if got := ts.oneText(t, `SELECT string_agg(DISTINCT action, ' ') FROM audit_events WHERE action LIKE 'model_group.%' OR action LIKE 'provider_plan.%'`); got != "model_group.create model_group.delete model_group.restore model_group.update provider_plan.update" {
+	if got := ts.oneText(t, `SELECT string_agg(DISTINCT action, ' ') FROM audit WHERE action LIKE 'model_group.%' OR action LIKE 'provider_plan.%'`); got != "model_group.create model_group.delete model_group.restore model_group.update provider_plan.update" {
 		t.Errorf("audited: %q", got)
 	}
 

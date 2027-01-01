@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -26,7 +27,7 @@ import (
 // of a nested sandbox; never a fetch, a JSON body, a bearer credential or a named cross-site
 // origin), names the version of the request the panel showed, may only keep or narrow what was
 // asked, and is refused for a request holding a permission this panel does not know. Every
-// decision tried is recorded in agent_token_inline_attempts.
+// decision tried is recorded in audit (request.password_try).
 
 const embedScopeAgentToken = "agent_token"
 
@@ -453,7 +454,7 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 		back := func(key, value string) {
 			http.Redirect(w, r, embedRedirectURL("/embed/agent-tokens/"+id, tok, r.PostForm.Get("theme"), keepCompact(r, url.Values{key: {value}})), http.StatusSeeOther)
 		}
-		record := func(outcome, detail string) {
+		record := func(outcome string, detail audit.Words) {
 			if err := a.wf.RecordAgentTokenInlineAttempt(ctx, v.acct.ID, id, action, outcome, detail); err != nil {
 				log.Printf("agent token %s: record inline %s attempt: %v", id, action, err)
 			}
@@ -492,22 +493,22 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 		var refusal *workflow.Refusal
 		switch {
 		case err == nil:
-			record(map[string]string{"approve": "approved", "deny": "denied"}[action], strings.TrimSpace(decision.Note))
+			record(map[string]string{"approve": "approved", "deny": "denied"}[action], "") // the note is on the token
 			back("decided", action)
 		case errors.Is(err, workflow.ErrAgentTokenChanged):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			panelConflict(w, r)
 		case errors.Is(err, workflow.ErrAgentTokenTooWide):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "too_wide")
 		case errors.Is(err, workflow.ErrAgentTokenNarrowing):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "narrowing")
 		case errors.Is(err, workflow.ErrAgentTokenUnfamiliar):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "unfamiliar")
 		case errors.Is(err, workflow.ErrNotFound), errors.As(err, &refusal):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "refused")
 		default:
 			log.Printf("agent token %s: inline %s: %v", id, action, err)

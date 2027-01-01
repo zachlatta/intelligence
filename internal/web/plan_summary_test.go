@@ -201,7 +201,7 @@ func TestPlansSummaryPage(t *testing.T) {
 	if r := call(t, h, "PUT", feeRoute, sampleFees, sameOriginFetch); r.Code != 204 {
 		t.Fatal(r.Code)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=true WHERE provider='muse';
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE settings SET value='{"enabled":true}' WHERE scope='provider' AND key='muse';
  INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES ('muse','muse@example.com',now(),now());
  INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES ('host-1','muse','muse@example.com',true,now())`); err != nil {
 		t.Fatal(err)

@@ -83,6 +83,9 @@ type Engine struct {
 	// ContainerRuntime lets a workflow with runtime v2 start runs, each in its own container placed
 	// by the pool scheduler (WORKFLOW_CONTAINER_RUNTIME; container_runs.go). Off, they are refused.
 	ContainerRuntime bool
+	// HostRuntimeOff (WORKFLOW_HOST_RUNTIME=off) starts no new V1 run and saves no V1 workflow; V1 runs that
+	// are open go on to their end (host_runtime.go).
+	HostRuntimeOff bool
 	// ContainerReleases enables devbox-native V2 container merge queue releases (DB-sealed
 	// .intelligence/release.json, ephemeral fenced container trains on any online V2 host) for
 	// repositories without a legacy BindReleases env setup.
@@ -157,7 +160,7 @@ var ErrNotFound = errors.New("not found")
 
 // Refusal is a request that cannot be done as asked. Conflict: not in the run's present state;
 // Forbidden: caller is not authorized for this action (else the request itself is wrong). Msg is
-// meant for whoever asked, an agent or a person.
+// meant for whoever asked, an agent or a person. Reason is Msg without what they wrote (audit.Reason).
 type Refusal struct {
 	Conflict  bool
 	Forbidden bool
@@ -167,14 +170,24 @@ type Refusal struct {
 	HostNotReady    bool
 	ScheduleOverlap bool // Run now skipped because a run of this schedule is still active
 	Msg             string
+	Reason          audit.Words
 }
 
 func (r *Refusal) Error() string { return r.Msg }
 
-func bad(format string, a ...any) error { return &Refusal{Msg: fmt.Sprintf(format, a...)} }
+// AuditReason is why, as audit keeps it.
+func (r *Refusal) AuditReason() audit.Words { return r.Reason }
+
+// saying keeps the kind of refusal that r is. format is a constant: what it does not say itself is in a.
+func (r Refusal) saying(format string, a ...any) *Refusal {
+	r.Msg, r.Reason = fmt.Sprintf(format, a...), audit.Reason(format, a...)
+	return &r
+}
+
+func bad(format string, a ...any) error { return Refusal{}.saying(format, a...) }
 
 func forbidden(format string, a ...any) error {
-	return &Refusal{Forbidden: true, Msg: fmt.Sprintf(format, a...)}
+	return Refusal{Forbidden: true}.saying(format, a...)
 }
 
 // Credential errors are permanent input refusals, including when wrapped by
@@ -186,7 +199,7 @@ func credentialRefusal(err error) error {
 	return err
 }
 func conflict(format string, a ...any) error {
-	return &Refusal{Conflict: true, Msg: fmt.Sprintf(format, a...)}
+	return Refusal{Conflict: true}.saying(format, a...)
 }
 
 // Run statuses.
@@ -445,7 +458,7 @@ func lockWorkflowAccount(ctx context.Context, tx pgx.Tx, account int64) error {
 // applyWorkflowState is the sole workflow persistence path for direct writes and
 // reviewed approval/undo. The caller holds the account and current workflow locks.
 // Deletion preserves the definition version; creates, updates and restores save a
-// new immutable definition. Each is audited here (audit_events). All deletion paths use terminal
+// new immutable definition. Each is audited here. All deletion paths use terminal
 // status, not timestamps.
 func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int64, id string, current, target *WorkflowState) (string, *WorkflowState, error) {
 	s := *target
@@ -490,6 +503,9 @@ func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int6
 	s.Definition = s.Definition.normalized()
 	if err := s.Definition.Validate(); err != nil {
 		return "", nil, bad("%s", err)
+	}
+	if err := e.refuseV1Workflow(s.Definition); err != nil {
+		return "", nil, err
 	}
 	if err := validateModelTokens(ctx, tx, account, s.Definition); err != nil {
 		return "", nil, err
@@ -907,15 +923,15 @@ func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, in
 			return nil, err
 		}
 		if none {
-			return nil, &Refusal{HostNotReady: true, Msg: fmt.Sprintf("treeSource repository %s is not reported on host %s%s",
-				d.Project.TreeSource.Directory, host, reportedReposHint("", nil))}
+			return nil, Refusal{HostNotReady: true}.saying("treeSource repository %s is not reported on host %s%s",
+				d.Project.TreeSource.Directory, host, reportedReposHint("", nil))
 		}
 		return nil, bad("treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, host)
 	}
 	content, err := e.fetchGitFileFromHost(ctx, host, treeDir, hdr.commitSHA, d.Project.TreeSource.Path)
 	if err != nil {
-		return nil, &Refusal{HostNotReady: outlineReadRetryable(err),
-			Msg: fmt.Sprintf("could not verify contract_tree against Git (%s@%s): %s", d.Project.TreeSource.Path, hdr.commitSHA, err)}
+		return nil, Refusal{HostNotReady: outlineReadRetryable(err)}.saying("could not verify contract_tree against Git (%s@%s): %s",
+			d.Project.TreeSource.Path, hdr.commitSHA, err)
 	}
 	return &verifiedTreeData{
 		host:    host,
@@ -1085,6 +1101,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		runtime := d.EffectiveRuntime()
 		if runtime == RuntimeContainer {
 			id, err = e.startContainerRunTx(ctx, tx, account, workflowID, version, d, input, chosen, explicitRepo, requestedAt, deps, launch)
+			return err
+		}
+		if err := e.refuseV1Run(d); err != nil {
 			return err
 		}
 		if withoutEnvironmentFrom(ctx) {
@@ -3123,7 +3142,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 	}
 	if r.Status != Waiting && r.Status != Stalled && r.Status != ParkedSignoff && !ahead.Open {
-		return conflict("this run is not waiting for a reply (%s)", r.Status)
+		return conflict("this run is not waiting for a reply (%s)", audit.Words(r.Status))
 	}
 	if actor.KeyID != "" {
 		if err := onlyZachAnswers(ctx, tx, r); err != nil {
@@ -3137,7 +3156,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		// A stalled run was at work, so its latest ask is over, unless that was made ahead and is still open.
 		if curAsk != wantAsk || (r.Status == Stalled && !ahead.Open) {
-			return conflict("%s", questionAnswered)
+			return conflict(questionAnswered)
 		}
 	}
 	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
@@ -3146,7 +3165,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	hold := signoffHoldFrom(ctx)
 	if hold != "" && !approve {
-		return bad("a hold goes with an approval: %s", holdForms)
+		return bad("a hold goes with an approval: %s", audit.Words(holdForms))
 	}
 	if approve && strings.TrimSpace(text) == "" {
 		text = "Approved"
@@ -3698,10 +3717,10 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 	}
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
-		return false, conflict("additional input cannot be sent to a finished run (%s)", r.Status)
+		return false, conflict("additional input cannot be sent to a finished run (%s)", audit.Words(r.Status))
 	case WaitingDependency, DependencyBlocked, Queued, FindingProject, StartingOrchestrator, Running, Stalled:
 	default:
-		return false, conflict("additional input cannot be sent in status %s", r.Status)
+		return false, conflict("additional input cannot be sent in status %s", audit.Words(r.Status))
 	}
 	// Enrolled host names can be reused. Hold ownership until the message commits.
 	var host string
@@ -3946,7 +3965,7 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason string) error {
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
-		return conflict("this run is already over (%s)", r.Status)
+		return conflict("this run is already over (%s)", audit.Words(r.Status))
 	}
 	if err := e.cancelFixedAction(ctx, tx, r); err != nil {
 		return err

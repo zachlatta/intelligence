@@ -154,7 +154,7 @@ func TestRouteV1GatesAtEarlierCommits(t *testing.T) {
 	verdict(earlier, 1, "commit", strings.Repeat("9", 40), runner.GatePass)
 	verdict(earlier, 2, "report", strings.Repeat("9", 64), runner.GatePass)
 	unchecked := held()
-	g.exec("INSERT INTO gate_passes(account_id,run_id,step,unchecked,passed_at) VALUES(1,$1,1,'the setting for gate verdicts was off',$2)", unchecked, g.now)
+	g.exec("INSERT INTO gate_passes(account_id,run_id,step,unchecked,passed_at) VALUES(1,$1,1,$2,$3)", unchecked, uncheckedOldClient, g.now)
 	failed := held()
 	verdict(failed, 1, "commit", g.signed(failed), runner.GateFail)
 	for name, id := range map[string]string{"earlier": earlier, "unchecked": unchecked, "failed": failed} {

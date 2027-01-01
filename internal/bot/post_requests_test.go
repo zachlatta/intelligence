@@ -51,10 +51,10 @@ func TestAGoalGoesOnAsItsRequestIsSettled(t *testing.T) {
 			state := func(id string) string {
 				return f.count1(`SELECT status || ' ' || request_outcome FROM bot_owner_posts WHERE id = '` + id + `'`)
 			}
-			if f.count(`SELECT count(*) FROM notification_events WHERE card_post_id=$1 AND card_closed_at IS NOT NULL`, post) != 1 {
+			if f.count(`SELECT count(*) FROM notices WHERE card_post_id=$1 AND cleared_at IS NOT NULL`, post) != 1 {
 				t.Error("linked notice remained")
 			}
-			if f.count(`SELECT count(*) FROM notification_events WHERE card_post_id=$1 AND card_closed_at IS NULL`, next) != 1 {
+			if f.count(`SELECT count(*) FROM notices WHERE card_post_id=$1 AND cleared_at IS NULL`, next) != 1 {
 				t.Error("promoted notice missing")
 			}
 			if got := state(post); got != "withdrawn "+c.outcome {
@@ -194,14 +194,14 @@ func TestADecisionAboutARequestGoesOutAtEachLevel(t *testing.T) {
 	state := func(post string) string {
 		return f.count1(`SELECT status || ' ' || urgency || ' ' || request_kind || ' ' || request_outcome FROM bot_owner_posts WHERE id = '` + post + `'`)
 	}
-	ask := func(title, urgency, request, event, posted string) string {
+	ask := func(title, urgency, request, posted string) string {
 		t.Helper()
 		n := f.notify(turn, Notice{Title: title, Body: "It cannot wait long.", Reason: ReasonDecision, Urgency: urgency, Request: request})
 		if !n.Notified || n.Post != PostPosted {
 			t.Fatalf("%s: %+v, want it posted and told", title, n)
 		}
-		if got := f.count1(`SELECT urgency || ' ' || alert_level FROM notification_events WHERE title LIKE '%` + title + `%'`); got != event {
-			t.Errorf("%s: told as %q, want %q", title, got, event)
+		if got := f.count1(`SELECT urgency FROM notices WHERE title LIKE '%` + title + `%'`); got != urgency {
+			t.Errorf("%s: told as %q, want %q", title, got, urgency)
 		}
 		if got := state(n.PostID); got != posted {
 			t.Errorf("%s: post = %q, want %q", title, got, posted)
@@ -211,8 +211,8 @@ func TestADecisionAboutARequestGoesOutAtEachLevel(t *testing.T) {
 		}
 		return n.PostID
 	}
-	ordinary := ask("Start the repair?", UrgencyNormal, proposal, "normal ", "posted normal proposal ")
-	emergency := ask("Let me open the door?", UrgencyEmergency, permission, "urgent emergency", "posted emergency permission ")
+	ordinary := ask("Start the repair?", UrgencyNormal, proposal, "posted normal proposal ")
+	emergency := ask("Let me open the door?", UrgencyEmergency, permission, "posted emergency permission ")
 	if n := f.count(`SELECT count(*) FROM needs_you WHERE kind = 'decision'`); n != 0 {
 		t.Errorf("%d decisions have a row beside their request's", n)
 	}

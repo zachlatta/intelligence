@@ -38,9 +38,13 @@ var safeKeys = map[string]bool{
 	"fingerprints":     true,
 	"host_keys":        true,
 	"mcp_tokens":       true,
+
+	"run_credential_id":     true,
+	"derived_credential_id": true,
+	"request_hash":          true,
 }
 
-// sensitiveSubstrings are field-name substrings that must never carry raw values in audit_events.
+// sensitiveSubstrings are field-name substrings that must never carry raw values in audit.
 var sensitiveSubstrings = []string{
 	"password",
 	"secret",

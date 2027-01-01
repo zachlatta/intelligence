@@ -47,7 +47,7 @@ func TestRequestRecoveryWaitingForQuestionDoesNotAlert(t *testing.T) {
 	f.says(turn, "")
 	f.passesAfter(2 * silentAfter)
 	if f.count(`SELECT count(*) FROM bot_requests WHERE state='open' AND alerted_at IS NULL`) != 1 ||
-		f.count(`SELECT count(*) FROM notification_events WHERE kind='bot_alert' AND title LIKE '%could not finish%'`) != 0 {
+		f.count(`SELECT count(*) FROM notices WHERE kind='bot_alert' AND title LIKE '%could not finish%'`) != 0 {
 		t.Fatal("joining the open decision was mistaken for an empty recovery")
 	}
 }

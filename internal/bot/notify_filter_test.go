@@ -46,7 +46,7 @@ func TestNonOwnerTurnDoesNotNotifyOrCountUnread(t *testing.T) {
 	}
 	f.pass()
 
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND conversation_id = $2`, f.ann, "bot-"+helper.ID); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND conversation = $2`, f.ann, "bot-"+helper.ID); n != 0 {
 		t.Fatalf("bot-delegated message turn sent %d notices, want 0", n)
 	}
 	if got := f.unread(helper.ID); got != 0 {
@@ -77,7 +77,7 @@ func TestNonOwnerTurnDoesNotNotifyOrCountUnread(t *testing.T) {
 	}
 	f.pass()
 
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND conversation_id = $2`, f.ann, "bot-"+helper.ID); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND conversation = $2`, f.ann, "bot-"+helper.ID); n != 1 {
 		t.Fatalf("notified delegated turn sent %d notices, want 1", n)
 	}
 	if got := f.unread(helper.ID); got != 1 {
@@ -85,7 +85,7 @@ func TestNonOwnerTurnDoesNotNotifyOrCountUnread(t *testing.T) {
 	}
 
 	var kind, title, body, urgency string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, title, body, urgency FROM notification_events WHERE id = $1`, notified.EventID).
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, title, body, urgency FROM notices WHERE id = $1`, notified.EventID).
 		Scan(&kind, &title, &body, &urgency); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestOneTurnSendsAtMostOneNotice(t *testing.T) {
 	}
 	f.pass()
 
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("routine turn sent %d notices, want 1", n)
 	}
 }
@@ -171,7 +171,7 @@ func TestOwnerReplyNoticeIsPlainTextWithBotNameFirst(t *testing.T) {
 	f.pass()
 
 	var kind, title, body, urgency string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, title, body, urgency FROM notification_events WHERE account_id = $1`, f.ann).
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, title, body, urgency FROM notices WHERE account_id = $1`, f.ann).
 		Scan(&kind, &title, &body, &urgency); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestNotifyThenFailRoutinePauseSendsAtMostOneNotice(t *testing.T) {
 				}
 			}
 			f.pass()
-			if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+			if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 1 {
 				t.Fatalf("%s: one turn sent %d notices, want 1", name, n)
 			}
 		})
@@ -277,7 +277,7 @@ func TestRoutineReplyUnreadWithoutPhoneAlertAndGoalNeedsInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 		t.Fatalf("routine reply without notify sent %d notices, want 0", n)
 	}
 	if got := f.unread(b.ID); got != 1 {
@@ -306,7 +306,7 @@ func TestRoutineReplyUnreadWithoutPhoneAlertAndGoalNeedsInput(t *testing.T) {
 			t.Fatal(err)
 		}
 	}, "")
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
 		t.Fatalf("goal needs_input sent %d bot_alert notices, want 1", n)
 	}
 	if got := f.unread(gb.ID); got < 1 {
@@ -374,7 +374,7 @@ func TestHeldBackNotifyStillCountsAsUnread(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.pass()
-			if cnt := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND conversation_id = $2`, f.ann, "bot-"+helper.ID); cnt != 0 {
+			if cnt := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND conversation = $2`, f.ann, "bot-"+helper.ID); cnt != 0 {
 				t.Fatalf("held-back Notify sent %d notices, want 0", cnt)
 			}
 			if got := f.unread(helper.ID); got != 1 {
@@ -394,7 +394,7 @@ func (f *engineFixture) failThenRetry() string {
 	id := f.commands(hostclient.BotTurnStartKind)[0].ID
 	f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, id, f.clock.Now())
 	f.finish(id, hostclient.CommandFailed, nil, "deadline exceeded")
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices`); n != 1 {
 		f.t.Fatalf("start failure notices = %d, want 1", n)
 	}
 	f.clock.Add(time.Minute)
@@ -425,7 +425,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		}
 		f.clock.Add(2 * time.Second)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply'`); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_reply'`); n != 1 {
 			t.Fatalf("bot_reply notices after Retry = %d, want 1", n)
 		}
 	})
@@ -462,7 +462,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		f.pass()
 		f.nearlyUp(m.TurnID)
 		f.retryUntilFailed(m.TurnID)
-		before := f.count(`SELECT count(*) FROM notification_events`)
+		before := f.count(`SELECT count(*) FROM notices`)
 		if before != 1 {
 			t.Fatalf("expected 1 start-alert notice before Retry, got %d", before)
 		}
@@ -475,7 +475,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		cmdID := c[len(c)-1].ID
 		f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, cmdID, f.clock.Now())
 		f.finish(cmdID, hostclient.CommandFailed, nil, "deadline exceeded")
-		if after := f.count(`SELECT count(*) FROM notification_events`); after != before+1 {
+		if after := f.count(`SELECT count(*) FROM notices`); after != before+1 {
 			t.Fatalf("notices after Retry failure = %d (before %d), want %d", after, before, before+1)
 		}
 	})
@@ -500,7 +500,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		}
 		f.clock.Add(2 * time.Second)
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply'`); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_reply'`); n != 1 {
 			t.Fatalf("bot_reply notices after late-start revival = %d, want 1", n)
 		}
 	})
@@ -543,10 +543,10 @@ func TestNotifyPerTurnOrdinaryAndUrgentSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.pass()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 2 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 2 {
 			t.Fatalf("total notices = %d, want 2 (1 ordinary + 1 urgent, no generic reply)", n)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 0 {
 			t.Fatalf("bot_reply notices = %d, want 0", n)
 		}
 	})

@@ -36,11 +36,11 @@ const unlinkedMessage = `NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries
 // not known to be Zach's: it pre-approves nothing (preApproved).
 func (e *Engine) carryMessages(ctx context.Context, tx pgx.Tx, r run, home string) error {
 	rows, err := tx.Query(ctx, `SELECT c.id::text, c.args, coalesce(a.title, ''),
-			coalesce(s.actor_kind, ''), coalesce(s.actor_id, ''), coalesce(s.session_id::text, ''), coalesce(s.device, ''), coalesce(s.client_addr, '')
+			coalesce(s.actor_kind, ''), coalesce(s.actor_id, ''), coalesce(s.client->>'session_id', ''), coalesce(s.client->>'device', ''), coalesce(s.client->>'client_addr', '')
 		FROM workflow_runs r JOIN commands c ON c.host = r.host
 		LEFT JOIN agents a ON a.host = c.host AND a.id = c.args->>'agentId'
-		LEFT JOIN LATERAL (SELECT v.* FROM audit_events v WHERE v.account_id = r.account_id AND v.object_type = 'host' AND v.object_id = c.host
-			AND v.created_at = c.created_at AND v.action = 'host.command' AND v.result = 'done' AND v.summary->>'command_id' = c.id::text
+		LEFT JOIN LATERAL (SELECT v.* FROM audit v WHERE v.account_id = r.account_id AND v.object_kind = 'host' AND v.object_id = c.host
+			AND v.at = c.created_at AND v.action = 'host.command' AND v.result = 'done' AND v.data->>'command_id' = c.id::text
 			ORDER BY v.id LIMIT 1) s ON true
 		WHERE r.id = $1 AND c.kind = $2 AND c.status IN ('queued', 'sent', 'running')
 		  AND (EXISTS (SELECT 1 FROM workflow_run_held_commands h WHERE h.command_id = c.id AND h.run_id = r.id)

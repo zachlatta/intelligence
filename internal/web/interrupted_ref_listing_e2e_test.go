@@ -417,7 +417,7 @@ func (g *refListingRig) wantRun(run, status string, retries, retryEvents, alerts
 		g.t.Fatal(err)
 	}
 	events := countRows(g.t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'start_retry'`, run)
-	gotAlerts := countRows(g.t, g.d, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id = $1`, run)
+	gotAlerts := countRows(g.t, g.d, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id = $1`, run)
 	if gotStatus != status || gotRetries != retries || events != retryEvents || gotAlerts != alerts {
 		g.t.Fatalf("run is %s with %d retries, %d retry events and %d alerts, want %s, %d, %d and %d (creates: %q)",
 			gotStatus, gotRetries, events, gotAlerts, status, retries, retryEvents, alerts, g.createErrors(run))

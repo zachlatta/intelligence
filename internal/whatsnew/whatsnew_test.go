@@ -74,9 +74,19 @@ func TestMediaIsUsed(t *testing.T) {
 	}
 }
 
+// withAccounts is a database with the accounts ann and dan: release notes are each account's own.
+func withAccounts(t *testing.T) dbtest.DB {
+	t.Helper()
+	d := dbtest.New(t)
+	if _, err := d.Owner.Exec(t.Context(), "INSERT INTO accounts (username, password_hash, role_name) VALUES ('ann', 'x', 'ann_role'), ('dan', 'x', 'dan_role')"); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 func TestSync(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := withAccounts(t)
 	ctx := context.Background()
 	v1 := []Entry{
 		{ID: "b", Released: "2026-11-02", Title: "B", Summary: "second"},
@@ -85,7 +95,7 @@ func TestSync(t *testing.T) {
 	if err := Sync(ctx, d.Owner, v1); err != nil {
 		t.Fatal(err)
 	}
-	if got := rows(t, d.Readonly); got != "b 2026-11-02 B second  |a 2026-11-01 A first /whats-new/media/a.gif a demo|" {
+	if got := rows(t, d.Owner); got != "b 2026-11-02 B second  |a 2026-11-01 A first /whats-new/media/a.gif a demo|" {
 		t.Fatalf("after first sync: %q", got)
 	}
 	// an edited entry changes in place, a removed one goes, a new one comes, and syncing twice is a no-op
@@ -98,7 +108,7 @@ func TestSync(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := rows(t, d.Readonly); got != "c 2026-11-03 C third  |b 2026-11-02 B2 second, edited  |" {
+	if got := rows(t, d.Owner); got != "c 2026-11-03 C third  |b 2026-11-02 B2 second, edited  |" {
 		t.Fatalf("after second sync: %q", got)
 	}
 	if err := Sync(ctx, d.Owner, []Entry{{ID: "x", Released: "nope", Title: "X", Summary: "x"}}); err == nil {
@@ -107,10 +117,10 @@ func TestSync(t *testing.T) {
 }
 
 // Notes with a file each join those in entries.json without losing who had seen what: the older ones
-// keep their rows, and so their whats_new_seen rows, which Sync deletes only with a note that is gone.
+// keep their rows, which Sync deletes only with a note that is gone.
 func TestSyncKeepsWhatWasSeen(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := withAccounts(t)
 	ctx := context.Background()
 	note := func(id, released string) string {
 		return `{"id":"` + id + `","released":"` + released + `","title":"T","summary":"S"}`
@@ -135,21 +145,18 @@ func TestSyncKeepsWhatWasSeen(t *testing.T) {
 		return s
 	}
 	const (
-		order = "SELECT string_agg(id, ' ' ORDER BY published_at DESC, position, id) FROM whats_new"
-		seen  = "SELECT string_agg(s::text, ' ' ORDER BY account_id, entry_id) FROM whats_new_seen s"
+		order = "SELECT string_agg(data->>'note', ' ' ORDER BY created_at DESC, (data->>'position')::int, data->>'note') FROM notices WHERE account_id = (SELECT max(id) FROM accounts)"
+		seen  = "SELECT string_agg(concat_ws(' ', account_id, data->>'note', read_at), ', ' ORDER BY id) FROM notices WHERE read_at IS NOT NULL"
 	)
 	sync()
 	if got := list(order); got != "b a c" {
 		t.Fatalf("before: %q", got)
 	}
-	if _, err := d.Owner.Exec(ctx, "INSERT INTO accounts (username, password_hash, role_name) VALUES ('ann', 'x', 'ann_role'), ('dan', 'x', 'dan_role')"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Owner.Exec(ctx, "INSERT INTO whats_new_seen (account_id, entry_id) SELECT a.id, w.id FROM accounts a, whats_new w"); err != nil {
+	if _, err := d.Owner.Exec(ctx, "UPDATE notices SET read_at = now()"); err != nil {
 		t.Fatal(err)
 	}
 	before := list(seen)
-	if n := list("SELECT count(*)::text FROM whats_new_seen"); n != "6" {
+	if n := list("SELECT count(*)::text FROM notices WHERE read_at IS NOT NULL"); n != "6" {
 		t.Fatalf("%s seen rows, want 6: three notes for each of two accounts", n)
 	}
 	files["entries/new.json"] = &fstest.MapFile{Data: []byte(note("new", "2026-01-02"))}
@@ -166,7 +173,7 @@ func TestSyncKeepsWhatWasSeen(t *testing.T) {
 // A note is published when Sync first adds it, whatever day its author typed, and stays so.
 func TestSyncKeepsWhenEachWasPublished(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := withAccounts(t)
 	ctx := context.Background()
 	sync := func(entries ...Entry) {
 		t.Helper()
@@ -182,20 +189,17 @@ func TestSyncKeepsWhenEachWasPublished(t *testing.T) {
 		}
 		return s
 	}
-	const published = "SELECT string_agg(id || ' ' || published_at, ', ' ORDER BY id) FROM whats_new WHERE id IN ('b', 'a')"
+	const published = "SELECT string_agg(account_id || (data->>'note') || ' ' || created_at, ', ' ORDER BY id) FROM notices WHERE data->>'note' IN ('b', 'a')"
 	a, b := Entry{ID: "a", Title: "A", Summary: "a"}, Entry{ID: "b", Title: "B", Summary: "b", Released: "2026-01-02"}
 	sync(b, a) // one deploy
-	if got := text("SELECT count(DISTINCT published_at)::text || ' ' || bool_and(published_at > now() - interval '1 hour') FROM whats_new"); got != "1 true" {
+	if got := text("SELECT count(DISTINCT created_at)::text || ' ' || bool_and(created_at > now() - interval '1 hour') FROM notices"); got != "1 true" {
 		t.Fatalf("notes of one deploy: %s, want one time, now", got)
 	}
-	if got := text("SELECT released_on::text FROM whats_new WHERE id = 'a'"); got != text("SELECT (now() AT TIME ZONE 'utc')::date::text") {
-		t.Errorf("a note without a typed day has the day %s", got)
-	}
 	// both have been out for a while
-	if _, err := d.Owner.Exec(ctx, "UPDATE whats_new SET published_at = published_at - interval '3 days', released_on = released_on - 3"); err != nil {
+	if _, err := d.Owner.Exec(ctx, "UPDATE notices SET created_at = created_at - interval '3 days'"); err != nil {
 		t.Fatal(err)
 	}
-	was, day := text(published), text("SELECT released_on::text FROM whats_new WHERE id = 'a'")
+	was := text(published)
 
 	a.Title, b.Released = "A, edited", "2026-05-06"
 	z := Entry{ID: "z", Released: "2025-01-01", Title: "Z", Summary: "z"}
@@ -205,11 +209,11 @@ func TestSyncKeepsWhenEachWasPublished(t *testing.T) {
 			t.Fatalf("published times moved:\n%s\nwas:\n%s", got, was)
 		}
 	}
-	if got := text("SELECT title || ' ' || released_on FROM whats_new WHERE id = 'a'"); got != "A, edited "+day {
-		t.Errorf("the edited note is %q, want its new title and its day %s", got, day)
+	if got := text("SELECT string_agg(DISTINCT title, ', ') FROM notices WHERE data->>'note' = 'a'"); got != "A, edited" {
+		t.Errorf("the edited note is %q, want its new title", got)
 	}
 	// newest first; b and a, of one deploy, stay in the order they were listed in
-	if got := rows(t, d.Readonly); !strings.HasPrefix(got, "z 2025-01-01") || strings.Index(got, "|b ") > strings.Index(got, "|a ") {
+	if got := rows(t, d.Owner); !strings.HasPrefix(got, "z 2025-01-01") || strings.Index(got, "|b ") > strings.Index(got, "|a ") {
 		t.Errorf("order: %q", got)
 	}
 }
@@ -217,7 +221,7 @@ func TestSyncKeepsWhenEachWasPublished(t *testing.T) {
 // The embedded entries sync into a fresh database.
 func TestSyncEmbedded(t *testing.T) {
 	t.Parallel()
-	d := dbtest.New(t)
+	d := withAccounts(t)
 	entries, err := Entries()
 	if err != nil {
 		t.Fatal(err)
@@ -226,11 +230,43 @@ func TestSyncEmbedded(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := d.Readonly.QueryRow(context.Background(), "SELECT count(*) FROM whats_new").Scan(&n); err != nil {
+	if err := d.Owner.QueryRow(context.Background(), "SELECT count(*) FROM notices WHERE kind = 'release_note'").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != len(entries) {
-		t.Fatalf("%d rows for %d entries", n, len(entries))
+	if n != 2*len(entries) {
+		t.Fatalf("%d rows for %d entries and two accounts", n, len(entries))
+	}
+}
+
+// An account made later has the notes that are out, each with the time it was published here, and has seen none.
+func TestGiveANewAccount(t *testing.T) {
+	t.Parallel()
+	d := withAccounts(t)
+	ctx := context.Background()
+	notes := []Entry{{ID: "b", Title: "B", Summary: "b"}, {ID: "a", Title: "A", Summary: "a"}}
+	if err := Sync(ctx, d.Owner, notes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, "UPDATE notices SET created_at = '2026-01-02', read_at = '2026-01-03'"); err != nil {
+		t.Fatal(err)
+	}
+	notes = append([]Entry{{ID: "c", Title: "C", Summary: "c"}}, notes...)
+	if err := pgx.BeginFunc(ctx, d.Owner, func(tx pgx.Tx) error {
+		var eve int64
+		if err := tx.QueryRow(ctx, "INSERT INTO accounts (username, password_hash, role_name) VALUES ('eve', 'x', 'eve_role') RETURNING id").Scan(&eve); err != nil {
+			return err
+		}
+		return Give(ctx, tx, eve, notes)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(a.username || ' ' || (n.data->>'note') || CASE WHEN n.created_at > now() - interval '1 hour' THEN ' now' ELSE ' ' || n.created_at::date END ||
+		CASE WHEN n.read_at IS NULL THEN '' ELSE ' read' END, ', ' ORDER BY a.id, n.created_at DESC, (n.data->>'position')::int) FROM notices n JOIN accounts a ON a.id = n.account_id`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "ann b 2026-01-02 read, ann a 2026-01-02 read, dan b 2026-01-02 read, dan a 2026-01-02 read, eve c now, eve b 2026-01-02, eve a 2026-01-02"; got != want {
+		t.Errorf("notes:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -238,7 +274,8 @@ func rows(t *testing.T, p interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }) string {
 	t.Helper()
-	r, err := p.Query(context.Background(), "SELECT id, released_on::text, title, summary, media_url, media_alt FROM whats_new ORDER BY published_at DESC, position, id")
+	r, err := p.Query(context.Background(), `SELECT data->>'note', coalesce(data->>'released_on', '-'), title, body, data->>'media_url', data->>'media_alt' FROM notices
+		WHERE account_id = (SELECT min(id) FROM accounts) ORDER BY created_at DESC, (data->>'position')::int, data->>'note'`)
 	if err != nil {
 		t.Fatal(err)
 	}

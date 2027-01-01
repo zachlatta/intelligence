@@ -47,7 +47,7 @@ const (
 	waitingMovedBy   = "message:sent-now"
 )
 
-// What audit_events keeps of a changed message: never its words. The stream tells open pages from it, and
+// What audit keeps of a changed message: never its words. The stream tells open pages from it, and
 // Post knows from it that a message sent again was removed.
 const (
 	MessageAuditType   = "bot_message"
@@ -279,15 +279,15 @@ func auditWaiting(ctx context.Context, tx pgx.Tx, account int64, action string, 
 // removedClientTx reports whether the owner removed the bot's message its sender named clientID.
 func removedClientTx(ctx context.Context, tx pgx.Tx, account int64, botID, clientID string) (bool, error) {
 	var gone bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM audit_events WHERE account_id = $1 AND object_type = $2 AND action = $3
-		AND summary->>'bot_id' = $4 AND summary->>'client_id' = $5)`, account, MessageAuditType, MessageAuditRemove, botID, clientID).Scan(&gone)
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM audit WHERE account_id = $1 AND object_kind = $2 AND action = $3
+		AND data->>'bot_id' = $4 AND data->>'client_id' = $5)`, account, MessageAuditType, MessageAuditRemove, botID, clientID).Scan(&gone)
 	return gone, err
 }
 
 // editedTx reports whether the owner changed message id after it was sent.
 func editedTx(ctx context.Context, tx pgx.Tx, account, id int64) (bool, error) {
 	var yes bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM audit_events WHERE account_id = $1 AND object_type = $2 AND object_id = $3 AND action = $4)`,
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM audit WHERE account_id = $1 AND object_kind = $2 AND object_id = $3 AND action = $4)`,
 		account, MessageAuditType, strconv.FormatInt(id, 10), MessageAuditEdit).Scan(&yes)
 	return yes, err
 }

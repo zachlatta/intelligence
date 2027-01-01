@@ -288,7 +288,7 @@ func TestGroupUpdateFailureHalfwayAppliesNothing(t *testing.T) {
 		}
 		f.want("failed halfway", false)
 		f.wantStatus(id, "pending")
-		if n := needsValue[int](t, f.d, `SELECT count(*) FROM workflow_proposal_events WHERE proposal_id = $1 AND kind = 'approved'`, id); n != 0 {
+		if n := needsValue[int](t, f.d, `SELECT count(*) FROM audit WHERE action = 'request.decided' AND request_id = $1 AND data->>'decision' = 'approved'`, id); n != 0 {
 			t.Errorf("%d approvals recorded, want none", n)
 		}
 	})
@@ -347,7 +347,7 @@ func TestGroupUpdateAgentTokenMayApproveOnlyWhatItMayApproveOfEach(t *testing.T)
 			t.Fatalf("token for both: %d %s", rec.Code, rec.Body)
 		}
 		f.want("approved by a token", true)
-		if n := needsValue[int](t, f.d, `SELECT count(*) FROM agent_approval_token_uses WHERE proposal_id = $1 AND allowed`, id); n != 1 {
+		if n := needsValue[int](t, f.d, `SELECT count(*) FROM audit WHERE action = 'grant.use' AND request_id = $1 AND result = 'done'`, id); n != 1 {
 			t.Errorf("%d uses recorded, want 1", n)
 		}
 	})

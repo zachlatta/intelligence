@@ -81,12 +81,6 @@ func TestSaveMaxActiveRefusesBadCounts(t *testing.T) {
 			t.Errorf("saving %d: %v, want ErrInvalidLimit", n, err)
 		}
 	}
-	// The table refuses them too, whatever writes it.
-	for _, v := range []string{"0", "-1", "51"} {
-		if _, err := f.d.Owner.Exec(context.Background(), `INSERT INTO devbox_spend_limits (account_id, max_active) VALUES ($1, `+v+`)`, f.accountID); err == nil {
-			t.Errorf("devbox_spend_limits took max_active = %s", v)
-		}
-	}
 	saveMaxActive(t, rec, f, ptr(devbox.MaxMaxActive))
 }
 
@@ -278,40 +272,5 @@ func TestLoweringMaxActiveStopsNoRunningBox(t *testing.T) {
 	}
 	if _, err := det.Propose(ctx, f.accountID, "zach", "a test"); err != nil {
 		t.Errorf("Propose once none runs: %v", err)
-	}
-}
-
-// The server from before this column runs on its schema: these are its own statements, and none of
-// them loses the saved count.
-func TestThePreviousServersSQLRunsBesideMaxActive(t *testing.T) {
-	t.Parallel()
-	f := setup(t)
-	now := t0
-	rec, _ := newTestDetector(f, devbox.NewFakeProvider("hetzner_auction"), &fakePush{}, &now)
-	saveMaxActive(t, rec, f, ptr(3))
-	f.exec(`INSERT INTO devbox_spend_limits (account_id, monthly_usd, box_usd, updated_at, updated_by)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (account_id) DO UPDATE SET monthly_usd = $2, box_usd = $3, updated_at = $4, updated_by = $5`, f.accountID, 25.0, nil, now, "zach")
-	f.exec(`INSERT INTO devbox_spend_limit_changes (account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at, caller)
-		VALUES ($1, 'monthly', NULL, 25, 50, 'zach', $2, NULL)`, f.accountID, now)
-	for range 2 {
-		f.exec(`INSERT INTO devbox_spend_limit_server AS s (monthly_usd, box_usd, updated_at) VALUES ($1, $2, $3)
-			ON CONFLICT (only_row) DO UPDATE SET monthly_usd = $1, box_usd = $2, updated_at = $3
-			WHERE (s.monthly_usd, s.box_usd) IS DISTINCT FROM ($1, $2)`, 50.0, 2.5, now)
-	}
-	// Its Settings page reads this table and takes every row for dollars: a count is not in it.
-	var changes int
-	var server float64
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*), min(server_usd) FROM devbox_spend_limit_changes`).Scan(&changes, &server); err != nil || changes != 1 || server != 50 {
-		t.Errorf("the previous server's history = %d rows, server $%v, %v; want its own one", changes, server, err)
-	}
-	l, err := rec.SpendLimits(context.Background(), f.accountID)
-	if err != nil || l.MaxActive != 3 || l.MonthlyUSD != 25 {
-		t.Errorf("after the previous server saved $25: %+v, %v; want 3 at once kept", l, err)
-	}
-	// Before a server that knows the count has published its own, it is empty.
-	var serverMax *int
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT max_active FROM devbox_spend_limit_server`).Scan(&serverMax); err != nil || serverMax != nil {
-		t.Errorf("the server's max_active = %v, %v; want NULL", serverMax, err)
 	}
 }

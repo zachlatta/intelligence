@@ -177,6 +177,9 @@ Server:
 - `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
   runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
   `off`, such a run is refused (400) and V1 is untouched. Anything else stops the server.
+- `WORKFLOW_HOST_RUNTIME`: optional; `off` starts no new run on a host's Paseo daemon (V1) and saves no V1 workflow
+  ([Ending V1](workflows.md#ending-v1)). Unset or `on`, V1 works as ever. With this and `WORKFLOW_CONTAINER_RUNTIME`
+  both off no workflow run starts. Anything else stops the server.
 - `WORKFLOW_FIXED_ACTIONS`: optional; `off` starts no more fixed actions and lets none act that has not yet
   ([Fixed actions](workflows.md#fixed-actions)). Unset or `on`, bots may ask for them. Anything else stops the server.
 - `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part
@@ -517,7 +520,7 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   just so, to the server with its own host key, and a permanent host with `HOST_RUNNER=on` collects them for its
   own PDW uploader (`INTELLIGENCE_SECRETS_KEY` seals them on the way; `deploy/devbox/README.md`,
   Session relay). Every box of an account also presents
-  one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,
+  one synthetic device to each provider (`settings`, scope `devbox`, key `device_ids`: Claude's `machineID` and `userID`,
   Codex's and agy's `installation_id`, written into the box before its first boot), not a new
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a

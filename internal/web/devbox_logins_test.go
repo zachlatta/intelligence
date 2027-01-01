@@ -169,7 +169,7 @@ func TestTheOwnerChangesTheWorkAllowedOnBoxes(t *testing.T) {
 	h, _, wf := boxServer(t)
 	list := func() [][]any {
 		t.Helper()
-		code, r := sqlPost(t, h, q(`SELECT workflow_id::text, repository, created_by FROM devbox_allowed_work ORDER BY repository`))
+		code, r := sqlPost(t, h, q(`SELECT value->>'workflow_id', value->>'repository', updated_by FROM settings WHERE scope = 'devbox_work' ORDER BY key`))
 		if code != http.StatusOK {
 			t.Fatalf("sql = %d", code)
 		}
@@ -221,6 +221,6 @@ func allowOnBoxes(t *testing.T, d dbtest.DB, wf, host, dir string) {
 	ownerExec(t, d, `UPDATE hosts SET projects = coalesce((SELECT jsonb_agg(p) FROM jsonb_array_elements(projects) p WHERE p->>'directory' <> $2), '[]')
 		|| jsonb_build_array(jsonb_build_object('directory', $2::text, 'name', 'app', 'kind', 'git', 'originUrl', 'https://github.com/acme/app'))
 		WHERE name = $1`, host, dir)
-	ownerExec(t, d, `INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) SELECT account_id, id, 'acme/app' FROM workflows WHERE id = $1
+	ownerExec(t, d, `INSERT INTO settings (account_id, scope, key, value) SELECT account_id, 'devbox_work', id || '/acme/app', jsonb_build_object('workflow_id', id, 'repository', 'acme/app') FROM workflows WHERE id = $1
 		ON CONFLICT DO NOTHING`, wf)
 }

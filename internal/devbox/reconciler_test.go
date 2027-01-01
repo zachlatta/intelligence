@@ -15,6 +15,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/settings"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -103,7 +104,15 @@ func (f *fixture) allowOnBoxes(dir, slug string) {
 	f.exec(`UPDATE hosts SET projects = coalesce((SELECT jsonb_agg(p) FROM jsonb_array_elements(projects) p WHERE p->>'directory' <> $1), '[]')
 		|| jsonb_build_array(jsonb_build_object('directory', $1::text, 'name', 'app', 'kind', 'git', 'originUrl', 'https://github.com/' || $2::text))
 		WHERE name = 'seed-host'`, dir, slug)
-	f.exec(`INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) VALUES ($1, $2, lower($3)) ON CONFLICT DO NOTHING`, f.accountID, f.workflow, slug)
+	f.allowWork(f.workflow, slug)
+}
+
+// allowWork lists workflow's runs on the GitHub repository slug as work that may use a burst devbox.
+func (f *fixture) allowWork(workflow, slug string) {
+	f.t.Helper()
+	if _, err := settings.Add(f.t.Context(), f.d.Owner, f.accountID, settings.DevboxWork{WorkflowID: workflow, Repository: strings.ToLower(slug)}, "", t0); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // queueForBox inserts a run queued on seed-host since at that a burst devbox may take.
@@ -298,8 +307,8 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 	}
 	// The host's history says who made and ended its key: rows a removed host leaves behind.
 	var history []string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || coalesce(' because ' || (summary->>'reason'), '') ORDER BY id)
-		FROM audit_events WHERE object_type = 'host_key' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || coalesce(' because ' || (data->>'reason'), '') ORDER BY id)
+		FROM audit WHERE object_kind = 'host_key' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"host_key.create by server", "host_key.revoke by server because devbox_deleted"}; !slices.Equal(history, want) {
@@ -309,8 +318,8 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || ' because ' || (summary->>'reason'))
-		FROM audit_events WHERE action = 'host.archive' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || ' because ' || (data->>'reason'))
+		FROM audit WHERE action = 'host.archive' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"host.archive by server because devbox_deleted"}; !slices.Equal(history, want) {
@@ -961,13 +970,13 @@ func TestAccountIsolationRLS(t *testing.T) {
 			VALUES ($1, $2, 'hetzner_auction', 0.18, $3)`, pair.id, pair.host, t0.Add(8*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd)
-			VALUES ($1, '2026-11', 50, 25.0, 50.0)`, pair.id); err != nil {
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO notices (account_id, kind, dedupe_key, status, sent_at)
+			VALUES ($1, 'devbox_budget', 'devbox_budget:2026-11:50', 'sent', now())`, pair.id); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	for _, table := range []string{"devbox_proposals", "devbox_instances", "devbox_budget_alerts"} {
+	for _, table := range []string{"devbox_proposals", "devbox_instances", "notices"} {
 		var annCount, bobCount int
 		if err := annRO.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&annCount); err != nil {
 			t.Fatalf("ann read %s: %v", table, err)

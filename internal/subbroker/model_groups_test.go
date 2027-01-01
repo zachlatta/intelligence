@@ -86,20 +86,20 @@ func TestGroupLoginDisabledAndRemoved(t *testing.T) {
 		f.checkGroups(t, "SELECT count(*)::text FROM model_group_members WHERE enabled", "1")
 	}
 	// Refusing the group audit must roll back both the members and the login.
-	f.groupSQL(t, "ALTER TABLE audit_events ADD CONSTRAINT reject_change CHECK (object_type <> 'model_group')")
+	f.groupSQL(t, "ALTER TABLE audit ADD CONSTRAINT reject_change CHECK (object_kind <> 'model_group')")
 	if err := f.broker.Remove(ctx, f.acct, id); err == nil {
 		t.Fatal("removed login without group audit")
 	}
 	f.checkGroups(t, "SELECT count(*)::text FROM broker_provider_logins WHERE provider='claude'", "1")
 	f.checkGroups(t, "SELECT count(*)::text FROM model_group_members", "1")
-	f.groupSQL(t, "ALTER TABLE audit_events DROP CONSTRAINT reject_change")
+	f.groupSQL(t, "ALTER TABLE audit DROP CONSTRAINT reject_change")
 	if err := f.broker.Remove(ctx, f.acct, id); err != nil {
 		t.Fatal(err)
 	}
 	f.checkGroups(t, "SELECT count(*)::text FROM model_group_members", "0")
 	f.checkGroups(t, "SELECT revision::text FROM model_groups WHERE deleted_at IS NULL", "2")
-	f.checkGroups(t, `SELECT count(*)::text FROM audit_events WHERE actor_kind='server' AND object_type='model_group'
-		AND summary->>'reason' LIKE '%removed%'`, "1")
+	f.checkGroups(t, `SELECT count(*)::text FROM audit WHERE actor_kind='server' AND object_kind='model_group'
+		AND data->>'reason' LIKE '%removed%'`, "1")
 	check(false)
 }
 
@@ -277,7 +277,7 @@ func TestGroupLoginFirstUsageAndOwnerChoices(t *testing.T) {
 		FROM model_group_members m JOIN model_groups g ON g.id=m.group_id WHERE name='mix' AND login='second@example.com'`
 	f.checkGroups(t, order, "2:high:7d,4:low:7d")
 	f.checkGroups(t, `SELECT count(*)::text FROM model_groups WHERE revision=2 AND account_id=(SELECT account_id FROM host_keys WHERE host='devbox-1')`, "2")
-	f.checkGroups(t, `SELECT count(*)::text FROM audit_events WHERE actor_kind='server' AND object_type='model_group' AND summary->>'reason' LIKE '%enrolled%'`, "2")
+	f.checkGroups(t, `SELECT count(*)::text FROM audit WHERE actor_kind='server' AND object_kind='model_group' AND data->>'reason' LIKE '%enrolled%'`, "2")
 	f.groupSQL(t, `DELETE FROM model_group_members WHERE login='second@example.com' AND thinking='high';
 		UPDATE model_group_members SET enabled=false WHERE login='second@example.com'`)
 	f.groupReading(t, claudeB, "extra/7d")
@@ -293,7 +293,7 @@ func TestGroupLoginFirstUsageAndOwnerChoices(t *testing.T) {
 	f.joinGroups(t)
 	f.checkGroups(t, added, "3")
 	f.checkGroups(t, `SELECT count(*)::text FROM model_group_members WHERE login='second@example.com' AND enabled`, "1")
-	f.checkGroups(t, `SELECT count(*)::text FROM audit_events WHERE object_type='model_group'`, "3")
+	f.checkGroups(t, `SELECT count(*)::text FROM audit WHERE object_kind='model_group'`, "3")
 	if err := f.broker.Remove(t.Context(), f.acct, l.ID); err != nil {
 		t.Fatal(err)
 	}

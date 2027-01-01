@@ -155,7 +155,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected created key: %+v", key)
 	}
 
-	// 2. Send alert with zero hosts online -> 201, notification_events row, SSE frame, Web Push,
+	// 2. Send alert with zero hosts online -> 201, notices row, SSE frame, Web Push,
 	//    no turn or workflow run, device name clearly in title.
 	alertHeaders := map[string]string{
 		"Authorization": "Bearer " + key.Key,
@@ -175,7 +175,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected alert response: %+v", res)
 	}
 
-	// Confirm SSE client received the notification_events row with kind=bot_alert, link=/bots/ops-watch, device name, and NO raw key.
+	// Confirm SSE client received the notices row with kind=bot_alert, link=/bots/ops-watch, device name, and NO raw key.
 	select {
 	case data := <-sseEvents:
 		if strings.Contains(data, key.Key) {
@@ -533,8 +533,7 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 	// 12. Verify raw key never appears in database tables/views.
 	for _, q := range []string{
 		`SELECT count(*) FROM bot_alert_keys WHERE key_hash LIKE '%' || $1 || '%' OR key_prefix = $1 OR device_name LIKE '%' || $1 || '%'`,
-		`SELECT count(*) FROM notification_events WHERE title LIKE '%' || $1 || '%' OR body LIKE '%' || $1 || '%' OR url LIKE '%' || $1 || '%'`,
-		`SELECT count(*) FROM bot_alert_deliveries WHERE title LIKE '%' || $1 || '%' OR body LIKE '%' || $1 || '%' OR idempotency_key LIKE '%' || $1 || '%'`,
+		`SELECT count(*) FROM notices n WHERE to_jsonb(n)::text LIKE '%' || $1 || '%'`,
 	} {
 		var leaks int
 		if err := d.Owner.QueryRow(ctx, q, key.Key).Scan(&leaks); err != nil || leaks != 0 {

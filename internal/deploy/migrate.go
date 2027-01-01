@@ -48,10 +48,11 @@ func migrate(ctx context.Context, owner *pgxpool.Pool, leads *lead.Lead, v strin
 }
 
 // migrateNow is migrate up to the first migration that a dump holds up (db.ErrDump). While another server
-// answers on the database, each migration may hold its locks only briefly (db.MigrateBeside); one marked
-// `-- deploy: restart` has that server step aside first, and nothing answers until this one does. That
-// server does so once for each new one: when the migration fails, a container's restart policy starts it
-// again at once, and must not take the running server down each time. It does not step aside while a dump
+// answers on the database, each migration may hold its locks only briefly (db.MigrateBeside). One marked
+// `-- deploy: restart` has that server step aside first, and nothing answers until this one does. When one of
+// the migrations then fails, that server goes on, so they all go in or none does (db.MigrateTogether).
+// It steps aside once for each new server: a container's restart policy starts the one that failed again at
+// once, and that must not take the running server down each time. It does not step aside while a dump
 // runs. For one that begins as it does, it comes back, and that does not count as its one time.
 func migrateNow(ctx context.Context, owner *pgxpool.Pool, leads *lead.Lead, server, v string, dir fs.FS) error {
 	restart, err := db.PendingRestart(ctx, owner, dir)
@@ -86,7 +87,7 @@ func migrateNow(ctx context.Context, owner *pgxpool.Pool, leads *lead.Lead, serv
 			return err
 		}
 		if err = noDump(ctx, owner); err == nil {
-			err = db.MigrateAlone(ctx, owner, dir)
+			err = db.MigrateTogether(ctx, owner, dir)
 		}
 		if errors.Is(err, db.ErrDump) {
 			leads.Close() // the server that stepped aside answers again

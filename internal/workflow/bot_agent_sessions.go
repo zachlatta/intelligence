@@ -21,7 +21,7 @@ import (
 // revokes its session and denies a request still waiting (bot.Store.Delete).
 
 // ErrNoBotAgentSession is a bot's turn acting on runs without a live agent session.
-var ErrNoBotAgentSession = errors.New("this bot has no live agent session: ask the owner for one with intelligence bot session request, and wait for the approval")
+var ErrNoBotAgentSession error = audit.Words("this bot has no live agent session: ask the owner for one with intelligence bot session request, and wait for the approval")
 
 // BotSessionAgentID is the agent a bot's session acts as, in its uses and the runs it touches.
 func BotSessionAgentID(slug string) string { return "bot:" + slug }
@@ -29,7 +29,7 @@ func BotSessionAgentID(slug string) string { return "bot:" + slug }
 type botTurnKey struct{}
 
 // WithBotTurn marks ctx as bot turn turnID acting with its bot's session, so each use it records
-// names the turn (agent_approval_token_uses.bot_turn_id).
+// names the turn (audit.turn_id).
 func WithBotTurn(ctx context.Context, turnID string) context.Context {
 	return context.WithValue(ctx, botTurnKey{}, turnID)
 }
@@ -40,6 +40,12 @@ func botTurnOf(ctx context.Context) any {
 		return id
 	}
 	return nil
+}
+
+// botTurnID is botTurnOf as text, "" for none.
+func botTurnID(ctx context.Context) string {
+	id, _ := botTurnOf(ctx).(string)
+	return id
 }
 
 // RequestBotAgentSession records bot botID's request, from its turn on host, for an agent session
@@ -62,7 +68,8 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 	var out AgentToken
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var slug string
-		err := tx.QueryRow(ctx, `SELECT slug FROM bots WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL FOR UPDATE`, botID, account).Scan(&slug)
+		// Leave the key alone: a notice about the bot, which references it, would wait for this.
+		err := tx.QueryRow(ctx, `SELECT slug FROM bots WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE`, botID, account).Scan(&slug)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

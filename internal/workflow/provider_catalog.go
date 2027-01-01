@@ -88,7 +88,7 @@ func catalogReason(ctx context.Context, tx pgx.Tx, host string, needs []modelNee
 
 // hostModelReason is catalogReason for one provider and model.
 func hostModelReason(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (string, error) {
-	// A provider the deployment disables (provider_plan_settings) is refused at launch, failing the
+	// A provider the deployment disables (settings.Provider) is refused at launch, failing the
 	// run at once (DisabledProviderError): no host is waited for.
 	disabled, err := fleet.DisabledProviders(ctx, tx)
 	if err != nil {

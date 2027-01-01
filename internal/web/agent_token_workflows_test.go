@@ -155,7 +155,7 @@ func TestAgentTokenWorkflowSelectionCoversWaitingAndLaterRuns(t *testing.T) {
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "outside") {
 		t.Fatalf("reply on the ungranted workflow = %d %s, want 403", rec.Code, rec.Body)
 	}
-	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE allowed), count(*) FILTER (WHERE NOT allowed AND workflow_id = `+sqlString(gamma)+`) FROM agent_approval_token_uses WHERE token_id = `+sqlString(req.ID)))
+	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE result = 'done'), count(*) FILTER (WHERE result = 'refused' AND data->>'workflow_id' = `+sqlString(gamma)+`) FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(req.ID)))
 	if code != http.StatusOK || res.Rows[0][0] != float64(2) || res.Rows[0][1] != float64(1) {
 		t.Fatalf("uses = %d %+v", code, res)
 	}
@@ -260,12 +260,12 @@ func TestAgentTokenLaunchGrant(t *testing.T) {
 		t.Fatalf("input with a launch-only token = %d %s, want 403", rec.Code, rec.Body)
 	}
 	// Audit: the launch, with its run and workflow, and the refusals.
-	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE allowed AND action = 'launch' AND run_id = `+sqlString(first.RunID)+` AND workflow_id = `+sqlString(factory)+`), count(*) FILTER (WHERE NOT allowed) FROM agent_approval_token_uses WHERE token_id = `+sqlString(req.ID)))
+	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE result = 'done' AND permission = 'launch' AND run_id = `+sqlString(first.RunID)+` AND data->>'workflow_id' = `+sqlString(factory)+`), count(*) FILTER (WHERE result = 'refused') FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(req.ID)))
 	if code != http.StatusOK || res.Rows[0][0] != float64(1) || res.Rows[0][1].(float64) < 5 {
 		t.Fatalf("uses = %d %+v", code, res)
 	}
 	// The token never reaches the audit or the run.
-	code, res = sqlPost(t, h, q(`SELECT (SELECT count(*) FROM agent_approval_token_uses u WHERE u::text LIKE '%`+token+`%') + (SELECT count(*) FROM workflow_runs r WHERE r::text LIKE '%`+token+`%')`))
+	code, res = sqlPost(t, h, q(`SELECT (SELECT count(*) FROM audit u WHERE u.action = 'grant.use' AND u::text LIKE '%`+token+`%') + (SELECT count(*) FROM workflow_runs r WHERE r::text LIKE '%`+token+`%')`))
 	if code != http.StatusOK || res.Rows[0][0] != float64(0) {
 		t.Fatalf("the token is recorded: %+v", res)
 	}
@@ -383,7 +383,7 @@ func TestAgentTokenCreateGrant(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/agent-token/workflows/"+existing+"/runs", `{"input":"go"}`, launchJSON(token, "l2")); rec.Code != http.StatusForbidden {
 		t.Fatalf("launch of a selected workflow with a create-only token = %d %s, want 403", rec.Code, rec.Body)
 	}
-	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE allowed AND action = 'create' AND workflow_id = `+sqlString(made.WorkflowID)+`) FROM agent_approval_token_uses WHERE token_id = `+sqlString(reqID)))
+	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE result = 'done' AND permission = 'create' AND data->>'workflow_id' = `+sqlString(made.WorkflowID)+`) FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(reqID)))
 	if code != http.StatusOK || res.Rows[0][0] != float64(1) {
 		t.Fatalf("create audit = %+v", res)
 	}

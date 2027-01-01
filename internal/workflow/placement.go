@@ -409,9 +409,9 @@ func (e *Engine) withoutUnreadyBoxes(ctx context.Context, tx pgx.Tx, hosts []str
 
 func noEligibleHost(repos []repoRef) error {
 	if len(repos) == 0 {
-		return bad("host auto: no host of this account's that can take this run is connected and available now (a computer that comes and goes is used only when named, and a burst devbox takes only the work devbox_allowed_work lists)")
+		return bad("host auto: no host of this account's that can take this run is connected and available now (a computer that comes and goes is used only when named, and a burst devbox takes only the work that settings lists in scope devbox_work)")
 	}
-	return bad("host auto: no connected, available host of this account's that can take this run reports %s (host_repositories lists them; a computer that comes and goes is used only when named, and a burst devbox takes only the work devbox_allowed_work lists)", strings.Join(repoDirs(repos), " and "))
+	return bad("host auto: no connected, available host of this account's that can take this run reports %s (host_repositories lists them; a computer that comes and goes is used only when named, and a burst devbox takes only the work that settings lists in scope devbox_work)", strings.Join(repoDirs(repos), " and "))
 }
 
 // lockQueues takes every host's queue lock in name order, so two transactions taking several

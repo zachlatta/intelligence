@@ -158,7 +158,7 @@ func TestALongWaitWithoutABotShowsOnTheWorkflowsPage(t *testing.T) {
 	fresh := launchBotRun(t, r.h, keyOf(t, r.h, "host-1"), r.turn, r.wf, "Never began", "idem-1")
 	alerts := func() (n int) {
 		t.Helper()
-		if err := r.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notification_events`).Scan(&n); err != nil {
+		if err := r.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notices`).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n

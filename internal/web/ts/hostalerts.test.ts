@@ -20,7 +20,7 @@ async function runHostAlerts(rows: unknown[][]): Promise<HostAlertResult> {
     g.fetch = async (url: string, opts: { body: string }) => {
       const body = JSON.parse(opts.body) as { query: string };
       queries.push(url);
-      if (url === "/api/sql" && /host_silence_current/.test(body.query)) {
+      if (url === "/api/sql" && /host_silent:/.test(body.query)) {
         return { ok: true, status: 200, json: async () => ({ rows }) };
       }
       return { ok: false, status: 404 };

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
@@ -412,7 +413,7 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 	}
 	text := fmt.Sprintf("Owner confirmed senders stopped for lease %s at %s. %s (%s at %s %s the run's commit %s.)", c.ResolveLease, c.ObservedTip, why,
 		cmp.Or(at.Branch, "The branch"), shortSha(at.Tip), saw, shortSha(u.sha))
-	return e.clearLease(ctx, k, actor, text, func(tx pgx.Tx, s queueSettings) error {
+	return e.clearLease(ctx, k, actor, text, withoutWhy(text, why), func(tx pgx.Tx, s queueSettings) error {
 		if err := leaseOver(ctx, tx, k, c.ResolveLease); err != nil {
 			return err
 		}
@@ -433,8 +434,8 @@ func (e *Engine) clearHeldLand(ctx context.Context, actor QueueActor, k queueRep
 }
 
 // clearLease has the owner clear a lease as clear does, and the branch go to the next in line at once.
-func (e *Engine) clearLease(ctx context.Context, k queueRepo, actor QueueActor, text string, clear func(tx pgx.Tx, s queueSettings) error) error {
-	if err := e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, clear); err != nil {
+func (e *Engine) clearLease(ctx context.Context, k queueRepo, actor QueueActor, text string, resolution audit.Words, clear func(tx pgx.Tx, s queueSettings) error) error {
+	if err := e.changeQueue(ctx, k, actor, "merge_queue.resolve_lease", "settings", "", text, resolution, clear); err != nil {
 		return err
 	}
 	e.reconcileLandBestEffort(ctx) // the queue is stopped, so ordinary landings are next: V2 lands, V1 is called

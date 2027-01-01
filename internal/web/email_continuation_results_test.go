@@ -296,7 +296,7 @@ func (c *continuation) decisionStands(status string) {
 		c.t.Fatalf("the question is not the owner's: %+v %v", target, err)
 	}
 	c.count(1, `SELECT count(*) FROM workflow_run_secrets WHERE run_id=$1 AND status='pending' AND NOT inferred`)
-	c.count(0, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id=$1`)
+	c.count(0, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id=$1`)
 }
 
 func (c *continuation) count(want int, sql string) {
@@ -543,7 +543,7 @@ func TestUncertainContinuationWaitsForItsOrchestrator(t *testing.T) {
 			if r["status"] != workflow.Stalled || r["finished_at"] != nil || r["error"] == "" || r["orchestrator_id"] != "orch-1" {
 				t.Fatalf("not a visible, recoverable wait: %v %v", r["status"], r["error"])
 			}
-			c.count(1, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id=$1`)
+			c.count(1, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id=$1`)
 			if text := c.messages("orch-1"); text != "" {
 				t.Fatalf("sent something by itself:\n%s", text)
 			}
@@ -1019,7 +1019,7 @@ func TestContinuationNeverSentStartsCold(t *testing.T) {
 	c.result(c.sent, "expired")
 	onceInOrder(t, c.replacement(), contMessage)
 	onceInOrder(t, c.messages("orch-2"), contStanding)
-	c.count(0, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id=$1`)
+	c.count(0, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id=$1`)
 	c.settled("orch-2")
 }
 
@@ -1044,7 +1044,7 @@ func TestStalledContinuationAlertsAsAStall(t *testing.T) {
 	if !strings.Contains(rec.notices[0].Title, "stalled") || !strings.Contains(rec.notices[0].Body, "resume it") {
 		t.Errorf("alert = %+v", rec.notices[0])
 	}
-	c.count(1, `SELECT count(*) FROM notification_events WHERE conversation_id='workflow-'||$1::text AND title LIKE 'Workflow run stalled%'`)
+	c.count(1, `SELECT count(*) FROM notices WHERE conversation='workflow-'||$1::text AND title LIKE 'Workflow run stalled%'`)
 
 	c.move(c.run, map[string]any{"move": "status", "now": "Publishing"})
 	for _, cmd := range c.claim() {
@@ -1061,7 +1061,7 @@ func TestStalledContinuationAlertsAsAStall(t *testing.T) {
 	if len(rec.notices) != 2 || !strings.Contains(rec.notices[1].Title, "failed") || !strings.Contains(rec.notices[1].Body, "The registry rejected the image") {
 		t.Fatalf("the failure did not alert with its own reason, once: %+v", rec.notices)
 	}
-	c.count(1, `SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id=$1 AND error='The registry rejected the image'`)
+	c.count(1, `SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id=$1 AND data->>'error'='The registry rejected the image'`)
 }
 
 // A stall that is over before its alert could go out sends none.
@@ -1072,7 +1072,7 @@ func TestStallThatIsOverSendsNoAlert(t *testing.T) {
 	c.move(c.run, map[string]any{"move": "status", "now": "Publishing"})
 	rec := &noticeRecorder{}
 	c.e.Notify = rec
-	if _, err := c.d.Owner.Exec(t.Context(), "UPDATE workflow_run_failure_alerts SET notify=true"); err != nil {
+	if _, err := c.d.Owner.Exec(t.Context(), "UPDATE notices SET status='held' WHERE kind='run.stalled'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.e.SendFailureAlerts(t.Context()); err != nil || len(rec.notices) != 0 {

@@ -14,7 +14,7 @@ func TestHostAlertsScriptShowsARedBannerPerSilentHost(t *testing.T) {
 func TestEveryPageLoadsTheHostAlerts(t *testing.T) {
 	t.Parallel()
 	h, _ := cmdServer(t)
-	if js := get(t, h, "/hostalerts.js", nil); js.Code != http.StatusOK || !strings.Contains(js.Body.String(), "host_silence_current") {
+	if js := get(t, h, "/hostalerts.js", nil); js.Code != http.StatusOK || !strings.Contains(js.Body.String(), "host_silent:") {
 		t.Fatalf("hostalerts.js: %d", js.Code)
 	}
 	if !strings.Contains(layoutHTML, `<script src="/hostalerts.js" defer></script>`) {

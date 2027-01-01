@@ -258,7 +258,7 @@ func TestEmailFollowUpModelOverrideFallbacks(t *testing.T) {
 		antigravityEmailWorkflow(t, h)
 		connectGmail(t, h, fake)
 
-		if _, err := h.d.Owner.Exec(t.Context(), `INSERT INTO provider_plan_settings (provider, enabled) VALUES ('muse', false) ON CONFLICT (provider) DO UPDATE SET enabled = false`); err != nil {
+		if _, err := h.d.Owner.Exec(t.Context(), `INSERT INTO settings (scope, key, value) VALUES ('provider', 'muse', '{"enabled": false}') ON CONFLICT (account_id, scope, key) DO UPDATE SET value = excluded.value`); err != nil {
 			t.Fatal(err)
 		}
 

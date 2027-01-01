@@ -57,9 +57,9 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   workflow's runs there need no login, so they may go to a burst devbox. `DELETE
   /api/devbox/allowed-work/{workflow id}/{owner}/{name}` takes it back: a run that has started on a box stays,
   a queued one goes home. Both answer 204, for the signed-in owner only; read the list from
-  `devbox_allowed_work`.
+  `settings` (scope `devbox_work`).
 - `POST /api/devbox/quote-defaults` `{"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?, "locations"?,
-  "preferFast"?}`: saves the account's quote defaults (`devbox_quote_defaults`; `{}` clears them),
+  "preferFast"?}`: saves the account's quote defaults (`settings`, scope `devbox`, key `quote_defaults`; `{}` clears them),
   checked as above, and answers with the propose form's defaults (`propose_defaults` in
   `GET /api/devboxes`). It replaces the saved row: an absent field is unset, so the server's default
   (and, for RAM, the queue's 64 GiB, or 128 with six runs queued if a listing has it) applies to
@@ -122,9 +122,6 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   another host's run, 409 for a commit the run asked no sign-off for, 503 without object storage.
 - `POST /api/queue/plans/{command}/bundles/{bundle}` `{}` with the key of the host that plan was asked
   of: 200 `{"url"}`, to read a bundle the plan names while it is made; 404 for any other.
-- `PUT /api/gate-reviews` `{"enforced": true}`: whether the account's V1 runs' gates need a recorded
-  verdict ([Gate verdicts (V1)](workflows.md#gate-verdicts-v1)). From the owner's browser only, as the devbox limits: 200 with what
-  was saved, 400 without `enforced`, 403 for another site or with an `Authorization` header.
 - `PUT /api/devbox/max-active` `{"count": 3, "confirm"?: true}`: saves how many of the account's
   devboxes may be active at once, 1 to 50; `"count": null` brings the server's value back. The same
   caller, answer (`maxActive`, `savedMaxActive`, `serverMaxActive`) and errors as the spend limits
@@ -154,7 +151,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   named in `RUNTIME_IMAGE_PUBLISHERS` (else 403). Records a pushed runtime image and its catalog in
   `runtime_images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
   for the same manifest again, 400 for one that cannot be published (says why), 409 for another
-  manifest under a published digest. A new image is recorded in `audit_events`
+  manifest under a published digest. A new image is recorded in `audit`
   (`runtime_image.publish`: its digest, version and host) in the same transaction.
 - `POST /api/workflow-proposals/approve-batch` and `/reject-batch` `{"ids": [...]}`: decide up to 10
   pending proposals, or up to 100 changes to bots, at once (browser session only; per-proposal
@@ -393,8 +390,8 @@ origin (another site's request is refused with 403), and those with a body must 
   nearest `data-submit` ancestor. A disabled button sends nothing; plain Enter is unchanged.
 - `GET /whats-new`: the release notes (What's New, above), marking those the account had not seen.
 - `POST /api/whats-new/seen` with `{"ids": ["<entry id>", ...]}` (1 to 200): the account has seen
-  those entries (204; marking one again keeps when it was first seen); 400 for an id not in
-  `whats_new`.
+  those entries (204; marking one again keeps when it was first seen); 400 for an id of
+  no entry.
 - `GET /whatsnew.js`: loaded by every page with its stylesheet: the unseen count on the What's New
   tab and the note under the top bar.
 - `GET /whats-new/media/{name}`: an entry's demo, built into the binary; no sign-in needed.
@@ -404,7 +401,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /logins.js`: loaded by every page with its stylesheet: the note under the top bar for each
   broken or soon-ending login (`login_alerts`), and the Plans page's interrupted agents.
 - `GET /hostalerts.js`: loaded by every page with its stylesheet: the red note under the top bar
-  for each host that stopped reporting (`host_silence_current`; Silent hosts).
+  for each host that stopped reporting (the open `host_silent` notices; Silent hosts).
 - `GET /pageload.js`: loaded by every page with its stylesheet. On a signed-in page, after its load
   event, it reads the page's navigation timing (`performance.getEntriesByType('navigation')`) and
   posts it once to `POST /api/page-loads` (`fetch` with `keepalive`), with the page's path but not

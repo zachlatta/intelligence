@@ -45,7 +45,7 @@ func TestTheOwnerEndsABoxWithWorkOnIt(t *testing.T) {
 	if got := r.str(`SELECT delete_reason || ' ' || (SELECT count(*) FROM workflow_run_events WHERE run_id = $2 AND kind = 'cancel') FROM devbox_instances WHERE id = $1`, r.inst.ID, r.run); got != "manual 0" {
 		t.Errorf("reason and cancels = %q", got)
 	}
-	if got := r.str(`SELECT count(*) FROM audit_events WHERE action = 'devbox.end'`); got != "1" {
+	if got := r.str(`SELECT count(*) FROM audit WHERE action = 'devbox.end'`); got != "1" {
 		t.Errorf("%s audit events, want one", got)
 	}
 	if _, err := r.rec.RequestEnd(t.Context(), r.accountID, "owner", r.inst.ID); err != nil {

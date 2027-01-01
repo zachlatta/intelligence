@@ -3,6 +3,8 @@ package bot
 import (
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 func (f *runsFixture) cancelByOwner(id string) {
@@ -47,8 +49,8 @@ func TestRequestClosedRunStillReachesOwnerBot(t *testing.T) {
 			m, _ := f.startChat("helper", "Check the trail", "agent-1")
 			start := func() string {
 				run := f.owned("Find the path")
-				f.exec(`INSERT INTO agent_approval_token_uses(token_id,account_id,run_id,workflow_id,action,agent_id,at,allowed,bot_turn_id)
- SELECT id,$1,$2,$3,'launch','agent-1',$4,true,$5 FROM agent_approval_tokens LIMIT 1`, f.ann, run, f.workflow, f.clock.Now(), m.TurnID)
+				f.exec(`INSERT INTO audit(grant_id,account_id,run_id,action,permission,agent_id,at,actor_kind,turn_id)
+ SELECT id,$1,$2,'grant.use','launch','agent-1',$3,'bot_turn',$4 FROM agent_approval_tokens LIMIT 1`, f.ann, run, f.clock.Now(), m.TurnID)
 				return run
 			}
 			var run string
@@ -438,7 +440,7 @@ func TestRequestRefusedLaunchDoesNotDelaySilentEnd(t *testing.T) {
 	worker := f.hand(DelegateOptions{})
 	f.silentRecovery(worker)
 	run := f.launched(Message{TurnID: worker}, 1)
-	f.exec(`UPDATE agent_approval_token_uses SET allowed=false WHERE run_id=$1`, run)
+	dbtest.EditAudit(t, f.d.Owner, `UPDATE audit SET result='refused' WHERE action='grant.use' AND run_id=$1`, run)
 	f.later(2 * silentAfter)
 	f.want("refused launch", 1, 1)
 }
@@ -499,7 +501,7 @@ func checkRetriedLaunch(t *testing.T, retryAgain, launchOnRetry bool) {
 	if launchOnRetry {
 		f.clock.Add(time.Second)
 		run = f.launched(Message{TurnID: retry}, 1)
-		f.exec(`UPDATE agent_approval_token_uses SET agent_id='agent-2' WHERE run_id=$1`, run)
+		dbtest.EditAudit(t, f.d.Owner, `UPDATE audit SET agent_id='agent-2' WHERE action='grant.use' AND run_id=$1`, run)
 		second = f.joinOwnerTurn(retry, "Which gate is nearest?")
 		if f.count(`SELECT count(*) FROM bot_request_turn_links($1,NULL) WHERE turn_id=$2`, second, first.TurnID) != 0 {
 			t.Fatal("a question added to the retry leaked back to the first turn")
@@ -577,10 +579,10 @@ func TestRequestJoinedAfterLaunch(t *testing.T) {
 				f.exec(`UPDATE workflow_runs SET owner_bot_id=$2,owner_bot_slug='helper' WHERE id=$1`, run, f.b.ID)
 			}
 			if name == "agent" {
-				f.exec(`UPDATE agent_approval_token_uses SET bot_turn_id=NULL WHERE run_id=$1`, run)
+				dbtest.EditAudit(t, f.d.Owner, `UPDATE audit SET turn_id=NULL WHERE action='grant.use' AND run_id=$1`, run)
 			}
 			if name == "proposal" {
-				f.exec(`DELETE FROM agent_approval_token_uses WHERE run_id=$1`, run)
+				dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action='grant.use' AND run_id=$1`, run)
 				f.exec(`INSERT INTO workflow_proposals(account_id,operation,workflow_id,summary,proposer,
  filed_by_agent_id,started_run_id,status,created_at,expires_at,decided_at,asker_told_at)
  SELECT account_id,'run',workflow_id,'Route','host:host-1','agent-1',id,'applied',$2,$2::timestamptz+interval '1 day',$2,$2
@@ -649,7 +651,7 @@ func TestRequestSilentEndChecksEarlierLaunch(t *testing.T) {
 	f.joinOwnerTurn(f.asked.TurnID, "Which gate?")
 	f.later(2 * silentAfter)
 	f.want("run still going", 0, 1)
-	f.exec(`UPDATE agent_approval_token_uses SET allowed=false WHERE run_id=$1`, run)
+	dbtest.EditAudit(t, f.d.Owner, `UPDATE audit SET result='refused' WHERE action='grant.use' AND run_id=$1`, run)
 	f.later(2 * silentAfter)
 	f.want("without a linked run", 1, 1)
 }

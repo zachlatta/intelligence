@@ -97,7 +97,7 @@ func TestShellSessionRoutes(t *testing.T) {
 	var code, live, trail int
 	if err := g.d.Owner.QueryRow(t.Context(), `SELECT end_reason, exit_code,
 		(SELECT count(*) FROM run_credentials WHERE shell_id = s.id AND revoked_at IS NULL),
-		(SELECT count(*) FROM audit_events WHERE object_type = 'shell' AND object_id = s.id::text AND actor_kind = 'host_key' AND actor_id = 'host-a')
+		(SELECT count(*) FROM audit WHERE object_kind = 'shell' AND object_id = s.id::text AND actor_kind = 'host_key' AND actor_id = 'host-a')
 		FROM shell_sessions s WHERE id = $1`, s.ID).Scan(&reason, &code, &live, &trail); err != nil || reason != "exit" || code != 3 || live != 0 || trail != 2 {
 		t.Errorf("ended %q %d, %d live credentials, %d audit events (%v)", reason, code, live, trail, err)
 	}

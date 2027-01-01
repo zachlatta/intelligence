@@ -34,17 +34,23 @@ const auditPageSize = 100
 // auditPageSQL is a page of the log. A run's own steps (every move its orchestrator makes) are most
 // of it and are on the run's page, so they are left out unless asked for ($5) or searched by object.
 // $1 is an object's id or part of its name, $2 and $3 an actor kind and id, $4 the event the page
-// before this one ended with.
-const auditPageSQL = `WITH after AS (SELECT created_at, event_id FROM audit_log WHERE event_id = $4)
+// before this one ended with. It picks the page's rows first and reads what they say after: the view
+// puts a summary together for every row that it is asked one of, which is what takes long.
+const auditPageSQL = `WITH after AS (SELECT created_at, event_id FROM audit_log WHERE event_id = $4),
+page AS MATERIALIZED (
+	SELECT created_at, event_id FROM audit_log
+	WHERE ($1 = '' OR object_id = $1 OR strpos(lower(object_id), lower($1)) > 0
+			OR source = 'audit_events' AND strpos(lower(coalesce(summary->>'name', '')), lower($1)) > 0) -- no other trail names its object there
+		AND ($2 = '' OR actor_kind = $2) AND ($3 = '' OR actor_id = $3)
+		AND ($5 OR $1 <> '' OR source <> 'workflow_run_events' OR action = ANY($6))
+		AND ($4 = '' OR (created_at, event_id) < (SELECT created_at, event_id FROM after))
+	ORDER BY created_at DESC, event_id DESC
+	LIMIT $7)
 SELECT event_id, created_at, actor_kind, actor_id, action, object_type, object_id, result, summary, deleted_counts,
 	coalesce(session_id::text, ''), device, client_addr
 FROM audit_log
-WHERE ($1 = '' OR object_id = $1 OR strpos(lower(object_id), lower($1)) > 0 OR strpos(lower(coalesce(summary->>'name', '')), lower($1)) > 0)
-	AND ($2 = '' OR actor_kind = $2) AND ($3 = '' OR actor_id = $3)
-	AND ($5 OR $1 <> '' OR source <> 'workflow_run_events' OR action = ANY($6))
-	AND ($4 = '' OR (created_at, event_id) < (SELECT created_at, event_id FROM after))
-ORDER BY created_at DESC, event_id DESC
-LIMIT $7`
+WHERE created_at BETWEEN (SELECT min(created_at) FROM page) AND (SELECT max(created_at) FROM page) AND event_id = ANY(ARRAY(SELECT event_id FROM page))
+ORDER BY created_at DESC, event_id DESC`
 
 // auditRunActions are the run events a person or an agent caused, not the run's own steps.
 var auditRunActions = []string{"workflow_run.reply", "workflow_run.input", "workflow_run.cancel", "workflow_run.resume", "workflow_run.retried",
@@ -156,7 +162,6 @@ var auditWords = map[string][2]string{
 	"merge_queue.put_back":                  {"put a change back in the merge queue of %s", "put a change back in the merge queue of %s"},
 	"merge_queue.put_first":                 {"put a change first in the merge queue of %s", "put a change first in the merge queue of %s"},
 	"merge_queue.resolve_lease":             {"released a held push in the merge queue of %s, after checking that nothing was still sending", "release a held push in the merge queue of %s"},
-	"gate_reviews.update":                   {"changed whether V1 gates need a recorded verdict", "change whether V1 gates need a recorded verdict"},
 	"merge_queue.land_settled":              {"settled a landing with an unknown result for the merge queue of %s, by what the branch holds", "settle a landing for the merge queue of %s"},
 	"comms_channel.create":                  {"created channel %s", "create a channel"},
 	"bot_file.write":                        {"wrote bot file %s", "write bot file %s"},
@@ -567,8 +572,8 @@ func (a *auditRow) say(names auditNames, me string) {
 	}
 }
 
-// spendLimitAuditDid describes a change of a devbox limit (a devbox_spend_limit_changes row, or
-// SaveMaxActive's audit_events row) in plain words, naming which limit and its values before and
+// spendLimitAuditDid describes a change of a devbox limit (SaveSpendLimit's, or SaveMaxActive's)
+// in plain words, naming which limit and its values before and
 // after. It returns "" for quote-default rows, which use auditWords.
 func spendLimitAuditDid(action string, summary map[string]any) string {
 	var label string

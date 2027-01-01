@@ -27,7 +27,7 @@ func TestWorkflowCancelAfterHumanReply(t *testing.T) {
 	b := openStream(t, h, "host-1")
 
 	run := startCancelTestRun(t, h, b)
-	// Mark answer_expected = true so that a failure would insert a workflow_run_failure_alerts row.
+	// Mark answer_expected = true so that a failure would write a run.failed notice.
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET answer_expected = true WHERE id = $1`, run); err != nil {
 		t.Fatalf("set answer_expected: %v", err)
 	}
@@ -89,9 +89,9 @@ func TestWorkflowCancelAfterHumanReply(t *testing.T) {
 	}
 
 	// No failure alert row created.
-	code, alertRes := sqlPost(t, h, q(`SELECT count(*) FROM workflow_run_failure_alerts WHERE run_id = '`+run+`'`))
+	code, alertRes := sqlPost(t, h, q(`SELECT count(*) FROM notices WHERE kind IN ('run.failed', 'run.stalled') AND run_id = '`+run+`'`))
 	if code != http.StatusOK || len(alertRes.Rows) != 1 || alertRes.Rows[0][0] != float64(0) {
-		t.Errorf("workflow_run_failure_alerts count = %v, want 0", alertRes.Rows)
+		t.Errorf("failure alerts = %v, want 0", alertRes.Rows)
 	}
 
 	// Event of kind 'cancel' recorded with the reason.

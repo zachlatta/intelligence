@@ -212,8 +212,8 @@ func TestAChatChoosesAgainOnlyWhenItsModelCannotRunOrItsSettingsChange(t *testin
 		"no login known":              {sql(`DELETE FROM usage_sources WHERE provider = 'claude'`), false},
 		"the host lost the model":     {sql(`UPDATE hosts SET providers = providers - 0`), true},
 		"the provider is unavailable": {sql(`UPDATE hosts SET providers = jsonb_set(providers, '{0,available}', 'false')`), true},
-		"the provider is disabled": {sql(`INSERT INTO provider_plan_settings (provider, enabled) VALUES ('claude', false)
-			ON CONFLICT (provider) DO UPDATE SET enabled = false`), true},
+		"the provider is disabled": {sql(`INSERT INTO settings (scope, key, value) VALUES ('provider', 'claude', '{"enabled": false}')
+			ON CONFLICT (account_id, scope, key) DO UPDATE SET value = excluded.value`), true},
 		"the group dropped it":     {sql(`DELETE FROM model_group_members WHERE provider = 'claude'`), true},
 		"the group turned it off":  {sql(`UPDATE model_group_members SET enabled = false WHERE provider = 'claude'`), true},
 		"new fixed model":          {patch(Patch{Provider: str("claude"), Model: str("claude-haiku-5-5")}), true},

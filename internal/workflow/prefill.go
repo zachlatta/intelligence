@@ -282,6 +282,9 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 		if err != nil {
 			return err
 		}
+		if err := e.refuseV1Run(d); err != nil {
+			return asPrefillRefusal(err)
+		}
 		v2Host := "" // a V2 proposal's checked host ("" for the workflow's own)
 		if v2 {
 			// As a V2 run proposal is checked when proposed: the repo resolved and kept as its URL,
@@ -348,22 +351,21 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 // recordOwnerEditTx records the row of proposal id, just edited by its owner, as its newest revision, and accepts
 // the suggestions they had before them.
 func (e *Engine) recordOwnerEditTx(ctx context.Context, tx pgx.Tx, proposalID, actorUsername string) error {
-	now, actor := e.Now(), "account:"+actorUsername
-	if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_revisions
+	edited := audit.RequestEvent{At: e.Now(), ID: proposalID, Kind: "edited", Actor: "account:" + actorUsername}
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposal_revisions
 		(proposal_id, account_id, revision, summary, input, repo, proposed_state, actor, at)
 		SELECT id, account_id, revision, summary, input, repo, proposed_state, $2, $3
-		FROM workflow_proposals WHERE id = $1`, proposalID, actor, now); err != nil {
+		FROM workflow_proposals WHERE id = $1 RETURNING account_id, revision`, proposalID, edited.Actor, edited.At).Scan(&edited.Account, &edited.Revision); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
-		SELECT id, account_id, 'edited', $2, revision, false, $3, $4::jsonb FROM workflow_proposals WHERE id = $1`, proposalID, actor, now, audit.Caller(ctx)); err != nil {
+	if err := audit.RecordRequest(ctx, tx, edited); err != nil {
 		return err
 	}
 	if err := retireProposalPostsTx(ctx, tx, proposalID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries SET status = 'accepted', updated_at = $2
-		WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, now)
+		WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, edited.At)
 	return err
 }
 

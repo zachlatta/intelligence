@@ -508,8 +508,8 @@ func (e *Engine) tellBotBlockedTx(ctx context.Context, tx pgx.Tx, r run, reason 
 		return nil // a server without bots
 	}
 	var botID, turnID string
-	if err := tx.QueryRow(ctx, `SELECT coalesce(r.owner_bot_id::text, ''), coalesce((SELECT u.bot_turn_id::text FROM agent_approval_token_uses u
-			WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = $2 AND u.allowed ORDER BY u.id LIMIT 1), '')
+	if err := tx.QueryRow(ctx, `SELECT coalesce(r.owner_bot_id::text, ''), coalesce((SELECT u.turn_id::text FROM audit u
+			WHERE u.grant_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'grant.use' AND u.permission = $2 AND u.result = 'done' ORDER BY u.id LIMIT 1), '')
 		FROM workflow_runs r WHERE r.id = $1`, r.ID, AgentTokenLaunch).Scan(&botID, &turnID); err != nil {
 		return err
 	}
@@ -999,13 +999,11 @@ func (e *Engine) recordDependencyAlertTx(ctx context.Context, tx pgx.Tx, r run, 
 		p := dependencyBlockedPush(r.Account, r.ID, runPushLabel(summary, r.Title), reason)
 		addPush(ctx, p)
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_dependency_alerts
-		(run_id, account_id, workflow_id, title, reason, opened_at, notify)
-		SELECT r.id, r.account_id, r.workflow_id, r.title, $2, $3,
-		       EXISTS (SELECT 1 FROM accounts a WHERE a.id = r.account_id AND a.username = $4::text AND $4::text <> '')
+	_, err := tx.Exec(ctx, `INSERT INTO notices (account_id, kind, dedupe_key, status, run_id, created_at, data)
+		SELECT r.account_id, 'run.blocked', 'run.blocked:' || r.id, `+phoneStatus+`, r.id, $4, jsonb_build_object('run_title', r.title, 'reason', $2::text)
 		FROM workflow_runs r
 		WHERE r.id = $1
-		ON CONFLICT (run_id) DO NOTHING`, r.ID, strings.TrimSpace(reason), e.Now(), e.NotifyAccount)
+		ON CONFLICT (account_id, dedupe_key) DO NOTHING`, r.ID, strings.TrimSpace(reason), e.NotifyAccount, e.Now())
 	return err
 }
 
@@ -1021,6 +1019,7 @@ func (e *Engine) sendDependencyAlertsBestEffort(ctx context.Context) {
 }
 
 type pendingDependencyAlert struct {
+	id       int64
 	runID    string
 	title    string
 	reason   string
@@ -1038,17 +1037,18 @@ func (e *Engine) SendDependencyAlerts(ctx context.Context) error {
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(dependencyAlertLockKey)).Scan(&got); err != nil || !got {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT a.run_id::text, a.title, a.reason, w.name
-			FROM workflow_run_dependency_alerts a
-			JOIN workflows w ON w.id = a.workflow_id
-			WHERE a.notify AND a.alert_sent_at IS NULL AND a.alert_attempts < $1
-			ORDER BY a.opened_at, a.run_id`, maxFailureAlertAttempts)
+		rows, err := tx.Query(ctx, `SELECT a.id, a.run_id::text, a.data->>'run_title', a.data->>'reason', w.name
+			FROM notices a
+			JOIN workflow_runs r ON r.id = a.run_id
+			JOIN workflows w ON w.id = r.workflow_id
+			WHERE `+phoneDue+` AND a.kind = 'run.blocked'
+			ORDER BY a.created_at, a.run_id`, maxFailureAlertAttempts)
 		if err != nil {
 			return err
 		}
 		alerts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (pendingDependencyAlert, error) {
 			var a pendingDependencyAlert
-			err := r.Scan(&a.runID, &a.title, &a.reason, &a.workflow)
+			err := r.Scan(&a.id, &a.runID, &a.title, &a.reason, &a.workflow)
 			return a, err
 		})
 		if err != nil {
@@ -1070,14 +1070,7 @@ func (e *Engine) SendDependencyAlerts(ctx context.Context) error {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
 				return ctx.Err()
 			}
-			errText, sent := "", any(now)
-			if sendErr != nil {
-				errText, sent = clipRunes(sendErr.Error(), 500), nil
-			}
-			text := n.Title + "\n" + n.Body
-			if _, err := tx.Exec(ctx, `UPDATE workflow_run_dependency_alerts
-				SET alert_text = $2, alert_sent_at = $3, alert_error = $4, alert_attempts = alert_attempts + 1
-				WHERE run_id = $1`, a.runID, text, sent, errText); err != nil {
+			if err := hostwatch.Tried(ctx, tx, a.id, n, now, sendErr); err != nil {
 				return err
 			}
 			if sendErr != nil {

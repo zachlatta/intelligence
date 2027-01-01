@@ -100,7 +100,16 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 	if after != nil {
 		after(before, replacements)
 	}
-	return json.Marshal(parsed)
+	out, err := json.Marshal(parsed)
+	if err != nil {
+		return nil, err
+	}
+	// The run whose container the command runs in is not one of the arguments in parsed.
+	run, err := hostclient.RunContainerOf(kind, args)
+	if err != nil || run == "" {
+		return out, err
+	}
+	return hostclient.WithRunContainer(out, run)
 }
 
 // attachmentLabel is what a message says in place of the reference to img.

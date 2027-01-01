@@ -193,7 +193,7 @@ is. Publishing never moves the pointer before the upload checks out:
   next activation deletes it. An image cannot be activated while it is being deleted.
   `intelligence devbox-image` waits up to 15 seconds and prints what became of each, from `/api/sql`.
 - `published_by` is the host that registered the build and `activated_by` the one that last activated
-  it. Each registration and activation is also recorded in `audit_events` (`devbox_image.register`,
+  it. Each registration and activation is also recorded in `audit` (`devbox_image.register`,
   `devbox_image.activate`: version, sha256, host and the image it retired), in the same transaction.
   Activating the active image changes and records nothing, and a refused upload check only sets
   `last_error`.
@@ -311,7 +311,7 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   language server runs inside the agy process (on loopback), and agy reads `HTTPS_PROXY`, not
   `grpc_proxy`.
 - **Device.** Every box of an account presents the same synthetic device to each provider: the
-  reconciler makes it once per account (`ephemeral_host_device_ids`, random) and the overlay writes
+  reconciler makes it once per account (`settings`, scope `devbox`, key `device_ids`; random) and the overlay writes
   `~zrl/.claude.json` (`machineID`, `userID`; 0600), `~zrl/.codex/installation_id` and
   `~zrl/.gemini/antigravity-cli/installation_id` (0644) before the first boot. Each CLI keeps the
   ones it finds, and a leased login's own `CODEX_HOME` or agy `HOME` links them in.
@@ -340,7 +340,7 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   the account's runs still queued on other hosts that may go to a box (up to four a tick, each
   retried after 5 minutes), since a run moves only to a box that has its repository. These extras are
   not added to the box's `repos`, so one that fails does not make it unready. Only work listed in
-  `devbox_allowed_work` goes to a box by itself, and never a run whose project is still to be found
+  `settings` (scope `devbox_work`) goes to a box by itself, and never a run whose project is still to be found
   (the README's Burst devboxes and logins).
 - **PDW.** With `DEVBOXES_PDW_ISSUER_TOKEN` (a PDW delegated issuer) set on the server, each box's
   `pdw` reads PDW through the server, which holds the box's PDW token and refuses every tool that
@@ -348,7 +348,7 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   `~/.config/pdw/config.json`, replaced often and ended at teardown (`internal/pdwtokens`; the
   README's Subscription broker). Its session uploader reaches PDW (`DEVBOXES_PDW_URL`, else
   `PDW_URL`) directly. Placement does not count on this access: which work may use a box is still
-  `devbox_allowed_work`.
+  the list in `settings` (scope `devbox_work`).
 - **Session uploads.** With `DEVBOXES_PDW_INGEST_SECRET` (PDW's upload-only signing key) and
   `DEVBOXES_PDW_INGEST_ACCOUNT` (the account the uploads are filed under; `pdw ingest
   agent-sessions` refuses to run without one) set on the server, each box sends its agents' Claude

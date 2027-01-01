@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
 // TestEmergencyNoticePermissionAndHoldingBack verifies proof item (a):
@@ -17,7 +15,7 @@ import (
 //   - with permission, emergency is never held back by notify_policy=none, quiet hours,
 //     an ordinary + urgent notice already sent in the same turn, or an open decision under owner_main
 //   - at most one emergency notice per turn
-//   - recorded event keeps urgency="urgent" and sets alert_level="emergency" (v3 compatibility)
+//   - the recorded notice is urgency="emergency" (the stream says "urgent" to an app from before that level)
 //   - platform's own alerts never use emergency even on a bot that has the permission
 //   - prompt guidance for emergency appears only for bots with the permission
 func TestEmergencyNoticePermissionAndHoldingBack(t *testing.T) {
@@ -49,8 +47,8 @@ func TestEmergencyNoticePermissionAndHoldingBack(t *testing.T) {
 	if Status(err) != 403 || !strings.Contains(strings.ToLower(err.Error()), "urgent") {
 		t.Fatalf("Notify(emergency) without permission = %v (status %d), want 403 mentioning urgent", err, Status(err))
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
-		t.Fatalf("notification_events = %d after refused emergency, want 0", n)
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
+		t.Fatalf("notices = %d after refused emergency, want 0", n)
 	}
 	if len(f.push.msgs) != 0 {
 		t.Fatalf("web pushes = %d after refused emergency, want 0", len(f.push.msgs))
@@ -131,15 +129,8 @@ func TestEmergencyNoticePermissionAndHoldingBack(t *testing.T) {
 		t.Fatalf("emergency behind open decision + policy none + quiet hours = %+v (%v), want notified & posted", em1, err)
 	}
 
-	// Verify the recorded notification_events row keeps urgency='urgent' and alert_level='emergency'
-	// (so older app v3 reads urgency='urgent' instead of treating it as normal).
-	var evUrgency, evAlertLevel string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT urgency, alert_level FROM notification_events WHERE id = $1`, em1.EventID).
-		Scan(&evUrgency, &evAlertLevel); err != nil {
-		t.Fatal(err)
-	}
-	if evUrgency != UrgencyUrgent || evAlertLevel != webpush.AlertLevelEmergency {
-		t.Fatalf("event urgency=%q alert_level=%q, want urgent / emergency", evUrgency, evAlertLevel)
+	if got := f.str(`SELECT urgency FROM notices WHERE id = $1`, em1.EventID); got != UrgencyEmergency {
+		t.Fatalf("the notice has urgency %q, want emergency", got)
 	}
 
 	// Second emergency in the same turn is refused (429: at most one per turn).
@@ -206,7 +197,7 @@ func TestEmergencyNoticePermissionAndHoldingBack(t *testing.T) {
 }
 
 // TestPlatformAlertsNeverUseEmergency proves that platform-generated alerts (such as a bot unable
-// to start for 10+ minutes) never emit alert_level = 'emergency', even on a bot that has
+// to start for 10+ minutes) are never emergencies, even on a bot that has
 // allow_emergency_notices = true.
 func TestPlatformAlertsNeverUseEmergency(t *testing.T) {
 	t.Parallel()
@@ -230,13 +221,8 @@ func TestPlatformAlertsNeverUseEmergency(t *testing.T) {
 	if err := f.e.alertDelayed(f.ctx); err != nil {
 		t.Fatalf("alertDelayed: %v", err)
 	}
-	var urgency, alertLevel string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT urgency, alert_level FROM notification_events WHERE account_id = $1 AND conversation_id = $2 ORDER BY id DESC LIMIT 1`,
-		f.ann, "bot-"+b.ID).Scan(&urgency, &alertLevel); err != nil {
-		t.Fatal(err)
-	}
-	if urgency != UrgencyUrgent || alertLevel != "" {
-		t.Fatalf("platform start alert urgency=%q alert_level=%q, want urgent / ''", urgency, alertLevel)
+	if got := f.str(`SELECT urgency FROM notices WHERE account_id = $1 AND bot_id = $2 ORDER BY id DESC LIMIT 1`, f.ann, b.ID); got != UrgencyUrgent {
+		t.Fatalf("platform start alert has urgency %q, want urgent", got)
 	}
 }
 
@@ -286,9 +272,9 @@ func TestANoticeIsLinkedToItsMessage(t *testing.T) {
 	}
 	read := func() bool {
 		t.Helper()
-		return f.count(`SELECT count(*) FROM notification_event_reads WHERE event_id = $1`, n.EventID) == 1
+		return f.count(`SELECT count(*) FROM notices WHERE id = $1 AND read_at IS NOT NULL`, n.EventID) == 1
 	}
-	if got := f.count(`SELECT count(*) FROM notification_events WHERE id = $1 AND turn_id = $2::uuid AND message_id = 0`, n.EventID, m.TurnID); got != 1 {
+	if got := f.count(`SELECT count(*) FROM notices WHERE id = $1 AND turn_id = $2::uuid AND message_id IS NULL`, n.EventID, m.TurnID); got != 1 {
 		t.Fatal("the notice does not know its turn")
 	}
 	f.clock.t = f.clock.t.Add(time.Minute)

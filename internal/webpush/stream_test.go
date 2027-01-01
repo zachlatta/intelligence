@@ -73,14 +73,74 @@ func TestRecordEventAndRLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	var c1, c2 int
-	if err := r1.QueryRow(ctx, `SELECT count(*) FROM notification_events`).Scan(&c1); err != nil {
+	if err := r1.QueryRow(ctx, `SELECT count(*) FROM notices`).Scan(&c1); err != nil {
 		t.Fatal(err)
 	}
-	if err := r2.QueryRow(ctx, `SELECT count(*) FROM notification_events`).Scan(&c2); err != nil {
+	if err := r2.QueryRow(ctx, `SELECT count(*) FROM notices`).Scan(&c2); err != nil {
 		t.Fatal(err)
 	}
 	if c1 != 1 || c2 != 0 {
 		t.Fatalf("RLS counts: alice=%d bob=%d, want 1 and 0", c1, c2)
+	}
+}
+
+// A notice takes its place in the stream only once it waits for nothing. Otherwise another gets a later place and is
+// sent first, and a phone, which goes on from the last place it has, never hears of this one.
+func TestANoticeWaitsForItsParentBeforeItHasAPlace(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := t.Context()
+	id := func(sql string, args ...any) (id string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(ctx, sql, args...).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	id(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', 'role_1') RETURNING id::text`)
+	bot := id(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES (1, 'painter', 'Painter', 'claude', 'm', 'claude', 'm') RETURNING id::text`)
+	wf := id(`INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'task', 1, now(), now()) RETURNING id::text`)
+	id(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, 1, '{"steps":[]}', now()) RETURNING version::text`, wf)
+	run := id(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
+		VALUES (1, $1, 1, 'host-a', 'T', 'in', 'running', now(), now()) RETURNING id::text`, wf)
+	for _, c := range []struct {
+		lock, id string
+		ev       webpush.NotificationEvent
+	}{
+		{`SELECT FROM bots WHERE id = $1 FOR UPDATE`, bot, webpush.NotificationEvent{Kind: "bot_alert", BotID: bot}},
+		{`SELECT FROM workflow_runs WHERE id = $1 FOR UPDATE`, run, webpush.NotificationEvent{Kind: "workflow_failed", RunID: run}},
+	} {
+		holder, err := d.Owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := holder.Exec(ctx, c.lock, c.id); err != nil {
+			t.Fatal(err)
+		}
+		type result struct {
+			id  int64
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			id, err := webpush.RecordEvent(ctx, d.Owner, 1, c.ev)
+			done <- result{id, err}
+		}()
+		for until := time.Now().Add(4 * time.Second); id(`SELECT count(*)::text FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == "0"; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(until) {
+				t.Fatalf("%s: the notice does not wait", c.ev.Kind)
+			}
+		}
+		other, err := webpush.RecordEvent(ctx, d.Owner, 1, webpush.NotificationEvent{Kind: "gateway_health", ConversationID: "gateway-health"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := holder.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-done; got.err != nil || got.id < other {
+			t.Errorf("%s: place %d (%v), before the %d that a phone had already", c.ev.Kind, got.id, got.err, other)
+		}
 	}
 }
 

@@ -226,7 +226,7 @@ the server three ways:
   of it (`db.EnsureSecretBrokerRole`), and the broker connects with the same URL as
   `BROKER_DATABASE_URL`. The role reads the catalog, grants, requests, approvals, run credentials
   and a few columns of `workflow_runs`, and writes only `derived_credentials`
-  (never a gateway token) and `secret_*` tables, column by column: it can ask for an approval and
+  (never a gateway token), `secret_*` tables and, once it is given that right, `secret.*` rows of `audit`, column by column: it can ask for an approval and
   mark one used, never decide one, and it cannot write `secret_grants` or `secret_catalog` at all.
   The broker refuses to start as any other role (`db.CheckSecretBrokerRole`: a superuser, a role
   that can create roles or bypass row-level security, or one that can write any other table).
@@ -395,7 +395,7 @@ no catalog entry, grants nothing and has no key for a value.
   → 200 with its `proxy_secret_repo_access` row, and `DELETE
   /api/proxy-secrets/{id}/repo-grants/{grant}`, from a signed-in browser session only, under the
   rules of a workflow's grant above: an eligible entry, delivered by `proxy` only, an expiry at most
-  7 days away, `per_run` or `per_use`, 409 on a stale review, and each audited (`audit_events`,
+  7 days away, `per_run` or `per_use`, 409 on a stale review, and each audited (`audit`,
   `proxy_secret.grant` and `proxy_secret.revoke`). What is written is a `secret_grants` row with
   `principal_kind` `repo` and `principal` `github.com/<owner>/<repo>`. A grant with no expiry or
   another delivery, or one under the repository's other names (its last element or clone URL),
@@ -499,9 +499,9 @@ can send, with no key beside the session):
 `pdw_standing_read` (one row per account with PDW in its catalog) reads its state, the exceptions
 (with `selectable` and `reason`), the moved grants, `review_token`, the current issuer (sealed when,
 children minted since, `unasserted_workflows` it could not act for; a replaced issuer's children
-are not counted) and what the broker reported. `secret_policy_events` records each change: who
-(`actor`), when (`at`), the action (`standing_read_enabled`, `standing_read_revoked`,
-`grant_superseded`, `grant_restored`) and its scope.
+are not counted) and what the broker reported. `audit` records each change (`object_kind` `secret_policy`): who
+(`data.actor`), when (`at`), the action (`grant.standing_read_enabled`, `grant.standing_read_revoked`,
+`grant.superseded`, `grant.restored`) and its scope (`data.scope`).
 
 **Standing full PDW.** While standing read is on, the owner may raise it on the same page to full
 access, the same tools a V1 run's agents have: every PDW tool and every connected tool, proposals and
@@ -530,7 +530,7 @@ routes change it, and `/api/sql` reads it in `pdw_standing_full`:
 `secret_requests` keeps what a run was admitted with: `admitted_access` (`none`, `read` or `write`,
 as the broker answered) and `admitted_awaiting` (it waited for the owner's approval, so that is what
 it has once they approve). Its orchestrator is told it: a run still waiting is told it has no access
-yet. `secret_policy_events` records `standing_full_enabled` and `standing_full_revoked`.
+yet. `audit` records `grant.standing_full_enabled` and `grant.standing_full_revoked`.
 
 **Mixed releases.** A broker that predates standing read matches no `v2_workflows` grant and reads a
 moved grant as live, so runs keep their per-run approval (it fails closed); one that predates full
@@ -581,8 +581,10 @@ and `/v1/ssh` (SSH access (V2), below); the server will call the rest):
   static key until it is rotated: rotate it when a run that had it is suspect (the `expose`
   events, below).
 
-Every mint, fetch, refusal (`deny`), revocation and exposure is a `secret_events` row, by name and
-id, never a value. When a run credential is revoked (the cascade marks its leases revoked) or a
+Every mint, fetch, refusal (`deny`), revocation and exposure is an `audit` row (`secret.mint` and so on), by name and
+id, never a value. The broker writes it itself once its role may; until then it writes `secret_events`, and the trigger
+`bridge_secret_events` adds the same row to `audit` ([its deployment](../deploy/secret-broker/README.md#the-audit)).
+When a run credential is revoked (the cascade marks its leases revoked) or a
 lease expires, the broker, woken by `NOTIFY run_credential_revoked` and every 30 seconds, finishes
 each lease: one the gateway held is `ok`; a static value that was in a container (`exec_env`,
 `tmpfs_file`) cannot be recalled, so it is `exposed`, with an `expose` event for the rotation report.
@@ -957,7 +959,7 @@ each CLI behaves behind it.
 - **Health.** With a database, each gateway process writes its `gateway_heartbeats` row every 30
   seconds, draining included (`internal/gatewayhealth`). The server checks the newest every
   minute: once it is over 3 minutes old, each account holding a live gateway token gets one
-  `gateway_health_alerts` row, one notification event (`gateway_health`) and one push, never
+  `gateway_down` row in `notices`, one in the stream (`gateway_health`) and one push, never
   repeated while the gateway stays down, and one more of each when it beats again. Nothing alerts
   before a gateway has ever beaten.
 - **Run activity.** Each gateway process also counts every V2 run's requests in flight (provider
@@ -1728,6 +1730,13 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `ws://localhost/ws` (`runner.PaseoSockURL`): the socket carries the connection, but the daemon
   sees the URL's host as `Host` and its DNS-rebinding guard answers a non-loopback one with 403.
   `paseotest` refuses one the same way.
+- **Attachments.** The files given with a run or with a message to it are written before the agent starts or gets
+  the message, at `.factory-scratch/attachments/<uuid>.<ext>` in the agent's working directory (`/work/home` or the
+  checkout), as on a V1 host. The host writes them through the run's `work/` directory (`Manager.RunWorkDir`) and
+  opens everything in it through an `os.Root`, as the run's agents can put a link anywhere: one that leads out of
+  `work/`, or an agent that works outside `/work`, fails the command, and nothing is started or sent. A `.gitignore`
+  beside the files has Git ignore them, so no checkpoint or sign-off has them. They go with the container's directory,
+  and work that stays on the host without its container (a kept checkout, `recovered/`) stays without them.
 - **Claude models.** Paseo's built-in Claude list is fixed per release, and a permanent host may have
   newer models added by hand to its Paseo config (`agents.providers.claude.additionalModels`), which
   a run can then be given. So the create command carries `claudeModels`: every Claude model the

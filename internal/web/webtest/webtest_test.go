@@ -105,8 +105,8 @@ func TestJoinHostFastMatchesEnrollment(t *testing.T) {
 			t.Fatal(err)
 		}
 		arows, err := d.Owner.Query(ctx, `
-			SELECT action || '|' || actor_kind || '|' || actor_id || '|' || object_type || '|' || object_id || '|' || summary::text
-			FROM audit_events WHERE action IN ('host.claim', 'host_key.create', 'host_key.replace') ORDER BY id`)
+			SELECT action || '|' || actor_kind || '|' || actor_id || '|' || object_kind || '|' || object_id || '|' || data::text
+			FROM audit WHERE action IN ('host.claim', 'host_key.create', 'host_key.replace') ORDER BY id`)
 		if err != nil {
 			t.Fatal(err)
 		}

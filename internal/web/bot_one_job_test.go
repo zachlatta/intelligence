@@ -124,7 +124,7 @@ func TestABotsOtherTurnsAreToldAsItLaunches(t *testing.T) {
 		t.Errorf("the launch does not tell of the other turn: %s", said)
 	}
 	twin := f.asked(sender, "running")
-	f.id(`DELETE FROM agent_approval_token_uses WHERE action = 'launch' RETURNING id::text`)
+	dbtest.EditAudit(t, f.d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND permission = 'launch'`)
 	if said := f.launches(mine, `{"input":"Fix the docs"}`, "k2", http.StatusConflict); !strings.Contains(said, twin) || strings.Contains(said, other) {
 		t.Errorf("the refusal names %s, want turn %s alone", said, twin)
 	}
@@ -146,7 +146,7 @@ func TestABotsOwnLaunchesHoldNothingBack(t *testing.T) {
 	if said := f.launches(mine, `{"input":"Fix the tests"}`, "k2", http.StatusCreated); !strings.Contains(said, run) || !strings.Contains(said, "in this turn") {
 		t.Errorf("the second launch of the turn does not tell of the first: %s", said)
 	}
-	f.id(`UPDATE agent_approval_token_uses SET at = at - interval '31 minutes' WHERE action = 'launch' AND allowed RETURNING id::text`)
+	dbtest.EditAudit(t, f.d.Owner, `UPDATE audit SET at = at - interval '31 minutes' WHERE action = 'grant.use' AND permission = 'launch' AND result = 'done'`)
 	if said := f.launches(mine, `{"input":"Fix the rest"}`, "k3", http.StatusCreated); strings.Contains(said, run) {
 		t.Errorf("an old launch is still told: %s", said)
 	}
@@ -164,9 +164,9 @@ func TestManyNewerLaunchesDoNotHideTheSameRequest(t *testing.T) {
 	sender := f.sender("alpha-bot")
 	mine, twin := f.asked(sender, "running"), f.asked(sender, "running")
 	f.launches(mine, `{"input":"Fix the docs","separateJob":true}`, "k1", http.StatusCreated)
-	f.id(`WITH more AS (INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed, bot_turn_id)
-		SELECT u.token_id, u.account_id, u.run_id, 'input', u.agent_id, now() + interval '1 second', true, u.bot_turn_id
-		FROM agent_approval_token_uses u, generate_series(1, 25) WHERE u.action = 'launch' RETURNING 1) SELECT count(*)::text FROM more`)
+	f.id(`WITH more AS (INSERT INTO audit (grant_id, account_id, run_id, action, permission, agent_id, at, actor_kind, turn_id)
+		SELECT u.grant_id, u.account_id, u.run_id, 'grant.use', 'input', u.agent_id, now() + interval '1 second', 'bot_turn', u.turn_id
+		FROM audit u, generate_series(1, 25) WHERE u.action = 'grant.use' AND u.permission = 'launch' RETURNING 1) SELECT count(*)::text FROM more`)
 	if said := f.launches(mine, `{"input":"Fix the docs"}`, "k2", http.StatusConflict); !strings.Contains(said, twin) {
 		t.Errorf("the refusal does not name turn %s: %s", twin, said)
 	}

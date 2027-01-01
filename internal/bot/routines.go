@@ -418,7 +418,7 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotRoutineCreate, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotRoutineCreate, b.ID)
 		if err != nil {
 			return err
 		}
@@ -718,7 +718,7 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 		if err := saveRoutine(ctx, tx, r, now); err != nil {
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotRoutineUpdate, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotRoutineUpdate, b.ID)
 		if err != nil {
 			return err
 		}
@@ -772,7 +772,7 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotRoutineDelete, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotRoutineDelete, b.ID)
 		if err != nil {
 			return err
 		}

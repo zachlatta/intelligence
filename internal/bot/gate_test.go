@@ -95,7 +95,7 @@ func TestEngineFailsGatesClosed(t *testing.T) {
 				t.Fatalf("routine %s %q (%v)", rstatus, why, err)
 			}
 			var url string
-			if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_routine_paused' AND account_id = $1`, f.ann).
+			if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notices WHERE kind = 'bot_routine_paused' AND account_id = $1`, f.ann).
 				Scan(&url); err != nil || url != "/bots/"+b.Slug {
 				t.Fatalf("pause notice url %q (%v)", url, err)
 			}
@@ -224,7 +224,7 @@ func TestEngineTestsAGateWithNoSideEffects(t *testing.T) {
 	if _, err := f.e.TestGate(f.ctx, f.ann, creator, "watch", "", "true"); err != nil {
 		t.Fatalf("create token, ad-hoc gate: %v", err)
 	}
-	if n := f.count(`SELECT count(*) FROM agent_approval_token_uses WHERE action IN ('bot_gate_test', 'bot_gate_test_command') AND allowed`); n != 2 {
+	if n := f.count(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND permission IN ('bot_gate_test', 'bot_gate_test_command') AND result = 'done'`); n != 2 {
 		t.Fatalf("token uses = %d", n)
 	}
 	ps := spec("chief")
@@ -307,7 +307,7 @@ func TestBotRoutineStatusGateMetricsAndRepeatedErrorAlert(t *testing.T) {
 		if gs != 2 || ge != i+1 || cg != i+1 || lastAt == nil || lastStatus != "gate_failed" || lastErr == "" {
 			t.Fatalf("after broken gate %d = (%d, %d, %d, %v, %q, %q)", i+1, gs, ge, cg, lastAt, lastStatus, lastErr)
 		}
-		alerts := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann)
+		alerts := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann)
 		wantAlerts := 0
 		if i+1 >= gateErrorAlertAfter {
 			wantAlerts = 1
@@ -350,7 +350,7 @@ func TestGateErrorAlertDeliveredAfterQuietHours(t *testing.T) {
 		f.finish(gates[i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: 2, Error: "gate exited 2"}}, "")
 	}
 	// Still in quiet hours (11:04 UTC): 0 alerts and gate_error_alerted_at still NULL.
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
 		t.Fatalf("alerts during quiet hours = %d, want 0", n)
 	}
 	var alerted *time.Time
@@ -360,12 +360,12 @@ func TestGateErrorAlertDeliveredAfterQuietHours(t *testing.T) {
 	// Advance past quiet hours (12:10 UTC): alert is delivered once on pass, and not duplicated on another error.
 	f.clock.Add(70 * time.Minute)
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
 		t.Fatalf("alerts after quiet hours = %d, want 1", n)
 	}
 	gates := f.commands(hostclient.BotGateRunKind)
 	f.finish(gates[len(gates)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: 2, Error: "gate exited 2"}}, "")
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
 		t.Fatalf("alerts after extra error post-quiet = %d, want 1", n)
 	}
 }
@@ -400,14 +400,14 @@ func TestDefaultAutoPausedRoutineAlertsAfterQuietHours(t *testing.T) {
 	if status != RoutineAutoPaused || pauseAlerted != nil {
 		t.Fatalf("during quiet hours: status=%s pauseAlerted=%v; want auto_paused, nil", status, pauseAlerted)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 {
 		t.Fatalf("alerts during quiet hours = %d, want 0", n)
 	}
 	// Advance past quiet hours: pause alert is delivered once.
 	f.clock.Add(90 * time.Minute)
 	f.pass()
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_routine_paused'`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_routine_paused'`, f.ann); n != 1 {
 		t.Fatalf("pause alerts after quiet hours = %d, want 1", n)
 	}
 }
@@ -429,7 +429,7 @@ func TestEditingAnAutoPausedRoutineDoesNotAlertAgain(t *testing.T) {
 		hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: 2, Error: "gate exited 2"}}, "")
 	paused := func(when string) {
 		t.Helper()
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_routine_paused'`, f.ann); n != 1 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_routine_paused'`, f.ann); n != 1 {
 			t.Fatalf("pause notices %s = %d, want 1", when, n)
 		}
 	}

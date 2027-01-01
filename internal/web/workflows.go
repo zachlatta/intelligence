@@ -25,6 +25,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/settings"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -877,7 +878,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce((SELECT availability FROM host_status WHERE name=r.host),'offline'),
  r.resume_queued_at, coalesce((SELECT e.kind = 'message' FROM workflow_run_events e WHERE e.id = r.resume_event_id), false), r.reconnect_wait_due_at,
  coalesce(r.agent_token_id::text, ''),
- coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
+ coalesce((SELECT u.agent_id FROM audit u WHERE u.grant_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'grant.use' AND u.permission = 'launch' AND u.result = 'done' ORDER BY u.id LIMIT 1), ''),
  coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
  activity.needs_owner, activity.activity_waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting'),
  coalesce(q.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, ''), r.paused_at, activity.activity_superseded_by, coalesce(waited.id, ''), coalesce(waited.title, ''), r.fixed_action,
@@ -2053,7 +2054,7 @@ func readFollowUpModels(ctx context.Context, p *pgxpool.Pool, host string) ([]fo
 	rows, err := p.Query(ctx, `SELECT DISTINCT ON (p.provider, p.id) p.provider, p.id, coalesce(nullif(p.label, ''), p.id)
 		FROM provider_models p
 		WHERE p.host = $1
-		  AND NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = p.provider AND NOT ps.enabled)
+		  AND NOT EXISTS (`+settings.ProvidersOffSQL+` AND key = p.provider)
 		ORDER BY p.provider, p.id, p.position`, host)
 	if err != nil {
 		return nil, err
@@ -2084,7 +2085,7 @@ func readRunSecrets(ctx context.Context, p *pgxpool.Pool, runID string) ([]runSe
 		s.status = 'pending' AND s.ask_event_id = (SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'),
 		s.stored_at, s.expires_at, s.purged_at, f.last, coalesce(f.n, 0)
 		FROM workflow_run_secrets s
-		LEFT JOIN LATERAL (SELECT count(*)::int AS n, max(at) AS last FROM workflow_run_secret_fetches WHERE secret_id = s.id) f ON true
+		LEFT JOIN LATERAL (SELECT count(*)::int AS n, max(at) AS last FROM audit WHERE run_id = $1 AND action = 'run.secret_fetched' AND object_id = s.id::text) f ON true
 		WHERE s.run_id = $1
 		ORDER BY s.ask_event_id NULLS FIRST, s.position, s.id`, runID)
 	if err != nil {

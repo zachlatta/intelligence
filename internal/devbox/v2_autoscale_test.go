@@ -239,12 +239,10 @@ func TestGuardedAutoApprove(t *testing.T) {
 	if limits.AutoApprove {
 		t.Fatal("AutoApprove should default to false")
 	}
+	const inSQL = `SELECT coalesce((SELECT (value->>'auto_approve')::boolean FROM settings WHERE account_id = $1 AND scope = 'devbox' AND key = 'limits'), false)`
 	var sqlAuto bool
-	if err := ro.QueryRow(ctx, `SELECT coalesce(bool_or(auto_approve), false) FROM devbox_spend_limits WHERE account_id = $1`, f.accountID).Scan(&sqlAuto); err != nil {
-		t.Fatal(err)
-	}
-	if sqlAuto {
-		t.Fatal("devbox_spend_limits.auto_approve should default to false")
+	if err := ro.QueryRow(ctx, inSQL, f.accountID).Scan(&sqlAuto); err != nil || sqlAuto {
+		t.Fatalf("SQL auto_approve = %v (%v), want false", sqlAuto, err)
 	}
 
 	// Enable guarded auto-approve and check audit + SQL.
@@ -255,7 +253,7 @@ func TestGuardedAutoApprove(t *testing.T) {
 	if !limits.AutoApprove {
 		t.Fatal("limits.AutoApprove = false after enabling")
 	}
-	if err := ro.QueryRow(ctx, `SELECT auto_approve FROM devbox_spend_limits WHERE account_id = $1`, f.accountID).Scan(&sqlAuto); err != nil || !sqlAuto {
+	if err := ro.QueryRow(ctx, inSQL, f.accountID).Scan(&sqlAuto); err != nil || !sqlAuto {
 		t.Fatalf("SQL auto_approve = %v (%v), want true", sqlAuto, err)
 	}
 
@@ -274,7 +272,7 @@ func TestGuardedAutoApprove(t *testing.T) {
 		t.Fatalf("proposal = status %q autoApproved=%v, want approved/true", p.Status, p.AutoApproved)
 	}
 
-	// Verify DB proposal, linked instance, audit_events, and devbox_instance_events.
+	// Verify DB proposal, linked instance, audit, and devbox_instance_events.
 	var decidedBy, devboxID string
 	var autoApproved bool
 	if err := f.d.Owner.QueryRow(ctx, `SELECT decided_by, auto_approved, coalesce(devbox_id::text, '') FROM devbox_proposals WHERE id = $1`, p.ID).
@@ -285,12 +283,12 @@ func TestGuardedAutoApprove(t *testing.T) {
 		t.Fatalf("db proposal = decidedBy=%q autoApproved=%v devboxID=%q", decidedBy, autoApproved, devboxID)
 	}
 	var auditCount, eventCount int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = 'devbox_proposal.auto_approve' AND object_id = $2 AND actor_kind = 'server'`,
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE account_id = $1 AND action = 'devbox_proposal.auto_approve' AND object_id = $2 AND actor_kind = 'server'`,
 		f.accountID, p.ID).Scan(&auditCount); err != nil {
 		t.Fatal(err)
 	}
 	if auditCount != 1 {
-		t.Errorf("audit_events count for auto_approve = %d, want 1", auditCount)
+		t.Errorf("audit count for auto_approve = %d, want 1", auditCount)
 	}
 	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM devbox_instance_events WHERE instance_id = $1 AND detail LIKE '%auto-approved%'`,
 		devboxID).Scan(&eventCount); err != nil {

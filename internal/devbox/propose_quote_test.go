@@ -131,7 +131,7 @@ func TestSavedQuoteDefaults(t *testing.T) {
 	}
 	var ram int
 	var by string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT min_ram_gib, updated_by FROM devbox_quote_defaults WHERE account_id = $1`, f.accountID).Scan(&ram, &by); err != nil || ram != 96 || by != "zach" {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT (value->>'min_ram_gib')::int, updated_by FROM settings WHERE account_id = $1 AND scope = 'devbox' AND key = 'quote_defaults'`, f.accountID).Scan(&ram, &by); err != nil || ram != 96 || by != "zach" {
 		t.Fatalf("saved row = %d by %q, %v", ram, by, err)
 	}
 	if d, err = det.ProposeDefaults(ctx, f.accountID); err != nil || !d.Saved || d.Defaults.MinRAMGiB != 96 ||
@@ -201,12 +201,10 @@ func TestSavedQuoteDefaultsKeepTheFallbacks(t *testing.T) {
 	if err := det.SaveQuoteDefaults(ctx, f.accountID, "zach", devbox.QuoteOverrides{MaxHourlyUSD: ptr(0.40)}); err != nil {
 		t.Fatal(err)
 	}
-	var ram, cpus *int
-	var locs []string
-	var fast *bool
-	if err := f.d.Owner.QueryRow(ctx, `SELECT min_ram_gib, min_cpus, locations, prefer_fast FROM devbox_quote_defaults WHERE account_id = $1`,
-		f.accountID).Scan(&ram, &cpus, &locs, &fast); err != nil || ram != nil || cpus != nil || locs != nil || fast != nil {
-		t.Fatalf("unsaved fields = %v %v %v %v, %v; want all NULL", ram, cpus, locs, fast, err)
+	var row string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT value::text FROM settings WHERE account_id = $1 AND scope = 'devbox' AND key = 'quote_defaults'`,
+		f.accountID).Scan(&row); err != nil || row != `{"min_cpus": null, "locations": null, "min_ram_gib": null, "prefer_fast": null, "max_hourly_usd": 0.4}` {
+		t.Fatalf("saved row = %s, %v; want all but the price null", row, err)
 	}
 	d, err := det.ProposeDefaults(ctx, f.accountID)
 	if err != nil {

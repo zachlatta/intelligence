@@ -65,7 +65,7 @@ func (g *askRig) act(action, text string) map[string]*httptest.ResponseRecorder 
 func (g *askRig) refusesAgents(reason, status string) {
 	g.t.Helper()
 	answers := countRows(g.t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('reply', 'denied', 'signoff_approved')`, g.run)
-	refused := countRows(g.t, g.d, `SELECT count(*) FROM agent_approval_token_uses WHERE run_id = $1 AND NOT allowed`, g.run)
+	refused := countRows(g.t, g.d, `SELECT count(*) FROM audit WHERE action = 'grant.use' AND run_id = $1 AND result = 'refused'`, g.run)
 	for _, action := range []string{"approve", "deny", "reply"} {
 		for who, rec := range g.act(action, "Go ahead.") {
 			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), reason) || !strings.Contains(rec.Body.String(), "only Zach") {
@@ -76,7 +76,7 @@ func (g *askRig) refusesAgents(reason, status string) {
 	if n := countRows(g.t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('reply', 'denied', 'signoff_approved')`, g.run); n != answers {
 		g.t.Errorf("%d answers recorded, want %d", n, answers)
 	}
-	if n := countRows(g.t, g.d, `SELECT count(*) FROM agent_approval_token_uses WHERE run_id = $1 AND NOT allowed`, g.run); n != refused+6 {
+	if n := countRows(g.t, g.d, `SELECT count(*) FROM audit WHERE action = 'grant.use' AND run_id = $1 AND result = 'refused'`, g.run); n != refused+6 {
 		g.t.Errorf("%d refusals recorded, want %d", n, refused+6)
 	}
 	if got := runStatus(g.t, g.h, g.run); got != status {
@@ -197,7 +197,7 @@ func TestOwnerOnlySignoffStaysTheOwnersThroughAHold(t *testing.T) {
 	if err := g.h.(*testServer).srv.botEngine.Pass(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if countRows(t, g.d, `SELECT count(*) FROM notification_events WHERE card_id=$1 AND kind='workflow_ask' AND card_closed_at IS NOT NULL`, g.run) != 1 || needOf(needsRows(t, g.h), g.run) != nil {
+	if countRows(t, g.d, `SELECT count(*) FROM notices WHERE card_id=$1 AND kind='workflow_ask' AND cleared_at IS NOT NULL`, g.run) != 1 || needOf(needsRows(t, g.h), g.run) != nil {
 		t.Fatal("the approved ask survived its hold")
 	}
 

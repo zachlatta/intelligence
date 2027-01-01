@@ -93,10 +93,10 @@ func TestPreapprovalSaysWhoUsesTheToken(t *testing.T) {
 	if out.Status != "applied" {
 		t.Fatalf("a named session's = %s", raw)
 	}
-	if ok := scalar[bool](t, d, `SELECT count(*) = 1 AND bool_and(agent_id = $2) FROM agent_approval_token_uses WHERE token_id = $1 AND allowed`, id, session); !ok {
+	if ok := scalar[bool](t, d, `SELECT count(*) = 1 AND bool_and(agent_id = $2) FROM audit WHERE action = 'grant.use' AND grant_id = $1 AND result = 'done'`, id, session); !ok {
 		t.Error("the use is not recorded by the session's name")
 	}
-	if n := scalar[int](t, d, `SELECT count(*)::int FROM agent_approval_token_uses WHERE allowed AND agent_id = ''`); n != 0 {
+	if n := scalar[int](t, d, `SELECT count(*)::int FROM audit WHERE action = 'grant.use' AND result = 'done' AND agent_id = ''`); n != 0 {
 		t.Errorf("%d allowed uses name nobody", n)
 	}
 }

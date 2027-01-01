@@ -3,8 +3,6 @@ package web
 import (
 	"cmp"
 	"context"
-	"log"
-	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -59,25 +57,4 @@ func readGateVerdicts(ctx context.Context, p *pgxpool.Pool, runID string, steps 
 		}
 		return g, err
 	})
-}
-
-// saveGateReviews is PUT /api/gate-reviews {"enforced": true or false}: whether the account's V1 runs'
-// gates need a recorded verdict.
-func (a *app) saveGateReviews(v viewer) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req gateReviewsSetting
-		if !decode(w, r, &req) {
-			return
-		}
-		if req.Enforced == nil {
-			http.Error(w, `send "enforced" as true or false`, http.StatusBadRequest)
-			return
-		}
-		if err := a.wf.SetGateReviews(r.Context(), v.acct.ID, v.acct.Username, *req.Enforced); err != nil {
-			log.Printf("gate verdicts setting: %v", err)
-			http.Error(w, "could not save the setting", http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, req)
-	}
 }

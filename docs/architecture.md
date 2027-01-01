@@ -153,6 +153,9 @@ largest tables is not, nor is anything the check cannot judge. Add a mark, on a 
   get a "restarting" answer until the new one is up (`deploy/proxy/README.md`). A new server has the old
   one step aside once: `deploy_restarts` records it, and a container started again after a failure leaves
   the old server alone. Deploy again to try again.
+  Everything pending then goes in as one transaction (`db.MigrateTogether`): when one migration fails, or a
+  dump holds one up, none stays, and the old server goes on with its tables as they were. So several that each
+  copy a table can be one release, and the next try copies what the old server wrote meanwhile.
 - `-- deploy: overlap (why)`: the check is wrong about this one, and the old server can live with it.
 
 `make preflight` refuses a new migration that breaks the rule and has no mark
@@ -295,17 +298,39 @@ The hierarchy is hosts > workspaces > agents:
   addresses waiting for an account (`turn_at`, `next_turn_at`) and when it last signed in from each
   address (`signed_in_at`). An account reads its own rows; no account reads those of
   addresses alone and of usernames nobody has. Accounts and host keys, below.
-- `audit_events` and the unified view `audit_log`: append-only audit trail answering "who did this,
+- `audit` and the unified view `audit_log`: append-only audit trail answering "who did this,
   when, and from where?" across the whole account without touching secrets, tokens, passwords, key
-  hashes, message text or file contents. `audit_events` records state changes not already covered by
-  domain trails (hosts, host keys, browser sign-in/sign-out/failed sign-in/session revocation, agent
+  hashes, message text or file contents. `audit` records every state change that no other trail covers
+  (hosts, host keys, browser sign-in/sign-out/failed sign-in/session revocation, agent
   tokens, connected devices, account and settings changes, bots and routines, Channels'
   settings and new channels, workflows and schedules, broker lease hosts, spending limits,
   devbox images registered and activated, runtime images published, and server cleanups) in the **same transaction** as
-  the change, so a change that cannot be recorded does not happen: who (`actor_kind`, `actor_id`; a
-  browser's session, device and address), what (`action`, `object_type`, `object_id`), names and
-  metadata before and after (`summary`; a field that can hold a secret or text is only named, in
-  `changed_fields`) and how much was deleted (`deleted_counts`). A refused attempt (401, 403, 404, 409,
+  the change, so a change that cannot be recorded does not happen: who (`actor_kind`, `actor_id`; `client` has a
+  browser's session, device and address), under which token or grant (`grant_id`, and for what, `permission`),
+  what (`action`, `object_kind`, `object_id`, and the run, bot, turn or proposal it touched), and in `data` names and
+  metadata before and after (a field that can hold a secret or text is only named, in
+  `changed_fields`) and how much was deleted (`deleted_counts`). It is also the record of:
+  - `grant.use`: each use of an agent approval token or a bot's session, allowed or `refused` (why: `data.refusal`).
+    `permission` is always one of Intelligence's own names (`propose` for a change filed with a token alone that no token
+    makes). An allowed launch or create with an `Idempotency-Key` takes it once (`dedupe_key`, with the key's SHA-256), so
+    a retry finds the first result.
+  - `request.decided` (`data.decision` `approved`, `rejected` or `withdrawn`), `request.edited`, `request.undone` and
+    `request.reopened`: what became of a proposal (`request_id`). Why is on the proposal (`reject_reason`, `withdraw_reason`;
+    `workflow_proposal_reopens.reject_reason` once it was reopened).
+  - `request.password_try`: each decision tried on a card in a chat or another app, with its `data.outcome`.
+  - `secret.mint`, `secret.fetch`, `secret.revoke`, `secret.expose`, `secret.deny`: credentials, by name and id.
+  - `grant.standing_read_enabled` and the like, `grant.superseded`, `grant.restored`: standing PDW access.
+  - `settings.changed`: a spending limit in dollars. `run.secret_fetched`: an agent fetched a run's secret.
+
+  Nothing can be taken out of `audit`, so no text that a person or agent wrote goes in, but for the names they gave
+  things and themselves, and the path of a request that was refused (`request.refused`). Why something was refused
+  (`data.refusal`, `data.detail`) is the refusal's own sentence with `…` in the place of each value that may quote the
+  request; the answer had it in full. `audit.Reason` makes it: it keeps numbers, times and what the code marks as
+  `audit.Words`. A refusal that has no such sentence says only that the answer said why. An owner's note is on the token,
+  and why they settled a held push is in `repo_queue_events`.
+
+  Go writes it through `internal/audit` alone (`RecordTx`; `RecordUse`, `RecordRequest`, `RecordTry` and `RecordSecret` for
+  those above). A refused attempt (401, 403, 404, 409,
   410, 412 or 423, or a sign-in that has to wait, 429) is recorded too, up to 10 at once
   and 6 a minute per caller, and 100 at once and one
   a minute per account, with as much again for callers who are not signed in, so failed sign-ins never
@@ -323,11 +348,11 @@ The hierarchy is hosts > workspaces > agents:
   host or bot leaves its rows. The address is the last `X-Forwarded-For` entry, the one the reverse
   proxy adds. A new `POST`, `PUT`, `PATCH` or `DELETE` route needs an entry in `routeAuditPolicy`
   (`internal/web/audit_coverage_test.go`): its trail, or why it needs none. The `security_invoker`
-  view `audit_log` unions `audit_events` with `workflow_run_events`,
-  `workflow_proposal_events`, `agent_approval_token_uses`, `secret_events`, `secret_policy_events`,
-  `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events`,
-  `gateway_budget_events`, and `devbox_spend_limit_changes`, which are not copied: those a request writes keep who made it in `caller`
-  (some rows from before that column have `actor_kind` `unknown`). Browse it on `/audit` (linked from
+  view `audit_log` unions `audit` (but for `request.password_try` and `run.secret_fetched`) with `workflow_run_events`,
+  `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events` and
+  `gateway_budget_events`, which are not copied: those a request writes keep who made it in `caller`
+  (some rows from before that column have `actor_kind` `unknown`). It has names of its own for some actions
+  (`agent_token.use.launch`, `workflow_proposal.approved`), and `source` is which trail a row is of. Browse it on `/audit` (linked from
   **Account**), or query `audit_log` with `intelligence sql`:
 
   What happened to a host (including who removed it, which browser session/device, and how many saved
@@ -388,19 +413,18 @@ The hierarchy is hosts > workspaces > agents:
   on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
   `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
   when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
-  with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing) and
-  `workflow_run_secret_fetches` (each time an agent fetched one: which, from which host, when; never
-  the value; Temporary secrets, below), with the view
+  with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing; each time an agent fetched
+  one is in `audit`, `run.secret_fetched`: which, from which host, when; Temporary secrets, below), with the view
   `workflow_run_step_visits` (each time a run was on a step, from its moves): Workflows, below.
 - `workflow_fixed_actions` (each CI retry that a bot had made by a run with no agent: the request, who
   asked and by what authority, its times, receipt and outcome): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
 - `agent_approval_tokens` (each agent's request for a temporary approval token: the host and
   agent that asked, why, the scope, actions and lifetime asked for and granted, the decision, when
   it expires, was claimed or revoked, its use count; only SHA-256 hashes of the claim secret and the
-  token), `agent_approval_token_uses` (every use on a run, allowed or refused and why) and the view
+  token), every use of it in `audit` (`grant.use`, allowed or refused and why) and the view
   `agent_approval_token_status` (the same without hashes, with `effective_status` and `active`, and
   a bot agent session's `bot_id`, `bot_slug` and `bot_name`); `agent_approval_tokens.bot_id` and
-  `agent_approval_token_uses.bot_turn_id` name a bot's session and the turn that used it (Bots,
+  `audit.turn_id` name a bot's session and the turn that used it (Bots,
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
@@ -410,7 +434,7 @@ The hierarchy is hosts > workspaces > agents:
   delete), `bot_owner_rules` (About you: what every bot of the account knows about its owner),
   `bot_owner_rule_revisions` (each version of it: who wrote it, why, in which turn and on which of the
   owner's messages) and `bot_owner_profile_notes` (what other bots passed on for the primary bot to add): Bots, About
-  you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot, or `whole-` and its id on a bot's answer that was put right; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
+  you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot, or `whole-` and its id on a bot's answer that was put right; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_unsaved_files` (files a turn left that could not be saved, why and where each is kept, and files near the size limit: Bots, Files that were not saved, below),
@@ -420,9 +444,9 @@ The hierarchy is hosts > workspaces > agents:
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
   keys bound to one bot and one named device, with expiry, SHA-256 hash only, `last_used_at` and
-  `revoked_at`, exposed without hashes by `bot_alert_key_status`) and `bot_alert_deliveries`
-  (accepted device alerts keyed by `(key_id, idempotency_key)` for durable idempotency and per-key
-  rate limiting), `bot_reads` (each bot's read cursor: the newest
+  `revoked_at`, exposed without hashes by `bot_alert_key_status`; each alert accepted with one is a row of
+  `notices` whose `dedupe_key` is `device:<key id>:<the device's id>`, which makes a repeat safe and counts for the
+  key's rate limit), `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies for the owner past that cursor — turns with an owner message, posted routine
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
@@ -442,9 +466,9 @@ The hierarchy is hosts > workspaces > agents:
   `bot_request_steps` (what the owner was told of the parts of a request) and `bot_run_restarts` (new runs that do
   a failed run's work again), with the view `bot_request_parts` (the runs that are its parts, and how each stands):
   Bots, Steps of a request, below;
-  `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions`, `comms_reads` and
-  `bot_comms_settings`, with the views `comms_topic_status`, `comms_channel_status` and
-  `comms_message_refs` (Bots, Channels, below); `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions` and `comms_reads`,
+  with the views `comms_topic_status`, `comms_channel_status` and
+  `comms_message_refs` (Bots, Channels, below); `audit.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -512,18 +536,21 @@ The hierarchy is hosts > workspaces > agents:
   with each one's push service host, browser, and when it was last sent to or failed. Its endpoint
   and keys are sealed with a key derived from `VAPID_PRIVATE_KEY`, so reading it gives nothing to
   push with (`VAPID_PUBLIC_KEY`, below).
-- `notification_events` and `notification_stream_clients`: per-account notification feed streamed
+- `notices`: everything told to the owner, or held back and why, in one table (Notices, below).
+- `notices` with a `stream_id`, and `notification_stream_clients`: the account's notification feed, streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
   Kotlin Android app in `android/` (v14 / 1.13), which shows bot notices as Android conversation
   bubbles (one per bot, with the bot's name and character hydrated from `bots` as optional
   `avatarShape` and `avatarColor` JSON fields, always filled in, that older clients ignore: those draw
   `botEmoji` on `avatarTone`) and standard Android
-  notifications for workflow asks and other non-bot notices. `notification_event_reads` (a view) is
-  the bot notices the account has read on any device: the notice's own message (`message_id`, or
-  what the turn `turn_id` posts after it) is read, not just another chat of the bot. The stream
+  notifications for workflow asks and other non-bot notices. `read_at` is set on a bot's notice that the
+  account has read on any device: the notice's own message (`message_id`, or
+  what the turn `turn_id` posts after it) is read, not just another chat of the bot
+  (`webpush.SettleReads`, as the owner reads and as the stream sends). A stream waits for a read that another
+  is storing, so every connected device hears of it. The stream
   tells phones of them (`conversation_read` with `eventIds`), so a notice read elsewhere does not
   sound there and clears its bubble/notice. A settled owner question also closes
-  its exact notices, including emergencies. The server records `card_closed_at`, excludes closed
+  its exact notices, including emergencies. The server records `cleared_at`, excludes closed
   events from both replay paths and sends `card_closed` with the event IDs on the stream. Only
   subscriptions whose active worker confirmed support receive Web Push close commands.
   An event's `actions` are its
@@ -532,13 +559,11 @@ The hierarchy is hosts > workspaces > agents:
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
   browser Web Push subscriptions for the same account are automatically skipped to prevent duplicate
   notifications while desktop and iPhone Web Push keep working. A `workflow_ask` event names the ask it
-  is about (`ask_event_id`, a `workflow_run_events.id`): one ask alerts once, however often its run comes
-  back to wait on it, and again only as an escalation (`ask_escalated`), each in new words, or when its notice was
+  is about (`data.ask`, a `workflow_run_events.id`): one ask alerts once (`dedupe_key` `ask:<id>`), however often its run comes
+  back to wait on it, and again only as an escalation (`data.escalated`), each in new words, or when its notice was
   closed with the ask still open (a sign-off approved after an ask ahead closes it).
-- `whats_new` (the release notes, synced from `internal/whatsnew/entries/` and
-  `internal/whatsnew/entries.json` when the server starts; the same for every account, as they hold
-  no account's state), `whats_new_seen` (which entries the account has seen) and the view
-  `whats_new_unseen` (those it has not): What's New, below.
+- `notices` of kind `release_note`: the release notes, synced for each account from `internal/whatsnew/entries/` and
+  `internal/whatsnew/entries.json` when the server starts, with when the account saw each (`read_at`): What's New, below.
 - `workflow_prefill_entries` (MCP clients' suggested edits to pending run proposals and drafted
   replies to waiting asks, plus the primary bot's one-line advice on open proposals and permission
   requests via `intelligence bot advise` / `POST /api/bot-turns/{id}/advise`, pinned to revision;
@@ -571,9 +596,7 @@ The hierarchy is hosts > workspaces > agents:
   budget, expiry, and `revoked_at` with `revoke_result` (`ok`, `already_expired`, `exposed` for a
   secret that cannot be recalled, or `failed:<why>`); a `gateway` row with no run credential is a
   host-scoped token or, when `bot_turn_id` is set, a Paseo bot turn's gateway token, and a
-  `pdw_token` row with none is a Paseo bot turn's PDW child, named by `bot_turn_id`), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
-  revocation, exposure and refusal, by secret name; append-only: a trigger refuses every update,
-  delete and truncate except the cascade of a deleted account), `gateway_requests` (each request
+  `pdw_token` row with none is a Paseo bot turn's PDW child, named by `bot_turn_id`; each mint, fetch, revocation, exposure and refusal of one is in `audit`, `secret.*`), `gateway_requests` (each request
   through the gateway: run, bot (`bot_id`, `bot_turn_id`, `routine_id` when a bot turn made it on
   either the Paseo or container runtime), host, provider, login, model, path, status, token and byte counts,
   time to first byte and duration, and the request it failed over from), `gateway_login_state`
@@ -585,9 +608,9 @@ The hierarchy is hosts > workspaces > agents:
   cap: used and cap, `waiting_budget` or `alert`, and when the server pushed it),
   `gateway_revocations` (each use of a run's gateway kill switch: soft or hard, how many tokens it
   ended), `gateway_heartbeats` (each gateway process's version, start and last beat, every 30
-  seconds, the same for every account), `gateway_health_alerts` (each time the newest heartbeat
-  went stale while the account held live gateway tokens: the last beat, how many tokens, when the
-  server noticed and when the gateway beat again), `gateway_run_activity` (each gateway process's
+  seconds, the same for every account), `notices` of kind `gateway_down` (each time the newest heartbeat
+  went stale while the account held live gateway tokens: the last beat and how many tokens in `data`, when the
+  server noticed and, in `cleared_at`, when the gateway beat again), `gateway_run_activity` (each gateway process's
   requests in flight for each V2 run and when the run last started or finished one or moved tunnel
   bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
   account; migrations fill it, and a new model or a changed price is a new row in a new migration,
@@ -641,7 +664,6 @@ The hierarchy is hosts > workspaces > agents:
   which the test command reads: Test capacity).
 - Room on a host (The run queue): `admission_checks` (what the static and the dynamic check each say
   of a run, and what they read).
-- Nothing uses `repository_limit_holds`: a repository's open runs have no limit.
 - Landings (V1 and V2): `repo_land_requests` (each change handed to the merge queue, with its `handover`
   and `train_id`; each V2 run's ask to the land service; and each push that a V1 run makes itself, from when it is
   told to push. `direct_why` is why one did not go through the queue: Workflows, Where a landing goes). It
@@ -667,22 +689,35 @@ The hierarchy is hosts > workspaces > agents:
   `spec_json`, `provider_order_id`, `order_placed_at` and the lease `create_token`/`create_lease_until`, with
   `create_resumes` counting the resumes), `devbox_instance_events` (each box's history: one row per
   provisioning step with its detail, and per state change or new error, which a trigger on
-  `devbox_instances` records whatever made the change) and `devbox_budget_alerts` (the
+  `devbox_instances` records whatever made the change) and `notices` of kind `devbox_budget` (the
   50%/80%/100% monthly Web Push budget alerts, each sent once for a monthly limit and again for a
-  higher one, `ceiling_usd`): account-isolated by RLS (`internal/devbox`). The
+  higher one, `ceiling_usd` in `data`): account-isolated by RLS (`internal/devbox`). The
   view `devbox_status` adds each box's host status, newest resource minute, active workflow runs
   and burst-moved runs (the Devboxes section of `/hosts`). A box that never joined the tailnet also has
   the last log lines from its disk, scrubbed, in its history. The same trigger announces each state
   change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an
   ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
-- `devbox_spend_limits` (what an account's owner saved in Settings: `monthly_usd`, `box_usd` and
-  `max_active`, NULL for the server's value) and `devbox_spend_limit_server` (the server's own values,
-  which the reconciler writes when they change). The view
-  `devbox_spend_limit_history` has every change (`unit` `usd` or `count`, old and new value, who, when),
-  from `devbox_spend_limit_changes` for the two in dollars and `audit_events` for `max_active`.
-  Settings, below.
-- `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
-  need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
+- `settings`: what somebody chose, and what there is one of. One row per setting, of an account or, with
+  `account_id` NULL, of the whole server, by `scope` and `key`. `value` is an object; `updated_by` and `updated_at`
+  say who chose it and when it last changed. The Go package `internal/settings` has one type for each kind of row,
+  which checks what it may hold, and is the only way the server writes one. An account reads its own rows, and the
+  server's in the scopes `provider` and `devbox`:
+
+  | scope / key | value | whose |
+  |---|---|---|
+  | `provider` / the provider | `enabled`: whether agents may be started with it. No row: on (Plan usage, below) | the server |
+  | `devbox` / `limits` | `monthly_usd`, `box_usd`, `max_active` and `auto_approve`, as saved in Settings (below). null: the server's value | an account |
+  | `devbox` / `server_limits` | `monthly_usd`, `box_usd`, `max_active`: the server's own values, which the reconciler writes when they change | the server |
+  | `devbox` / `quote_defaults` | `min_ram_gib`, `min_cpus`, `max_hourly_usd`, `locations`, `prefer_fast`: what a quote asks for. null: the server's value | an account |
+  | `devbox` / `device_ids` | the one device that the account's devboxes present to the providers, made once | an account |
+  | `devbox_work` / `<workflow id>/<owner>/<name>` | `workflow_id`, `repository`: work known to need no login, which the system may put on a burst devbox | an account |
+  | `channels` / `bot_wakes` | `paused`: a bot's post in a topic wakes no other bot. No row: paused (Bots, Channels) | an account |
+  | `owner` / `time_zone` | `time_zone`: the one the owner's page last reported with a message, which was sent at `updated_at` | an account |
+
+- The view `devbox_spend_limit_history` has every change of an account's devbox limits (`unit` `usd` or `count`, old
+  and new value, who, when), from `audit`: `settings.changed` for the two in dollars, `spending_limit.*` for
+  `max_active`. In force is each field of `limits`, else of `server_limits`.
+- Nothing but the work listed in `settings` (scope `devbox_work`) goes to a burst devbox by itself. The
   function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
   `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, `landing`: it left
   one to land, or `scheduled_landing`: the first and the last) and `burst_accepted_at` (a person
@@ -745,7 +780,7 @@ make the next ones wait (`internal/accounts/sign_in.go`, table `sign_in_backoffs
   those ahead of it, which can be long, and is given no turn more than a day ahead. Either way an
   address's own failures, by whoever shares it, still make it wait as above before it is given a turn.
 - An attempt before its time is 429 with `Retry-After`, checks no password and does not lengthen the
-  wait. It is recorded in `audit_events` like any refused sign-in (`too_many_attempts`). A day
+  wait. It is recorded in `audit` like any refused sign-in (`too_many_attempts`). A day
   with no failure starts the count again.
 - A username nobody has waits just the same. What was typed is never stored: its failures are
   counted under a hash keyed by the server.
@@ -1035,7 +1070,7 @@ devbox had not taken or not answered for, and inputs, replies and notices that d
 messages and inputs, with their files, become inputs of the run and reach the orchestrator that starts at
 home, one for a worker saying which; replies and notices are in what it starts with. The command of a
 transcript message then reads `succeeded`, with the run's id as its result: the run has it. Its input keeps
-the sender that the message's audit event names (`host.command` in `audit_events`): only one sent in the
+the sender that the message's audit event names (`host.command` in `audit`): only one sent in the
 browser is the owner's own and can pre-approve the run. One with no sender on record, such as Intelligence's
 answer to an agent's ask, has a `caller` of kind `unknown`, pre-approves nothing, and reads as not known to
 be from Zach. A message that looks like a secret is stored as one, like any other input that does; where
@@ -1119,7 +1154,7 @@ workspace.
 
 ### Plan usage
 
-`provider_plan_settings` holds deployment-wide subscription availability. Unlisted providers
+`settings` (scope `provider`) holds deployment-wide subscription availability. Unlisted providers
 are enabled; Muse and standalone Gemini are disabled because their subscriptions
 ended. Disabled providers stay supported: their meters and history are retained, but Plans, quota
 totals, model-group suggestions and new launches exclude them, and a command that would start or
@@ -1239,7 +1274,9 @@ references in the prompt with those file paths. Workflows deliver copies to both
 and the orchestrator in its new workspace, and to the orchestrator's working directory on replies
 and additional input; the prompt tells it to pass the paths to sub-agents. Files are written to disk
 for the agent's file- and image-reading tools, rather than base64 in the model prompt. Host copies
-and uploaded files currently remain until their directory or account is removed.
+and uploaded files currently remain until their directory or account is removed. A V2 run's agents get
+theirs under the same paths, in the container ([Run containers](runtime-and-security.md#run-containers-v2),
+Attachments), and those copies go with it.
 
 Session chat supports images with Steer, Interrupt, and Queue, including images without text.
 After the server accepts the message, its previews clear; a failed submission keeps them for retry.
@@ -1259,16 +1296,17 @@ what's new and Dismiss.
   add one never conflict. The older entries are together in `internal/whatsnew/entries.json`, which
   stays as it is and still takes entries from branches that already add to it. Their demos are in
   `internal/whatsnew/media/`, and all of it is built into the binary. When the server starts,
-  after migrating, it syncs them into `whats_new` (`whatsnew.Sync`): new entries are added, edited
-  ones changed, removed ones (and who had seen them) deleted. An entry's `id` keys who has seen it,
+  after migrating, it syncs them into each account's `notices` (`whatsnew.Sync`, kind `release_note`): new entries are
+  added, edited ones changed, removed ones (and when they were seen) deleted. An account made later gets them all as it is
+  made (`whatsnew.Give`). An entry's `id` is in the row's `dedupe_key` and keys who has seen it,
   so it never changes once released.
-- The order, on the page and in the note under the top bar: newest first by `published_at`, when the
-  server first added the entry. The database sets it on insert; no author types it, and no edit,
+- The order, on the page and in the note under the top bar: newest first by `created_at`, when the
+  server first added the entry for any account. The database sets it on insert; no author types it, and no edit,
   restart or deploy changes it. The page shows its day, so the day always agrees with the order.
   A build that does not have an entry deletes its row, so after a rollback past it the entry comes
-  back as new. Entries from before the column have the time of the commit that brought them to
+  back as new. Entries from before that was recorded have the time of the commit that brought them to
   `main`; those of the very first list, which has no such commit, keep their typed day.
-- Entries one deploy publishes share a time and go by `position` (`notes.Load`, in
+- Entries one deploy publishes share a time and go by `data.position` (`notes.Load`, in
   `internal/whatsnew/notes`): those without `released`, then newest first by it; on the same date,
   entries with a file of their own first, by `id` from A to Z, then those in `entries.json`, in that
   file's order. `entries.json` itself must go newest first.
@@ -1276,8 +1314,8 @@ what's new and Dismiss.
   file not named after its `id`, an unknown field or anything after the JSON, a `released` that is
   no real `YYYY-MM-DD` date (only `entries.json` must have one), a missing title, summary or
   alt text, a summary that is too long, and anything in `entries/` but entries and its README (hidden files that are not `.json` are ignored).
-- Seen state is per account, in `whats_new_seen`. `whatsnew.js` (every page loads it) reads
-  `whats_new_unseen` through `/api/sql` for the count and the note. The page itself writes nothing:
+- Seen state is per account, in the row's `read_at`. `whatsnew.js` (every page loads it) reads
+  the rows without one through `/api/sql` for the count and the note. The page itself writes nothing:
   it marks the entries it shows unseen (`data-unseen`, with a New badge), and the script then sends
   `POST /api/whats-new/seen` with their ids. Dismissing the note sends the same.
 - **Every change that ships a feature people can see adds an entry**, `entries/<id>.json`, in the
@@ -1302,12 +1340,35 @@ what's new and Dismiss.
   commit trailer, when a file in `entries/` is not a good entry, and when a new entry's demo is
   missing or over 1.5 MiB. It warns when the branch removes an entry, since who had seen it goes too.
 
+### Notices
+
+`notices` has everything that is told to the owner, or held back and why. A row is one message on one way out:
+
+- **In the stream to devices**, a row with a `stream_id` (`webpush.RecordEvent`): bot replies and alerts, asks, failed runs, hosts, token
+  caps. Its `kind` is the word the phone app knows it by, and a Web Push goes out beside it. A device goes on after the last `stream_id` it has. That
+  number is of the same sequence as `id`, and a row sent as it is written has one number for both. `RecordEvent` waits for the row's bot and run
+  before it takes the number: a row that waited with one could be passed by a later row, and no device would ever get it.
+- **Through PDW** (`hostwatch.Notifier`), for the one account that has it: `run.failed`, `run.stalled`, `run.blocked`, `model_quota`, `host_silent`
+  and `host_engine_down`. `status` is `held` until PDW takes it, with `attempts` and `send_error` in `data`, then `sent`, with the text as it went out in `title` and
+  `body`. On every other account it is `suppressed`: kept, and not sent.
+- **By Web Push alone**: `signoff_digest` and `devbox_budget`.
+- **Kept beside a row of the stream**, which tells it: `gateway_down` and `runs.ended` (`moot` on a day with nothing to tell).
+- **In Intelligence only** (`in_app`): `release_note` (What's New, above).
+
+So only rows with a `stream_id` are in the phone's feed. To count what the phone was told, filter by it.
+
+A row is also the claim to tell. Whoever's insert succeeds sends, so two servers never tell the same thing twice, and a server that dies leaves the row
+to go on from. `dedupe_key` is what is told once for each account, and `incident_key` what is open once until `cleared_at`.
+Both are unique indexes. The comments on the table's columns list the keys.
+
+`bot_id`, `run_id` and `host` say what a row is about, and it goes when that is deleted. `card_kind`, `card_id`, `card_revision` and
+`card_post_id` say which question it asks, and `cleared_at` when that stopped waiting. What only one kind has is in `data`.
+
 ### Settings
 
 Settings (`/settings`, in the page menu, and linked from the budget line of `/hosts`' Devboxes) holds
 an account's own choices over the server's. It links PDW settings (`/settings/pdw`) and has the
-account's three burst devbox limits, with this month's spend, how many are active and the latest changes.
-**Gate verdicts** there turns the verdict V1 gates need off and on ([Gate verdicts (V1)](workflows.md#gate-verdicts-v1)). The limits:
+account's three burst devbox limits, with this month's spend, how many are active and the latest changes:
 
 - **Monthly limit**: at it, no new devbox is proposed, approved or ordered until the next UTC month.
   Unset, `DEVBOXES_MONTHLY_BUDGET_USD` applies (default $50).

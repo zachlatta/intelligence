@@ -92,7 +92,7 @@ func TestProposalDecisionWake(t *testing.T) {
 			if strings.Contains(body, input) || strings.Contains(body, "intelligence sql") || strings.Contains(body, "bot advise") {
 				t.Fatal("unquoted input or advice instructions")
 			}
-			if needsValue[int](t, r.d, "SELECT count(*) FROM notification_events") != 0 {
+			if needsValue[int](t, r.d, "SELECT count(*) FROM notices") != 0 {
 				t.Fatal("unexpected owner notice")
 			}
 			if mode == "primary" {

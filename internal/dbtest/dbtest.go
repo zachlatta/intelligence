@@ -356,9 +356,10 @@ type slotPool struct {
 	made     map[string]bool // this process's databases that exist, those still being opened too
 
 	resetSQLMu sync.Mutex
-	fpSQL      string // cached fast fingerprint SQL (includes migration-seeded tables)
-	inspectSQL string // cached single-query prepared inspect SQL (fingerprint + dirty tables/seqs/roles)
-	lockSQL    string // locks every public table against writes, so a reset waits for writers in flight
+	fpSQL      string   // cached fast fingerprint SQL (includes migration-seeded tables)
+	inspectSQL string   // cached single-query prepared inspect SQL (fingerprint + dirty tables/seqs/roles)
+	lockSQL    string   // locks every public table against writes, so a reset waits for writers in flight
+	addedSQL   []string // deletes the rows of each seeded table that the migrations did not make
 }
 
 // fingerprintExpr is a fast SQL expression returning a deterministic digest of the slot's
@@ -645,9 +646,10 @@ func dropRoles(ctx context.Context, admin *pgx.Conn, prefix string) {
 	}
 }
 
-// inspectTemplateMeta returns "empty1,empty2,...|seeded1,seeded2,..." for all public base tables
+// inspectTemplateMeta returns "empty1,...|seeded1,...|sequence1,...|row1,..." for all public base tables
 // (excluding schema_migrations) right after migrations run, so no process ever needs to connect
-// to the template DB again after it is renamed into place.
+// to the template DB again after it is renamed into place. The rows are a digest of each that the seeded
+// tables hold: any other row there is a test's.
 func inspectTemplateMeta(ctx context.Context, p *pgxpool.Pool) (string, error) {
 	rows, err := p.Query(ctx, `
 		SELECT tablename FROM pg_tables
@@ -695,7 +697,19 @@ func inspectTemplateMeta(ctx context.Context, p *pgxpool.Pool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.Join(emptyTables, ",") + "|" + strings.Join(seededTables, ",") + "|" + strings.Join(seqs, ","), nil
+	var seededRows []string
+	for _, tbl := range seededTables {
+		rows, err := p.Query(ctx, "SELECT md5(t::text) FROM "+pgx.Identifier{"public", tbl}.Sanitize()+" AS t ORDER BY 1")
+		if err != nil {
+			return "", err
+		}
+		digests, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return "", err
+		}
+		seededRows = append(seededRows, digests...)
+	}
+	return strings.Join([]string{strings.Join(emptyTables, ","), strings.Join(seededTables, ","), strings.Join(seqs, ","), strings.Join(seededRows, ",")}, "|"), nil
 }
 
 // sortChildrenFirst orders tables so referencing (child) tables appear before referenced (parent)
@@ -1047,8 +1061,8 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 		return err
 	}
 
-	parts := strings.SplitN(meta, "|", 3)
-	var emptyTables, seededTables, seqs []string
+	parts := strings.SplitN(meta, "|", 4)
+	var emptyTables, seededTables, seqs, addedSQL []string
 	if len(parts) > 0 && parts[0] != "" {
 		emptyTables = strings.Split(parts[0], ",")
 	}
@@ -1058,9 +1072,14 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 	if len(parts) > 2 && parts[2] != "" {
 		seqs = strings.Split(parts[2], ",")
 	}
+	if len(parts) > 3 {
+		for _, tbl := range seededTables {
+			addedSQL = append(addedSQL, "DELETE FROM "+pgx.Identifier{"public", tbl}.Sanitize()+" AS t WHERE md5(t::text) <> ALL ("+quoteLiteral("{"+parts[3]+"}")+")")
+		}
+	}
 
 	// Extend fingerprintExpr with a content digest of every migration-seeded table so any
-	// mutation to seeded rows (e.g. provider_plan_settings) is detected and triggers slot recreate.
+	// mutation to seeded rows (e.g. a provider's plan in settings) is detected and triggers slot recreate.
 	fpExpr := fingerprintExpr
 	if len(seededTables) > 0 {
 		var extra strings.Builder
@@ -1125,6 +1144,7 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 		sp.fpSQL = fpSQL
 		sp.inspectSQL = inspectSQL
 		sp.lockSQL = lockSQL
+		sp.addedSQL = addedSQL
 	}
 	sp.resetSQLMu.Unlock()
 	return nil
@@ -1136,7 +1156,7 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 // row of every dirty table there, where session_replication_role is replica, which skips FK
 // triggers: deleting accounts otherwise runs a cascade query per referencing table (58) and row.
 // Skipping them cannot strand a row, because every table holding rows is dirty and emptied whole,
-// and a seeded table that a test changed fails the fingerprint first.
+// a seeded table loses each row that a test added, and one whose own rows a test changed fails the fingerprint.
 // Intact account roles are retained across resets.
 // Returns true if the slot is clean and safe to reuse.
 func (sp *slotPool) resetSlot(ctx context.Context, s *slot, warm bool) bool {
@@ -1190,18 +1210,26 @@ func (sp *slotPool) inspectAndClear(ctx context.Context, conn *pgx.Conn, s *slot
 	b := &pgx.Batch{}
 	b.Queue("BEGIN")
 	b.Queue(sp.lockSQL)
+	for _, q := range sp.addedSQL { // first, so what the seeded tables still hold is the migrations' own
+		b.Queue(q)
+	}
 	b.Queue(sp.inspectSQL, s.role)
 	br := conn.SendBatch(ctx, b)
 	_, errBegin := br.Exec()
 	_, errLock := br.Exec()
+	var errAdded error
+	for range sp.addedSQL {
+		_, err := br.Exec()
+		errAdded = errors.Join(errAdded, err)
+	}
 	var gotFP string
 	var dirtyTables, dirtySeqs []string
 	var rolesTampered bool
 	errInspect := br.QueryRow().Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered)
 	errClose := br.Close()
-	if errBegin != nil || errLock != nil || errInspect != nil || errClose != nil {
+	if errBegin != nil || errLock != nil || errAdded != nil || errInspect != nil || errClose != nil {
 		_, _ = conn.Exec(context.Background(), "ROLLBACK")
-		return false, errors.Join(errBegin, errLock, errInspect, errClose)
+		return false, errors.Join(errBegin, errLock, errAdded, errInspect, errClose)
 	}
 	if gotFP != s.fingerprint || rolesTampered {
 		_, _ = conn.Exec(context.Background(), "ROLLBACK")

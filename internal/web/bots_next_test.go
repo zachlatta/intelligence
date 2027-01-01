@@ -421,9 +421,9 @@ func TestBotMessageReportsTheOwnersTimeZone(t *testing.T) {
 			t.Fatalf("%s = %d %s", body, rec.Code, rec.Body)
 		}
 	}
-	code, r := sqlPost(t, h, q("SELECT time_zone, reported_at IS NOT NULL FROM owner_time_zones"))
+	code, r := sqlPost(t, h, q("SELECT value->>'time_zone', updated_at IS NOT NULL FROM settings WHERE scope = 'owner' AND key = 'time_zone'"))
 	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != "Europe/Berlin" || r.Rows[0][1] != true {
-		t.Fatalf("owner_time_zones = %d %+v", code, r)
+		t.Fatalf("the owner's zone = %d %+v", code, r)
 	}
 }
 

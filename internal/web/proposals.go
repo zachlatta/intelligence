@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -172,7 +173,7 @@ func (a *app) hostPreapproval(r *http.Request, account int64, host string, req *
 	nothing := func(err error) (context.Context, workflow.Preapproval, error) {
 		var no *bot.Error
 		if errors.Is(err, bot.ErrNotFound) || errors.As(err, &no) {
-			return ctx, workflow.Preapproval{Err: &workflow.Refusal{Forbidden: true, Msg: "no bot's session pre-approves this: " + err.Error()}}, nil
+			return ctx, workflow.Preapproval{Err: &workflow.Refusal{Forbidden: true, Msg: "no bot's session pre-approves this: " + err.Error(), Reason: audit.Reason("no bot's session pre-approves this: %s", err)}}, nil
 		}
 		return ctx, workflow.Preapproval{}, err
 	}
@@ -183,7 +184,7 @@ func (a *app) hostPreapproval(r *http.Request, account int64, host string, req *
 	if runtime, _, _, err := a.bots.TurnContainer(ctx, account, host, id); err != nil {
 		return nothing(err)
 	} else if runtime == bot.RuntimeContainer { // only its own route binds the caller to its container
-		return nothing(&bot.Error{Status: http.StatusForbidden, Msg: "a container turn files with its own route"})
+		return nothing(bot.Refuse(http.StatusForbidden, "a container turn files with its own route"))
 	}
 	b, err := a.bots.Get(ctx, account, turn.BotID)
 	if err != nil {

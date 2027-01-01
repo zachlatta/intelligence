@@ -521,7 +521,7 @@ func noticeTitle(botName, title string) string {
 	return botName + ": " + title
 }
 
-// noticeTx records a notice of kind for bot b in tx (a notification_events row), unless its
+// noticeTx records a notice of kind for bot b in tx (a row of notices), unless its
 // notify policy or quiet hours hold it back, and returns the push to send after commit. It links
 // to thread, or to the bot's page for its main chat.
 func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, urgency string, now time.Time) (*pending, error) {
@@ -546,7 +546,7 @@ func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID
 		eventUrgency = UrgencyUrgent
 		alertLevel = webpush.AlertLevelEmergency
 	}
-	eventID, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
+	eventID, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, BotID: b.ID,
 		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now, MessageID: msgID})
 	if err != nil {
 		return nil, err

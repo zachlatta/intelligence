@@ -173,7 +173,7 @@ func (s *Store) PutFile(ctx context.Context, account int64, actor Actor, ref, pa
 		if err != nil {
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotFilePut, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotFilePut, b.ID)
 		if err != nil {
 			return err
 		}
@@ -207,7 +207,7 @@ func (s *Store) DeleteFile(ctx context.Context, account int64, actor Actor, ref,
 		if err != nil {
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotFileDelete, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotFileDelete, b.ID)
 		if err != nil {
 			return err
 		}

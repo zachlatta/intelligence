@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 type engineSchedule struct {
@@ -53,7 +54,7 @@ func (r *Registry) RecordSchedules(ctx context.Context, host string, rep hostcli
 // provider that is off, but for those it is pausing already.
 func PauseDisabledSchedulesTx(ctx context.Context, tx pgx.Tx, host string, at time.Time) error {
 	rows, err := tx.Query(ctx, `SELECT h.name, s->>'id' FROM hosts h, jsonb_array_elements(h.engine_schedules) s
-		WHERE ($1 = '' OR h.name = $1) AND s->>'status' = 'active' AND s->>'provider' IN (SELECT provider FROM provider_plan_settings WHERE NOT enabled)
+		WHERE ($1 = '' OR h.name = $1) AND s->>'status' = 'active' AND s->>'provider' IN (`+settings.ProvidersOffSQL+`)
 			AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.host = h.name AND c.kind = 'pause_schedule' AND c.args->>'scheduleId' = s->>'id'
 				AND c.status IN ('queued', 'sent', 'running'))`, host)
 	if err != nil {

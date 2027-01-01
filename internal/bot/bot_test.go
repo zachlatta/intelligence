@@ -393,7 +393,7 @@ func TestTurnLifecycleIsHostScoped(t *testing.T) {
 	}
 	wantURL := fmt.Sprintf("/bots/chief?message=%d", reply.ID)
 	var kind, conv, url string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id, url FROM notification_events WHERE id = $1`, n.EventID).Scan(&kind, &conv, &url); err != nil ||
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation, url FROM notices WHERE id = $1`, n.EventID).Scan(&kind, &conv, &url); err != nil ||
 		kind != "bot_alert" || conv != "bot-"+b.ID || url != wantURL {
 		t.Fatalf("event %s %s %s (want %s; %v)", kind, conv, url, wantURL, err)
 	}
@@ -723,7 +723,7 @@ func TestAgentTokensAreCheckedAndAudited(t *testing.T) {
 		t.Fatal("RecordTokenRefusal returned nil")
 	}
 	var uses string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT string_agg(action || ':' || allowed || ':' || agent_id, ',' ORDER BY id) FROM agent_approval_token_uses WHERE bot_id = $1`, b.ID).Scan(&uses); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT string_agg(permission || ':' || (result = 'done') || ':' || agent_id, ',' ORDER BY id) FROM audit WHERE action = 'grant.use' AND bot_id = $1`, b.ID).Scan(&uses); err != nil {
 		t.Fatal(err)
 	}
 	want := "bot_create:true:agent-7,bot_file_put:true:agent-7,bot_routine_create:true:agent-7,bot_routine_run:true:agent-8,bot_message:true:agent-8,bot_message:false:agent-7"

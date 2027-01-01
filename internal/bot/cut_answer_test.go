@@ -45,7 +45,7 @@ func (f *endFixture) grows(d time.Duration, text string, word bool) {
 
 func (f *endFixture) told() int {
 	f.t.Helper()
-	return f.count(`SELECT count(*) FROM notification_events`)
+	return f.count(`SELECT count(*) FROM notices`)
 }
 
 // The first piece is stored, the idle comes 104 ms after its time, both are over a second old when the engine first

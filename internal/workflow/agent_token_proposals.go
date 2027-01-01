@@ -117,39 +117,34 @@ func nullableUUID(id string) any {
 	return nil
 }
 
-func (e *Engine) recordAgentTokenProposalRefusal(ctx context.Context, t AgentToken, action, agentID, proposalID string, wfRef any, err error, notFound string) error {
-	why := err.Error()
-	if errors.Is(err, ErrNotFound) {
-		why = notFound
+// uuidOnly is id, or "" when it is no uuid.
+func uuidOnly(id string) string {
+	if uuidRe.MatchString(id) {
+		return id
 	}
-	if len(why) > 500 {
-		why = why[:500]
-	}
-	var propRef any
+	return ""
+}
+
+func (e *Engine) recordAgentTokenProposalRefusal(ctx context.Context, t AgentToken, action, agentID, proposalID, wfRef string, err error, notFound audit.Words) error {
+	propRef := ""
 	if uuidRe.MatchString(proposalID) {
 		var ok bool
 		if qerr := e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_proposals WHERE id = $1 AND account_id = $2)`, proposalID, t.Account).Scan(&ok); qerr == nil && ok {
 			propRef = proposalID
 		}
 	}
-	if _, lerr := e.p.Exec(ctx, `INSERT INTO agent_approval_token_uses
-		(token_id, account_id, workflow_id, proposal_id, action, agent_id, at, allowed, refusal, bot_turn_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8, $9)`,
-		t.ID, t.Account, wfRef, propRef, action, agentID, e.Now(), why, botTurnOf(ctx)); lerr != nil {
-		return errors.Join(err, lerr)
-	}
-	return err
+	return e.recordAgentTokenRefusal(ctx, t, audit.GrantUse{Permission: action, AgentID: agentID, WorkflowID: wfRef, RequestID: propRef}, err, notFound)
 }
 
-func (e *Engine) lookupProposalWorkflowRef(ctx context.Context, account int64, proposalID string) any {
+func (e *Engine) lookupProposalWorkflowRef(ctx context.Context, account int64, proposalID string) string {
 	if !uuidRe.MatchString(proposalID) {
-		return nil
+		return ""
 	}
 	var wf *string
 	if err := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_proposals WHERE id = $1 AND account_id = $2`, proposalID, account).Scan(&wf); err == nil && wf != nil {
 		return *wf
 	}
-	return nil
+	return ""
 }
 
 // RejectProposalWithAgentToken rejects a pending proposal in scope using token t, requiring a
@@ -184,7 +179,7 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 			return ErrAgentTokenInvalid
 		}
 		if !cur.HasAction(AgentTokenProposalReject) {
-			return forbidden("this agent approval token does not allow %s (it allows %s)", AgentTokenProposalReject, strings.Join(cur.Actions, ", "))
+			return forbidden("this agent approval token does not allow %s (it allows %s)", audit.Words(AgentTokenProposalReject), cur.allows())
 		}
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
@@ -214,7 +209,7 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}
 		if status != "pending" {
-			return conflict("proposal is %s", status)
+			return conflict("proposal is %s", audit.Words(status))
 		}
 		if expired {
 			refusal = conflict("proposal expired; propose again")
@@ -234,19 +229,10 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 			WHERE id = $1`, proposalID, now, reason, actor, cur.ID, agentID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, reason, on_behalf_of, at, caller)
-			VALUES ($1, $2, 'rejected', $3, $4, $5, $6, $7, $8, $9, true, $10, $11)`,
-			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, reason, now, audit.Caller(ctx)); err != nil {
+		if err := settledWithTokenTx(ctx, tx, cur, "rejected", actor, agentID, proposalID, rev, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses
-			(token_id, account_id, workflow_id, proposal_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`,
-			cur.ID, cur.Account, wid, proposalID, AgentTokenProposalReject, agentID, now, botTurnOf(ctx)); err != nil {
+		if err := usedTokenTx(ctx, tx, audit.GrantUse{At: now, Account: cur.Account, TokenID: cur.ID, Permission: AgentTokenProposalReject, AgentID: agentID, WorkflowID: wfID, RequestID: proposalID}); err != nil {
 			return err
 		}
 		out = AgentTokenProposalResult{ProposalID: proposalID, Status: "rejected", Revision: rev, WorkflowID: wfID}
@@ -297,7 +283,7 @@ func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToke
 			return ErrAgentTokenInvalid
 		}
 		if !cur.HasAction(AgentTokenProposalWithdraw) {
-			return forbidden("this agent approval token does not allow %s (it allows %s)", AgentTokenProposalWithdraw, strings.Join(cur.Actions, ", "))
+			return forbidden("this agent approval token does not allow %s (it allows %s)", audit.Words(AgentTokenProposalWithdraw), cur.allows())
 		}
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
@@ -336,19 +322,10 @@ func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToke
 			WHERE id = $1`, proposalID, reason, now, actor, cur.ID, agentID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, reason, on_behalf_of, at, caller)
-			VALUES ($1, $2, 'withdrawn', $3, $4, $5, $6, $7, $8, $9, true, $10, $11)`,
-			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, reason, now, audit.Caller(ctx)); err != nil {
+		if err := settledWithTokenTx(ctx, tx, cur, "withdrawn", actor, agentID, proposalID, rev, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses
-			(token_id, account_id, workflow_id, proposal_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`,
-			cur.ID, cur.Account, wid, proposalID, AgentTokenProposalWithdraw, agentID, now, botTurnOf(ctx)); err != nil {
+		if err := usedTokenTx(ctx, tx, audit.GrantUse{At: now, Account: cur.Account, TokenID: cur.ID, Permission: AgentTokenProposalWithdraw, AgentID: agentID, WorkflowID: wfID, RequestID: proposalID}); err != nil {
 			return err
 		}
 		out = AgentTokenProposalResult{ProposalID: proposalID, Status: "withdrawn", Revision: rev, WorkflowID: wfID}
@@ -377,7 +354,7 @@ func keepFirstRevisionTx(ctx context.Context, tx pgx.Tx, proposalID string) erro
 
 // EditProposalWithAgentToken edits a pending proposal's summary, input, repo, or proposed state
 // using token t. It records a new revision in workflow_proposal_revisions, resets any prior
-// approval, and records the edit in workflow_proposal_events and agent_approval_token_uses.
+// approval, and records the edit and the use of the token in audit.
 func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, proposalID string, req AgentTokenProposalEditRequest, agentID string) (AgentTokenProposalResult, error) {
 	proposalID = strings.ToLower(strings.TrimSpace(proposalID))
 	refuse := func(err error) (AgentTokenProposalResult, error) {
@@ -403,7 +380,7 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 			return ErrAgentTokenInvalid
 		}
 		if !cur.HasAction(AgentTokenProposalEdit) {
-			return forbidden("this agent approval token does not allow %s (it allows %s)", AgentTokenProposalEdit, strings.Join(cur.Actions, ", "))
+			return forbidden("this agent approval token does not allow %s (it allows %s)", audit.Words(AgentTokenProposalEdit), cur.allows())
 		}
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
@@ -561,6 +538,10 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 			}
 		}
 
+		if err := e.refuseV1ProposalTx(ctx, tx, cur.Account, op, beforeRaw, nextProposedRaw); err != nil {
+			return err
+		}
+
 		// Ensure the edited proposal still stays inside the token's repo scope.
 		if cur.Scope == AgentTokenScopeRepo {
 			if !agentTokenProposalInScope(cur, op, wfID, nextRepo, beforeRaw, nextProposedRaw) {
@@ -594,19 +575,10 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 			WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at, caller)
-			VALUES ($1, $2, 'edited', $3, $4, $5, $6, $7, $8, true, $9, $10)`,
-			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), nextRev, now, audit.Caller(ctx)); err != nil {
+		if err := settledWithTokenTx(ctx, tx, cur, "edited", actor, agentID, proposalID, nextRev, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses
-			(token_id, account_id, workflow_id, proposal_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`,
-			cur.ID, cur.Account, wid, proposalID, AgentTokenProposalEdit, agentID, now, botTurnOf(ctx)); err != nil {
+		if err := usedTokenTx(ctx, tx, audit.GrantUse{At: now, Account: cur.Account, TokenID: cur.ID, Permission: AgentTokenProposalEdit, AgentID: agentID, WorkflowID: wfID, RequestID: proposalID}); err != nil {
 			return err
 		}
 		if err := retireProposalPostsTx(ctx, tx, proposalID); err != nil {
@@ -707,7 +679,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			return err
 		}
 		if p.status != "pending" {
-			return conflict("proposal is %s", p.status)
+			return conflict("proposal is %s", audit.Words(p.status))
 		}
 		if p.expired {
 			refusal = conflict("proposal expired; propose again")

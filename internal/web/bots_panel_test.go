@@ -325,13 +325,9 @@ func TestBotCardDecisionsAreCounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"workflow_run_events", "workflow_proposal_events", "audit_events"} {
-		field := "caller"
-		if table == "audit_events" {
-			field = "summary"
-		}
-		if s.SQL(t, "SELECT bool_and(coalesce("+field+"->>'session_id','')=$1)::text FROM "+table+" WHERE "+field+"->>'via'='bots_chat'", session.SessionID) != "true" {
-			t.Errorf("%s: session not recorded", table)
+	for _, where := range []struct{ table, field string }{{"workflow_run_events", "caller"}, {"audit", "client"}, {"audit", "data"}} {
+		if s.SQL(t, "SELECT bool_and(coalesce("+where.field+"->>'session_id','')=$1)::text FROM "+where.table+" WHERE "+where.field+"->>'via'='bots_chat'", session.SessionID) != "true" {
+			t.Errorf("%s.%s: session not recorded", where.table, where.field)
 		}
 	}
 }
@@ -418,7 +414,7 @@ func TestBotCardGroupAndDoubleSubmission(t *testing.T) {
 	s.reviewPanel(t, "workflow-proposals", run.ID)
 	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 303)
 	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 403)
-	if s.SQL(t, "SELECT count(*)::text FROM workflow_proposal_events WHERE proposal_id=$1 AND kind='approved'", run.ID) != "1" {
+	if s.SQL(t, "SELECT count(*)::text FROM audit WHERE request_id=$1 AND action='request.decided' AND data->>'decision'='approved'", run.ID) != "1" {
 		t.Fatal("expected one approval")
 	}
 }
@@ -520,7 +516,7 @@ func TestBotCardMCPIdentity(t *testing.T) {
 	_, form := s.reviewPanel(t, "agent-tokens", id)
 	form.Set("token", signed)
 	s.submitPanel(t, "agent-tokens", id, "deny", form, 303)
-	if s.SQL(t, `SELECT count(*)::text FROM audit_events WHERE object_id=$1 AND summary->>'via'='mcp_card' AND summary->>'mcp_token_id'=$2 AND NOT summary?'session_id'`, id, tokenID) != "1" {
+	if s.SQL(t, `SELECT count(*)::text FROM audit WHERE object_id=$1 AND action='agent_token.deny' AND data->>'via'='mcp_card' AND data->>'mcp_token_id'=$2 AND NOT data?'session_id'`, id, tokenID) != "1" {
 		t.Fatal("missing MCP actor")
 	}
 }
@@ -598,8 +594,8 @@ func TestBotCardGroupAtomicity(t *testing.T) {
 				return s.SQL(t, `SELECT jsonb_build_array(
   (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM workflow_proposals p),
   (SELECT jsonb_agg(b.role ORDER BY b.id) FROM bots b),
-  (SELECT count(*) FROM workflow_proposal_events),
-  (SELECT count(*) FROM notification_events),
+  (SELECT count(*) FROM audit WHERE action LIKE 'request.%'),
+  (SELECT count(*) FROM notices),
   (SELECT count(*) FROM bot_files),
   (SELECT count(*) FROM bot_messages))::text`)
 			}
@@ -719,7 +715,7 @@ func TestBotCardGroupUndo(t *testing.T) {
 	if !ok {
 		t.Fatal("missing session")
 	}
-	if s.SQL(t, `SELECT count(*)::text FROM workflow_proposal_events WHERE caller->'bot_group'->'members' ?& $1 AND caller->>'session_id'=$2`, ids[:], v.sessionID) != "1" {
+	if s.SQL(t, `SELECT count(*)::text FROM audit WHERE client->'bot_group'->'members' ?& $1 AND client->>'session_id'=$2`, ids[:], v.sessionID) != "1" {
 		t.Error("expected one record of this group")
 	}
 	results, err := ts.srv.groupResults(r, v)

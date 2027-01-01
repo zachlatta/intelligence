@@ -269,7 +269,7 @@ func TestEngineRunsAChatTurnPostsItsAnswerAndSyncsItsWorkspace(t *testing.T) {
 	}
 	wantURL := fmt.Sprintf("/bots/chief?message=%d", replyID)
 	var kind, conv, url string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id, url FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind, &conv, &url); err != nil ||
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation, url FROM notices WHERE account_id = $1`, f.ann).Scan(&kind, &conv, &url); err != nil ||
 		kind != "bot_reply" || conv != "bot-"+b.ID || url != wantURL {
 		t.Fatalf("notice %s %s %s (want %s; %v)", kind, conv, url, wantURL, err)
 	}
@@ -405,7 +405,7 @@ func TestEngineGatesRoutinesAndKeepsHeartbeatsQuiet(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_messages WHERE turn_id = $1`, turnID); n != 0 {
 		t.Fatalf("a quiet turn posted %d messages", n)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 || len(f.push.msgs) != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 || len(f.push.msgs) != 0 {
 		t.Fatalf("a quiet turn notified %d times", n)
 	}
 }
@@ -444,7 +444,7 @@ func TestEngineAutoPausesARoutineAfterFailuresAndSaysSo(t *testing.T) {
 		!strings.Contains(turnErr, "its agent error") {
 		t.Fatalf("turn error %q (%v)", turnErr, err)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_routine_paused' AND account_id = $1`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_routine_paused' AND account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("pause notices = %d", n)
 	}
 	f.clock.Add(3 * time.Hour)
@@ -489,7 +489,7 @@ func TestEngineTimesOutAndHonorsNotifyPolicy(t *testing.T) {
 	if turn, _ := f.turn(m.TurnID); turn.Outcome != "replied" {
 		t.Fatalf("turn = %+v", turn)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 || len(f.push.msgs) != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1`, f.ann); n != 0 || len(f.push.msgs) != 0 {
 		t.Fatalf("notify policy none still notified %d", n)
 	}
 
@@ -673,7 +673,7 @@ func TestEnginePostsTheAnswerOfATurnEndedWithDone(t *testing.T) {
 		t.Fatalf("reply %q (%v)", body, err)
 	}
 	var kind, conv string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind, &conv); err != nil ||
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation FROM notices WHERE account_id = $1`, f.ann).Scan(&kind, &conv); err != nil ||
 		kind != "bot_reply" || conv != "bot-"+b.ID || len(f.push.msgs) != 1 {
 		t.Fatalf("notice %s %s, %d pushes (%v)", kind, conv, len(f.push.msgs), err)
 	}

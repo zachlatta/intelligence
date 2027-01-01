@@ -194,8 +194,6 @@ func twoAccounts(t *testing.T, d dbtest.DB) (roles *db.AccountRoles, ann, bob *p
 			`INSERT INTO workspaces (host, id, name, kind, status, directory) SELECT $1, 'w', 'W', 'directory', 'done', '/w' WHERE $2::bigint > 0`,
 			`INSERT INTO usage_accounts (provider, account, first_seen, last_seen) SELECT 'claude', $1 || '@example.com', now(), now() WHERE $2::bigint > 0`,
 			`INSERT INTO usage_sources (host, provider, account, ok, observed_at, received_at) SELECT $1, 'claude', $1 || '@example.com', true, now(), now() WHERE $2::bigint > 0`,
-			`INSERT INTO schedules (host, id, prompt, received_at) SELECT $1, 's', 'go', now() WHERE $2::bigint > 0`,
-			`INSERT INTO schedule_runs (host, schedule_id, id, status, received_at) SELECT $1, 's', 'r', 'succeeded', now() WHERE $2::bigint > 0`,
 		} {
 			if _, err := d.Owner.Exec(ctx, q, host, id); err != nil {
 				t.Fatalf("%s: %v", q, err)
@@ -236,9 +234,6 @@ func TestAnAccountReadsOnlyItsOwnRows(t *testing.T) {
 		"SELECT host FROM workspace_status":           "ann-host",
 		"SELECT account FROM usage_accounts":          "ann-host@example.com",
 		"SELECT host FROM usage_sources":              "ann-host",
-		"SELECT host FROM schedules":                  "ann-host",
-		"SELECT host FROM schedule_runs":              "ann-host",
-		"SELECT host FROM schedule_status":            "ann-host",
 		"SELECT current_account_id()::text":           "1",
 		"SELECT count(*)::text FROM host_enrollments": "0",
 	} {
@@ -487,7 +482,8 @@ func TestAnAccountCannotChangeItsOwnRole(t *testing.T) {
 // devbox_budget_alerts) introduced for ephemeral burst hosts, devbox_credential_leases (and its
 // constraints and indexes): an ephemeral burst host's lease of broker credentials, and
 // devbox_images: the root filesystem image those hosts install, devbox_allowed_work: the work
-// known to run on them without the account's logins, and devbox_spend_limit*: what they may cost.
+// known to run on them without the account's logins, and devbox_spend_limit*: what they may cost. In settings
+// it is the name of two scopes.
 func TestTheSchemaSaysHostNotBox(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -510,10 +506,10 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
               AND NOT (conrelid='shell_sessions'::regclass AND conname='shell_sessions_account_id_box_id_fkey')
 			  AND conname !~ '^devbox_(proposals|instances|instance_events|budget_alerts|credential_leases|images|quote_defaults|allowed_work|spend_limits|spend_limit_changes|spend_limit_server)_'
 		UNION ALL SELECT 'policy ' || polname || ': ' || pg_get_expr(polqual, polrelid) FROM pg_policy
-			WHERE polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box'
+			WHERE (polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box') AND polrelid <> 'settings'::regclass
 		UNION ALL SELECT 'comment ' || d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid
 			WHERE c.relnamespace = 'public'::regnamespace AND d.description ~ 'box'
-			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')`)
+			  AND c.relname NOT IN ('settings', 'notices', 'ephemeral_host_device_ids', 'devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')`)
 	if err != nil {
 		t.Fatal(err)
 	}

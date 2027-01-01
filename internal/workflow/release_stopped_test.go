@@ -118,7 +118,7 @@ func TestClearStoppedRelease(t *testing.T) {
 					t.Errorf("the record %q does not say %q once", cleared, part)
 				}
 			}
-			if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_lease' AND result='done' AND strpos(summary::text,$1)>0", tc.says); n != "1" {
+			if n := g.one("SELECT count(*)::text FROM audit WHERE action='merge_queue.resolve_lease' AND result='done' AND strpos(data::text,$1)>0", tc.says); n != "1" {
 				t.Errorf("%s audit rows", n)
 			}
 			if g.one(ended) != before || g.one(queue) != stop || !strings.HasPrefix(stop, "t ") || g.tip() != tip || g.one(pushes) != pushed {
@@ -152,7 +152,7 @@ func TestClearStoppedReleaseRefuses(t *testing.T) {
 	over := g.now.Add(-3 * time.Minute)
 	g.exec("UPDATE repo_merge_trains SET release_until=$1", over)
 	const state = `SELECT concat_ws(' ',(SELECT string_agg(concat_ws(' ',release_phase,why,ended_at),';') FROM repo_merge_trains),(SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL),
-		(SELECT count(*) FROM repo_merge_train_steps),(SELECT count(*) FROM repo_queue_events),(SELECT count(*) FROM audit_events))`
+		(SELECT count(*) FROM repo_merge_train_steps),(SELECT count(*) FROM repo_queue_events),(SELECT count(*) FROM audit))`
 	refused := func(what string, e *Engine, a QueueActor, c QueueSettingsChange, says string) {
 		t.Helper()
 		before := g.one(state)
@@ -308,7 +308,7 @@ func TestTwoPressesAtOnceClearAStoppedReleaseOnce(t *testing.T) {
 	}
 	clearedAlready(t, second)
 	if got := g.one(`SELECT concat_ws(' ',(SELECT count(*) FROM repo_merge_train_steps WHERE kind='cleared'),(SELECT count(*) FROM repo_merge_train_steps WHERE kind='stopped'),
-		(SELECT count(*) FROM audit_events WHERE action='merge_queue.resolve_lease'),(SELECT count(*) FROM repo_queue_events WHERE strpos(text,$1)>0),
+		(SELECT count(*) FROM audit WHERE action='merge_queue.resolve_lease'),(SELECT count(*) FROM repo_queue_events WHERE strpos(text,$1)>0),
 		(SELECT count(*) FROM repo_land_leases WHERE released_at IS NOT NULL))`, lease); got != "1 1 1 1 1" {
 		t.Errorf("cleared, stopped, audit, event and lease rows: %s", got)
 	}

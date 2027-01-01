@@ -333,7 +333,7 @@ func TestModelGroupNames(t *testing.T) {
 func TestModelGroupCanConfigureUnknownMeters(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE provider_plan_settings SET enabled=true WHERE provider='muse'`); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE settings SET value='{"enabled":true}' WHERE scope='provider' AND key='muse'`); err != nil {
 		t.Fatal(err)
 	}
 	rep := wfReport()

@@ -255,7 +255,7 @@ func TestRevokeRunGateway(t *testing.T) {
 		t.Errorf("gateway_revocations: %d rows, %d hard", rows, hard)
 	}
 	var events int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE run_id = $1 AND kind = 'revoke'`, f.run).Scan(&events); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE run_id = $1 AND action = 'secret.revoke'`, f.run).Scan(&events); err != nil {
 		t.Fatal(err)
 	}
 	if events != 2 {

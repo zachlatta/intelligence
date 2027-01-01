@@ -2,9 +2,10 @@
 package agenttext
 
 import (
-	"errors"
 	"regexp"
 	"strings"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // PDW access keys, Intelligence host keys, bot device alert keys (ibak_), MCP keys, workflow API
@@ -21,7 +22,7 @@ var secret = regexp.MustCompile(`pdw_[a-z0-9]{12,24}_[A-Za-z0-9_-]{30,}|(?:ibk_|
 	`|[bm]1\.[0-9]{1,19}\.[0-9]{16}\.[0-9]{10}\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}|p1\.[0-9]{1,19}\.[0-9a-f-]{36}\.[0-9]{16}\.[0-9]{10}\.[A-Za-z0-9_-]{43}`)
 
 // ErrCredential identifies a permanent refusal without exposing the matched text.
-var ErrCredential = errors.New("refusing agent text containing a credential; pass an environment variable name or a 0600 file path instead")
+var ErrCredential error = audit.Words("refusing agent text containing a credential; pass an environment variable name or a 0600 file path instead")
 
 // prefixes are the literals every match of secret starts with. Most text holds none, and checking
 // for them is far cheaper than running secret's repetition counts over the whole text.

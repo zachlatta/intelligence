@@ -1,9 +1,9 @@
 // Package secretbroker is `intelligence secret-broker` (V2): the one process that reads the
 // Vaultwarden broker account and hands catalog secrets to runs, by policy, with an audit row for
-// every mint, fetch, revocation and refusal (secret_events).
+// every mint, fetch, revocation and refusal (audit).
 //
 // It runs apart from the server, as its own database role (db.SecretBrokerGroup: it writes only
-// derived_credentials and secret_* tables, and cannot grant itself anything), with its own
+// derived_credentials, audit and secret_* tables, and cannot grant itself anything), with its own
 // sealing key (BROKER_SEALING_KEY, never INTELLIGENCE_SECRETS_KEY), and answers only on a local
 // Unix socket that the server and the gateway share. A run receives a secret only when the run
 // requested it (its workflow's or repository's declarations, secret_requests) and a browser session
@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,6 +30,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 )
@@ -78,6 +80,8 @@ type Broker struct {
 
 	statusMu  sync.Mutex
 	startedAt time.Time
+
+	writesAudit atomic.Bool // its role may write audit (audit)
 }
 
 func (b *Broker) now() time.Time {
@@ -1030,7 +1034,7 @@ func (b *Broker) useApproval(ctx context.Context, q querier, rt root, catalogID,
 	return "", &PendingError{ApprovalID: id, Scope: "per_use"}
 }
 
-// event is one secret_events row: by name and id, never a value.
+// event is one thing done with a credential: by name and id, never a value.
 type event struct {
 	account                         int64
 	kind                            string
@@ -1038,7 +1042,25 @@ type event struct {
 	derived, name, delivery, detail string
 }
 
+// audit records e in audit. A release of the server lets the broker's role write that, and drops secret_events with it.
+// Until then the role may write only secret_events, from where the database carries each row over (bridge_secret_events).
+// So the broker asks, until the answer is yes: it runs on through that release, and may be older or newer than it.
 func (b *Broker) audit(ctx context.Context, q querier, e event) error {
+	if !b.writesAudit.Load() {
+		var may bool
+		if err := q.QueryRow(ctx, `SELECT coalesce(has_column_privilege(to_regclass('public.audit'), 'data', 'INSERT'), false)`).Scan(&may); err != nil {
+			return err
+		}
+		if !may {
+			return b.auditBridged(ctx, q, e)
+		}
+		b.writesAudit.Store(true)
+	}
+	return audit.RecordSecret(ctx, q, audit.SecretEvent{At: b.now(), Account: e.account, Kind: e.kind, RunID: e.root.Owner.RunID, RootID: e.root.ID, DerivedID: e.derived,
+		Host: e.root.Host, ContainerID: e.root.ContainerID, Name: e.name, Delivery: e.delivery, Detail: e.detail})
+}
+
+func (b *Broker) auditBridged(ctx context.Context, q querier, e event) error {
 	_, err := q.Exec(ctx, `INSERT INTO secret_events
 		(account_id, at, kind, run_id, run_credential_id, derived_credential_id, host, container_id, secret_name, delivery, detail)
 		VALUES ($1, $2, $3, nullif($4, '')::uuid, nullif($5, '')::uuid, nullif($6, '')::uuid, $7, $8, $9, $10, $11)`,

@@ -297,7 +297,8 @@ queries again; without any, the big packages take twice as long), verifies a
 schema/trigger/function/index/role fingerprint, and clears touched tables with
 `DELETE` + `setval` on each slot's own reset connection, where `session_replication_role = replica`
 skips the FK cascade triggers (dropping and recreating any slot whose DDL, role, or seeded rows
-changed). Nothing in a reset is DDL, so the reset connection keeps its cached plans. Before it
+changed; a row that a test adds to a seeded table, such as `settings`, is cleared like any other).
+Nothing in a reset is DDL, so the reset connection keeps its cached plans. Before it
 makes a database, `dbtest` drops what other migration versions no longer use: each slot no process
 holds (under the slot's own lock, so nobody claims it meanwhile), and a version's template and roles
 once none of its slots is held. So the warm container never fills up with what other runs left.
@@ -564,7 +565,7 @@ ship no hooks of their own as well:
   a word and `quokka-` prefixes such as `quokka-hash`) unless the repository as published already
   holds that word; the names in its secret catalog, never their values: each `--secret` ask's and
   launch secret's name, each proposal's secret slot's and each secret broker entry's
-  (`secret_events.secret_name`), a `<group>/<NAME>` pair always and a bare name (one word, 4
+  (`audit` rows of `object_kind` `secret`), a `<group>/<NAME>` pair always and a bare name (one word, 4
   characters or more) unless the repository as published already holds it; and, in a message or
   comment, a date and time from the last 30 days, a production timestamp. A private repository's name the published repository holds as a word is
   still refused where it is used as a reference: in backticks, joined to a path (`<repo>/docs`), or

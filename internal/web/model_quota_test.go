@@ -235,9 +235,9 @@ func TestModelQuotaOutageSendsAtMostOneHostNotice(t *testing.T) {
 	}
 
 	// Alert state is readable through read-only SQL.
-	code, r := sqlPost(t, h, q("SELECT host, blocked_runs, alert_sent_at IS NOT NULL, recovered_at IS NULL FROM model_quota_alerts"))
+	code, r := sqlPost(t, h, q("SELECT host, data->'blocked_runs', sent_at IS NOT NULL, cleared_at IS NULL FROM notices WHERE kind = 'model_quota'"))
 	if code != 200 || len(r.Rows) != 1 || r.Rows[0][0] != "host-1" || r.Rows[0][2] != true || r.Rows[0][3] != true {
-		t.Fatalf("unexpected model_quota_alerts row: %d %+v", code, r)
+		t.Fatalf("unexpected quota alert: %d %+v", code, r)
 	}
 
 	// Quota returns -> runs resume and alert closes without sending another notice.
@@ -251,7 +251,7 @@ func TestModelQuotaOutageSendsAtMostOneHostNotice(t *testing.T) {
 	if len(notifier.notices) != 1 {
 		t.Fatalf("expected at most 1 notice across outage+recovery, got %d", len(notifier.notices))
 	}
-	code, r = sqlPost(t, h, q("SELECT recovered_at IS NOT NULL FROM model_quota_alerts"))
+	code, r = sqlPost(t, h, q("SELECT cleared_at IS NOT NULL FROM notices WHERE kind = 'model_quota'"))
 	if code != 200 || len(r.Rows) != 1 || r.Rows[0][0] != true {
 		t.Fatalf("expected alert recovered, got %+v", r)
 	}

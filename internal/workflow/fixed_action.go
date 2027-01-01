@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/redact"
@@ -128,7 +129,7 @@ func fixedActionAuthority(ctx context.Context, tx pgx.Tx, t AgentToken, workflow
 	case !active:
 		return forbidden("this bot is paused or archived")
 	case !t.HasAction(AgentTokenLaunch):
-		return forbidden("this bot's agent session does not allow launch (it allows %s)", strings.Join(t.Actions, ", "))
+		return forbidden("this bot's agent session does not allow launch (it allows %s)", t.allows())
 	case !slices.Contains(t.LaunchTargets(), workflowID):
 		return forbidden("this bot's agent session cannot launch workflow %s", workflowID)
 	}
@@ -192,11 +193,11 @@ func (e *Engine) StartFixedAction(ctx context.Context, t AgentToken, workflowID 
 		if errors.Is(err, ErrAgentTokenInvalid) {
 			return FixedActionStarted{}, err
 		}
-		var wf any
-		if uuidRe.MatchString(workflowID) && !errors.Is(err, ErrNotFound) {
-			wf = workflowID
+		u := audit.GrantUse{Permission: AgentTokenLaunch, AgentID: agentID}
+		if !errors.Is(err, ErrNotFound) {
+			u.WorkflowID = uuidOnly(workflowID)
 		}
-		return FixedActionStarted{}, e.recordAgentTokenRefusal(ctx, t, AgentTokenLaunch, agentID, nil, wf, "", err, "no such workflow in this account")
+		return FixedActionStarted{}, e.recordAgentTokenRefusal(ctx, t, u, err, "no such workflow in this account")
 	}
 	if !uuidRe.MatchString(workflowID) {
 		return refuse(ErrNotFound)
@@ -265,6 +266,8 @@ func (e *Engine) insertFixedActionTx(ctx context.Context, tx pgx.Tx, t AgentToke
 	switch {
 	case d.IsV2():
 		return "", bad("a fixed action runs with a permanent host's own logins, and this workflow runs in containers: launch an ordinary run")
+	case e.HostRuntimeOff:
+		return "", bad("%s, and a CI retry needs a host's own GitHub login: nothing was started. Ask the owner to press Re-run failed jobs on that run's page on GitHub, or start a V2 workflow to fix what failed.", v1Off)
 	case d.Host == "":
 		return "", bad("this workflow does not say which host it runs on")
 	}
@@ -293,11 +296,7 @@ func (e *Engine) insertFixedActionTx(ctx context.Context, tx pgx.Tx, t AgentToke
 	if err := e.claimFixedAction(ctx, tx, r, q); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, t.ID, now); err != nil {
-		return "", err
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, t.ID, t.Account, id, workflowID, AgentTokenLaunch, agentID, now, botTurnOf(ctx)); err != nil {
+	if err := usedTokenTx(ctx, tx, audit.GrantUse{At: now, Account: t.Account, TokenID: t.ID, Permission: AgentTokenLaunch, AgentID: agentID, RunID: id, WorkflowID: workflowID}); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO workflow_fixed_actions (run_id, account_id, kind, dedupe_key, request, reason, bot_id, bot_turn_id, agent_token_id, host, requested_at)

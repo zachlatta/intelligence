@@ -113,7 +113,7 @@ func TestSSHAccessEndToEnd(t *testing.T) {
 				(SELECT string_agg(row_to_json(x)::text, ' ') FROM ssh_sessions x),
 				(SELECT string_agg(row_to_json(x)::text, ' ') FROM ssh_grants x),
 				(SELECT string_agg(row_to_json(x)::text, ' ') FROM ssh_grant_status x),
-				(SELECT string_agg(row_to_json(x)::text, ' ') FROM secret_events x),
+				(SELECT string_agg(row_to_json(x)::text, ' ') FROM audit x),
 				(SELECT string_agg(row_to_json(x)::text, ' ') FROM derived_credentials x),
 				(SELECT string_agg(row_to_json(x)::text, ' ') FROM gateway_requests x))`).Scan(&dump); err != nil {
 			t.Fatal(err)

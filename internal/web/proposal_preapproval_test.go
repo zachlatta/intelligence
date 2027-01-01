@@ -82,7 +82,7 @@ func scalar[T any](t *testing.T, d dbtest.DB, sql string, args ...any) T {
 
 func refusedUses(t *testing.T, d dbtest.DB, token, like string) int {
 	t.Helper()
-	return scalar[int](t, d, `SELECT count(*)::int FROM agent_approval_token_uses WHERE token_id = $1 AND NOT allowed AND refusal ILIKE '%' || $2 || '%'`, token, like)
+	return scalar[int](t, d, `SELECT count(*)::int FROM audit WHERE action = 'grant.use' AND grant_id = $1 AND result = 'refused' AND data->>'refusal' ILIKE '%' || $2 || '%'`, token, like)
 }
 
 // A run proposal that a launch grant covers starts its run in the same request, once per idempotency key, with who
@@ -114,10 +114,10 @@ func TestPreapprovedRunAppliesOnceWithProvenance(t *testing.T) {
 	}
 
 	code, res := sqlPost(t, h, q(`SELECT s.effective_status, s.proposer, s.filed_by_agent_id, s.decided_agent_token_id::text, s.decided_agent_id, s.auto_approved_action,
-		s.before_state = s.after_state, s.before_state->>'version', e.kind, e.on_behalf_of, e.agent_token_id::text, e.actor_agent_id,
-		u.action, u.allowed, u.run_id::text, r.agent_token_id::text
-		FROM workflow_proposal_status s JOIN workflow_proposal_events e ON e.proposal_id = s.id
-		JOIN agent_approval_token_uses u ON u.proposal_id = s.id JOIN workflow_runs r ON r.id = s.started_run_id WHERE s.id = `+sqlString(out.ID)))
+		s.before_state = s.after_state, s.before_state->>'version', e.data->>'decision', e.data->'on_behalf_of', e.grant_id::text, e.agent_id,
+		u.permission, u.result = 'done', u.run_id::text, r.agent_token_id::text
+		FROM workflow_proposal_status s JOIN audit e ON e.action = 'request.decided' AND e.request_id = s.id
+		JOIN audit u ON u.action = 'grant.use' AND u.request_id = s.id JOIN workflow_runs r ON r.id = s.started_run_id WHERE s.id = `+sqlString(out.ID)))
 	want := []any{"applied", "host:host-1", "agent-helper", id, "agent-helper", "launch", true, "1", "approved", true, id, "agent-helper", "launch", true, out.StartedRunID, id}
 	if code != http.StatusOK || len(res.Rows) != 1 {
 		t.Fatalf("audit trail = %d %+v, want one row", code, res.Rows)
@@ -337,8 +337,8 @@ func TestBotSessionPreapprovesItsOwnProposals(t *testing.T) {
 		if out.Status != "applied" || out.AgentTokenID != sess {
 			t.Fatalf("%s: %s", name, raw)
 		}
-		if ok := scalar[bool](t, d, `SELECT p.decided_agent_id = 'bot:docs-bot' AND p.proposed_by = 'bot:docs-bot' AND p.owner_bot_id = $2 AND e.bot_id = $2 AND e.bot_turn_id = $3 AND e.on_behalf_of
-			FROM workflow_proposals p JOIN workflow_proposal_events e ON e.proposal_id = p.id WHERE p.id = $1`, out.ID, b.ID, turn); !ok {
+		if ok := scalar[bool](t, d, `SELECT p.decided_agent_id = 'bot:docs-bot' AND p.proposed_by = 'bot:docs-bot' AND p.owner_bot_id = $2 AND e.bot_id = $2 AND e.turn_id = $3 AND (e.data->>'on_behalf_of')::boolean
+			FROM workflow_proposals p JOIN audit e ON e.action = 'request.decided' AND e.request_id = p.id WHERE p.id = $1`, out.ID, b.ID, turn); !ok {
 			t.Errorf("%s: the bot and its turn are not on record", name)
 		}
 	}
@@ -528,8 +528,8 @@ func TestDirectTokenWritesAreOnTheProposalRecord(t *testing.T) {
 			t.Fatalf("%s %s = %d %s", c.method, c.path, rec.Code, rec.Body)
 		}
 	}
-	code, res := sqlPost(t, h, q(`SELECT s.operation, s.auto_approved_action, count(*), bool_and(s.status = 'applied' AND e.on_behalf_of AND e.agent_token_id = s.decided_agent_token_id AND u.allowed AND s.after_state IS NOT NULL)
-		FROM workflow_proposal_status s JOIN workflow_proposal_events e ON e.proposal_id = s.id JOIN agent_approval_token_uses u ON u.proposal_id = s.id
+	code, res := sqlPost(t, h, q(`SELECT s.operation, s.auto_approved_action, count(*), bool_and(s.status = 'applied' AND (e.data->>'on_behalf_of')::boolean AND e.grant_id = s.decided_agent_token_id AND u.result = 'done' AND s.after_state IS NOT NULL)
+		FROM workflow_proposal_status s JOIN audit e ON e.action = 'request.decided' AND e.request_id = s.id JOIN audit u ON u.action = 'grant.use' AND u.request_id = s.id
 		GROUP BY 1, 2 ORDER BY 1, 2`))
 	got, _ := json.Marshal(res.Rows)
 	want := `[["bot_create","create",1,true],["bot_delete","bot_delete",1,true],["bot_unarchive","bot_unarchive",1,true],["bot_update","bot_edit",3,true],["create","create",1,true],["run","launch",1,true]]`
@@ -615,7 +615,7 @@ func TestPreapprovalStaysInItsAccount(t *testing.T) {
 	if strings.Contains(raw, token) {
 		t.Error("the refusal repeats the token")
 	}
-	if n := scalar[int](t, d, `SELECT (SELECT count(*) FROM agent_approval_token_uses)::int + (SELECT count(*) FROM workflow_proposals)::int`); n != 0 {
+	if n := scalar[int](t, d, `SELECT (SELECT count(*) FROM audit WHERE action = 'grant.use')::int + (SELECT count(*) FROM workflow_proposals)::int`); n != 0 {
 		t.Errorf("%d uses and proposals on record, want none", n)
 	}
 	// The same request in the token's own account is applied.
@@ -699,15 +699,15 @@ func TestTokenRoutineChangesAreOnTheProposalRecord(t *testing.T) {
 	send(http.MethodPut, "/api/bots/pond-bot/routines/"+id, `{"instructions":"Look twice","status":"paused"}`, hdr)
 	send(http.MethodDelete, "/api/bots/pond-bot/routines/"+id, ``, hdr)
 	code, res := sqlPost(t, h, q(`SELECT p.before_state->>'instructions', p.after_state->>'instructions', p.after_state->>'status', p.operation || ' ' || p.status,
-			p.auto_approved_action, e.on_behalf_of AND e.agent_token_id = p.decided_agent_token_id, u.action
-		FROM workflow_proposals p JOIN workflow_proposal_events e ON e.proposal_id = p.id JOIN agent_approval_token_uses u ON u.proposal_id = p.id
+			p.auto_approved_action, (e.data->>'on_behalf_of')::boolean AND e.grant_id = p.decided_agent_token_id, u.permission
+		FROM workflow_proposals p JOIN audit e ON e.action = 'request.decided' AND e.request_id = p.id JOIN audit u ON u.action = 'grant.use' AND u.request_id = p.id
 		WHERE p.operation LIKE 'bot%' AND p.operation <> 'bot_create' ORDER BY u.id`))
 	got, _ := json.Marshal(res.Rows)
 	want := `[[null,"Look","active","bot_routine_create applied","bot_edit",true,"bot_routine_create"],["Look","Look twice","paused","bot_routine_update applied","bot_edit",true,"bot_routine_update"],["Look twice","Look twice","paused","bot_routine_delete applied","bot_edit",true,"bot_routine_delete"]]`
 	if code != http.StatusOK || string(got) != want {
 		t.Fatalf("records = %d %s\nwant %s", code, got, want)
 	}
-	last := scalar[string](t, d, `SELECT proposal_id::text FROM agent_approval_token_uses WHERE action = 'bot_routine_delete' AND allowed`)
+	last := scalar[string](t, d, `SELECT request_id::text FROM audit WHERE action = 'grant.use' AND permission = 'bot_routine_delete' AND result = 'done'`)
 	page := get(t, h, "/workflow-proposals/"+last, nil)
 	if !strings.Contains(page.Body.String(), "Look twice") || !strings.Contains(page.Body.String(), `data-action="undo"`) {
 		t.Errorf("the page does not show the routine, or offers no Undo")
@@ -756,8 +756,8 @@ func TestEndedBotSessionLogsARefusedClaim(t *testing.T) {
 				t.Errorf("another account saw ended session %q, error %v", got.ID, err)
 			}
 			proposeAt(t, h, path, proposalJSON(t, body), hostJSON(key), http.StatusUnauthorized)
-			if ok := scalar[bool](t, d, `SELECT count(*) = 1 AND bool_and(NOT allowed AND refusal <> '' AND agent_id = 'bot:docs-bot' AND bot_turn_id = $2 AND workflow_id = $3)
-				FROM agent_approval_token_uses WHERE token_id = $1`, sess, turn, wf); !ok {
+			if ok := scalar[bool](t, d, `SELECT count(*) = 1 AND bool_and(result = 'refused' AND data->>'refusal' <> '' AND agent_id = 'bot:docs-bot' AND turn_id = $2 AND data->>'workflow_id' = $3)
+				FROM audit WHERE action = 'grant.use' AND grant_id = $1`, sess, turn, wf); !ok {
 				t.Error("the refusal is not in the ended session's log")
 			}
 			if n := scalar[int](t, d, `SELECT (SELECT count(*) FROM workflow_proposals)::int + (SELECT count(*) FROM workflow_runs)::int`); n != 0 {

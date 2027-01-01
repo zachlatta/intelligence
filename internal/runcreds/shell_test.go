@@ -125,7 +125,7 @@ func TestSweepEndsLostShells(t *testing.T) {
 		t.Errorf("after a day: %q %q %q", ended(lost), ended(never), ended(kept))
 	}
 	var trail int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE action = 'shell.end' AND actor_kind = 'server'`).Scan(&trail); err != nil || trail != 2 {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'shell.end' AND actor_kind = 'server'`).Scan(&trail); err != nil || trail != 2 {
 		t.Errorf("%d audit events (%v)", trail, err)
 	}
 }

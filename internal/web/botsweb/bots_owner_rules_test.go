@@ -83,7 +83,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		if rec := call(t, anon(h), try.method, "/api/bots/owner-rules", try.body, scoped); rec.Code != http.StatusForbidden {
 			t.Fatalf("%s with a repo-scoped token = %d, want 403", try.method, rec.Code)
 		}
-		code, res := sqlPost(t, h, q("SELECT action, allowed FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1"))
+		code, res := sqlPost(t, h, q("SELECT permission, (result = 'done') FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1"))
 		if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != try.action || res.Rows[0][1] != false {
 			t.Errorf("refused %s recorded as %v, want %s", try.method, res.Rows, try.action)
 		}

@@ -103,10 +103,10 @@ func TestBotsActOnTheMergeQueueFromTheirTurns(t *testing.T) {
 	as(gardener, out, `{"undo":true}`, http.StatusOK)
 
 	// Each use is kept with the session and the turn, a refused one too.
-	if n := g.count(`SELECT count(*) FROM agent_approval_token_uses WHERE bot_turn_id = $1 AND run_id = $2 AND allowed AND action = 'input' AND agent_id = 'bot:gardener'`, gardener, one.id); n != 2 {
+	if n := g.count(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND turn_id = $1 AND run_id = $2 AND result = 'done' AND permission = 'input' AND agent_id = 'bot:gardener'`, gardener, one.id); n != 2 {
 		t.Errorf("%d uses of the session are kept, want 2", n)
 	}
-	if n := g.count(`SELECT count(*) FROM agent_approval_token_uses WHERE bot_turn_id = $1 AND NOT allowed AND refusal <> ''`, stopper); n != 5 {
+	if n := g.count(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND turn_id = $1 AND result = 'refused' AND data->>'refusal' <> ''`, stopper); n != 5 {
 		t.Errorf("%d refusals are kept, want 5", n)
 	}
 

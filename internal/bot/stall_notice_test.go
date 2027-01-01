@@ -32,7 +32,7 @@ func TestToolHandoffNotice(t *testing.T) {
 					if state == "sent" {
 						want = 1
 					}
-					if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id=$1 AND kind IN ('bot_alert','bot_routine_paused')`, f.ann); n != want {
+					if n := f.count(`SELECT count(*) FROM notices WHERE account_id=$1 AND kind IN ('bot_alert','bot_routine_paused')`, f.ann); n != want {
 						t.Errorf("%s: %d notices, want %d", state, n, want)
 					}
 					kind := "bot_alert"
@@ -40,7 +40,7 @@ func TestToolHandoffNotice(t *testing.T) {
 						kind = "bot_routine_paused"
 					}
 					if n := f.count(`SELECT count(*) FROM bot_turns t LEFT JOIN bot_routine_firings f ON f.turn_id=t.id AND f.notice_kind='pause'
-						LEFT JOIN notification_events e ON e.id=coalesce(t.failure_event_id,f.notice_event_id)
+						LEFT JOIN notices e ON e.id=coalesce(t.failure_event_id,f.notice_event_id)
 						WHERE t.id=$1 AND t.status='failed' AND NOT t.timed_out AND t.tool_handoff
 						AND coalesce(t.failure_notice_state,f.notice_state)=$2
 						AND coalesce(t.failure_notice_recorded_at,f.notice_recorded_at)=t.finished_at

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
@@ -52,21 +53,21 @@ const (
 
 // ErrSignoffAskChanged is an inline decision on an ask that is no longer the one the run waits on:
 // it was answered elsewhere, the run moved, or it asked again.
-var ErrSignoffAskChanged = errors.New("this sign-off ask changed since it was shown; review it again")
+var ErrSignoffAskChanged error = audit.Words("this sign-off ask changed since it was shown; review it again")
 
 // ErrSignoffNeedsSecrets is an inline decision on an ask for secrets that neither gives every one
 // nor says to answer without them.
-var ErrSignoffNeedsSecrets = errors.New("this ask waits on secrets: give all of them, or answer without them")
+var ErrSignoffNeedsSecrets error = audit.Words("this ask waits on secrets: give all of them, or answer without them")
 
 // ErrSignoffSecretsElsewhere is an inline decision on a run with secrets pending from another ask,
 // which the panel does not show: answer it on its page in Intelligence.
-var ErrSignoffSecretsElsewhere = errors.New("this run waits on secrets of another ask: answer it on its page in Intelligence")
+var ErrSignoffSecretsElsewhere error = audit.Words("this run waits on secrets of another ask: answer it on its page in Intelligence")
 
 // ErrSecretInText is a secret's value repeated in the text sent with it.
-var ErrSecretInText = errors.New("a secret value is also in the note")
+var ErrSecretInText error = audit.Words("a secret value is also in the note")
 
 // ErrNotSignoff is a run that is not on a sign-off step and waits on no question.
-var ErrNotSignoff = errors.New("this run is not on a sign-off step and waits on no question")
+var ErrNotSignoff error = audit.Words("this run is not on a sign-off step and waits on no question")
 
 // SignoffReview is what the V2 sign-off policy found: its decision and reasons, and the files.
 type SignoffReview struct {
@@ -362,7 +363,7 @@ func (e *Engine) SignoffAskOf(ctx context.Context, account int64, runID string, 
 
 // ErrInlineLocked is an inline decision while the account's inline panels are locked out by wrong
 // passwords (InlinePasswordFailures).
-var ErrInlineLocked = errors.New("too many wrong passwords in inline panels; wait, or decide in Intelligence")
+var ErrInlineLocked error = audit.Words("too many wrong passwords in inline panels; wait, or decide in Intelligence")
 
 // SignoffDecision is what the owner decided in the inline panel: Action approve (Approve sign-off,
 // with an optional note) or reply (never an approval), and the ask's secrets: a value for every one,
@@ -382,7 +383,7 @@ const MaxSignoffSecrets = maxSecretsPerAsk
 // DecideSignoffInline answers account's run runID as the authenticated owner. The caller passes
 // a zero lockedSince for a live browser session, or the start of the password failure window for
 // password authentication. The run must still wait on the exact ask d.Version names. The
-// decision, any secrets stored with it and its audit row (signoff_inline_attempts, approved or
+// decision, any secrets stored with it and its audit row (request.password_try, approved or
 // replied) commit together, or none does.
 func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, actor, runID string, d SignoffDecision, lockedSince time.Time) error {
 	action := d.Action
@@ -507,20 +508,18 @@ func (e *Engine) answerSignoffTx(ctx context.Context, tx pgx.Tx, account int64, 
 // RecordSignoffInlineAttempt records one decision on a sign-off, or answer to a question, tried and
 // refused in the inline panel (bad_password, locked or refused, with why), for ask askEventID (0 when
 // unknown). One that is taken is recorded by DecideSignoffInline, in its own transaction.
-func (e *Engine) RecordSignoffInlineAttempt(ctx context.Context, account int64, runID string, askEventID int64, action, outcome, detail string) error {
+func (e *Engine) RecordSignoffInlineAttempt(ctx context.Context, account int64, runID string, askEventID int64, action, outcome string, detail audit.Words) error {
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		return recordSignoffInlineAttemptTx(ctx, tx, account, runID, askEventID, action, outcome, detail, e.Now())
 	})
 }
 
-func recordSignoffInlineAttemptTx(ctx context.Context, tx pgx.Tx, account int64, runID string, askEventID int64, action, outcome, detail string, at time.Time) error {
-	if len(detail) > 500 {
-		detail = detail[:500]
+func recordSignoffInlineAttemptTx(ctx context.Context, tx pgx.Tx, account int64, runID string, askEventID int64, action, outcome string, detail audit.Words, at time.Time) error {
+	var theirs bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1 AND account_id = $2)`, runID, account).Scan(&theirs); err != nil || !theirs {
+		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO signoff_inline_attempts (run_id, account_id, ask_event_id, action, outcome, detail, at)
-		SELECT id, account_id, nullif($3, 0), $4, $5, $6, $7 FROM workflow_runs WHERE id = $1 AND account_id = $2`,
-		runID, account, askEventID, action, outcome, detail, at)
-	return err
+	return audit.RecordTry(ctx, tx, audit.CardTry{At: at, Account: account, RunID: runID, Decision: action, Outcome: outcome, Detail: detail, AskEventID: askEventID})
 }
 
 // Wrong passwords the account's sign-off panels (InlinePasswordFailures) take in
@@ -546,9 +545,7 @@ func (e *Engine) InlinePasswordFailures(ctx context.Context, account int64, sinc
 
 func inlinePasswordFailuresTx(ctx context.Context, tx pgx.Tx, account int64, since time.Time) (int, error) {
 	var n int
-	err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM agent_token_inline_attempts
-			WHERE account_id = $1 AND outcome = 'bad_password' AND at > $2)
-		+ (SELECT count(*) FROM signoff_inline_attempts
-			WHERE account_id = $1 AND outcome = 'bad_password' AND at > $2)`, account, since).Scan(&n)
+	err := tx.QueryRow(ctx, `SELECT count(*) FROM audit
+		WHERE account_id = $1 AND at > $2 AND action = $3 AND data->>'outcome' = 'bad_password'`, account, since, audit.ActionPasswordTry).Scan(&n)
 	return n, err
 }

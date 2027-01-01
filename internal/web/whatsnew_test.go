@@ -9,10 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/whatsnew"
 )
 
-var unseenQuery = regexp.MustCompile(`"(SELECT id, title FROM whats_new_unseen [^"]*)"`)
+var unseenQuery = regexp.MustCompile(`"(SELECT data->>'note', title FROM notices [^"]*)"`)
 
 // unseenIDs is what the account behind cookie has not seen, read as the browser does: with
 // whatsnew.js's own query, through /api/sql.
@@ -20,7 +21,7 @@ func unseenIDs(t *testing.T, h http.Handler, cookies ...*http.Cookie) []string {
 	t.Helper()
 	query := unseenQuery.FindSubmatch(whatsNewJS)
 	if query == nil {
-		t.Fatal("whatsnew.js has no query of whats_new_unseen")
+		t.Fatal("whatsnew.js has no query of the unseen notes")
 	}
 	r := call(t, h, "POST", "/api/sql", `{"query":"`+string(query[1])+`"}`, nil, cookies...)
 	if r.Code != 200 {
@@ -39,11 +40,13 @@ func unseenIDs(t *testing.T, h http.Handler, cookies ...*http.Cookie) []string {
 
 func TestWhatsNew(t *testing.T) {
 	t.Parallel()
-	h, d := dbServer(t)
-	if err := whatsnew.Sync(context.Background(), d.Owner, []whatsnew.Entry{
+	notes := []whatsnew.Entry{
 		{ID: "newer", Released: "2026-11-02", Title: "A newer thing", Summary: "It does <b>more</b>.", Media: "whats-new.gif", MediaAlt: "the newer thing"},
 		{ID: "older", Released: "2026-11-01", Title: "An older thing", Summary: "It did less."},
-	}); err != nil {
+	}
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.ReleaseNotes = notes })
+	if err := whatsnew.Sync(context.Background(), d.Owner, notes); err != nil {
 		t.Fatal(err)
 	}
 
@@ -54,7 +57,7 @@ func TestWhatsNew(t *testing.T) {
 		t.Fatalf("home page has no What's New link or script:\n%s", home.Body)
 	}
 	if r := call(t, h, "GET", "/whatsnew.js", "", nil); r.Code != 200 || !strings.Contains(r.Header().Get("Content-Type"), "javascript") ||
-		!strings.Contains(r.Body.String(), "whats_new_unseen") || !strings.Contains(r.Body.String(), "/api/whats-new/seen") {
+		!strings.Contains(r.Body.String(), "kind = 'release_note'") || !strings.Contains(r.Body.String(), "/api/whats-new/seen") {
 		t.Fatalf("whatsnew.js: %d %s", r.Code, r.Header())
 	}
 
@@ -129,18 +132,20 @@ func TestWhatsNew(t *testing.T) {
 		t.Fatalf("page still marks newer unseen:\n%s", body)
 	}
 
-	// what one account has seen is its own
-	ts := h.(*testServer)
-	other := extraAccountFor(t, ts, "someone-else")
-	otherCookie := sessionFor(t, ts.store, other)
+	// what one account has seen is its own, and one made since the last deploy has every note, unseen
+	signUp := call(t, anon(h), "POST", "/api/accounts", `{"username":"someone-else","password":"correct-horse-battery-staple"}`, sameOriginFetch)
+	if len(signUp.Result().Cookies()) != 1 {
+		t.Fatalf("sign up: %d %s", signUp.Code, signUp.Body)
+	}
+	otherCookie := signUp.Result().Cookies()[0]
 	if got := unseenIDs(t, anon(h), otherCookie); strings.Join(got, ",") != "newer,older" {
 		t.Fatalf("another account's unseen: %v", got)
 	}
-	r := call(t, h, "POST", "/api/sql", `{"query":"SELECT count(*) FROM whats_new_seen"}`, nil)
+	r := call(t, h, "POST", "/api/sql", `{"query":"SELECT count(*) FROM notices WHERE kind = 'release_note' AND read_at IS NOT NULL"}`, nil)
 	if !strings.Contains(r.Body.String(), `[["1"]]`) && !strings.Contains(r.Body.String(), `[[1]]`) {
 		t.Fatalf("own seen rows: %s", r.Body)
 	}
-	r = call(t, anon(h), "POST", "/api/sql", `{"query":"SELECT count(*) FROM whats_new_seen"}`, nil, otherCookie)
+	r = call(t, anon(h), "POST", "/api/sql", `{"query":"SELECT count(*) FROM notices WHERE kind = 'release_note' AND read_at IS NOT NULL"}`, nil, otherCookie)
 	if !strings.Contains(r.Body.String(), `[["0"]]`) && !strings.Contains(r.Body.String(), `[[0]]`) {
 		t.Fatalf("another account reads seen rows not its own: %s", r.Body)
 	}
@@ -164,7 +169,7 @@ func TestWhatsNewGoesByWhenPublished(t *testing.T) {
 	quince := whatsnew.Entry{ID: "quince", Released: day("-40"), Title: "Quince", Summary: "Its author typed an old day."}
 	// each deploy carries every note so far; the ones before it have been out for a second more
 	for _, deploy := range [][]whatsnew.Entry{{apple}, {apple, pear}, {apple, pear, quince}} {
-		if _, err := d.Owner.Exec(ctx, "UPDATE whats_new SET published_at = published_at - interval '1 second'"); err != nil {
+		if _, err := d.Owner.Exec(ctx, "UPDATE notices SET created_at = created_at - interval '1 second'"); err != nil {
 			t.Fatal(err)
 		}
 		if err := whatsnew.Sync(ctx, d.Owner, deploy); err != nil {
@@ -183,7 +188,7 @@ func TestWhatsNewGoesByWhenPublished(t *testing.T) {
 		t.Errorf("page: %s", got)
 	}
 	var at time.Time
-	if err := d.Owner.QueryRow(ctx, "SELECT published_at FROM whats_new WHERE id = 'quince'").Scan(&at); err != nil {
+	if err := d.Owner.QueryRow(ctx, "SELECT created_at FROM notices WHERE dedupe_key = 'release_note:quince'").Scan(&at); err != nil {
 		t.Fatal(err)
 	}
 	if want := string(localTime(at, "date")); !strings.Contains(body, want) || !strings.Contains(want, `data-format="date"`) {

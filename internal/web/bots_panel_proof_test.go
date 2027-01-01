@@ -65,10 +65,8 @@ func (s *waitingCardSeeder) recorded(t *testing.T) string {
   (SELECT jsonb_agg(to_jsonb(k) ORDER BY k.id) FROM agent_approval_tokens k),
   (SELECT jsonb_agg(jsonb_build_array(r.id, r.status, r.step) ORDER BY r.id) FROM workflow_runs r),
   (SELECT jsonb_agg(b.role ORDER BY b.id) FROM bots b),
-  (SELECT count(*) FROM workflow_proposal_events),
   (SELECT count(*) FROM workflow_run_events),
-  (SELECT count(*) FROM signoff_inline_attempts),
-  (SELECT count(*) FROM audit_events))::text)`)
+  (SELECT count(*) FROM audit))::text)`)
 }
 
 var framedForm = map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
@@ -199,9 +197,9 @@ func TestBotsPanelDecidesOnlyInItsBrowser(t *testing.T) {
 	}
 	session := strings.Split(proof.Value, ".")[2]
 	if n := s.SQL(t, `SELECT (
-  (SELECT count(*) FROM workflow_proposal_events WHERE caller->>'via'='bots_chat' AND caller->>'session_id'=$1) +
+  (SELECT count(*) FROM audit WHERE client->>'via'='bots_chat' AND client->>'session_id'=$1) +
   (SELECT count(*) FROM workflow_run_events WHERE caller->>'via'='bots_chat' AND caller->>'session_id'=$1) +
-  (SELECT count(*) FROM audit_events WHERE summary->>'via'='bots_chat' AND summary->>'session_id'=$1))::text`, session); n == "" || n == "0" {
+  (SELECT count(*) FROM audit WHERE data->>'via'='bots_chat' AND data->>'session_id'=$1))::text`, session); n == "" || n == "0" {
 		t.Error("the decisions do not name their session")
 	}
 }

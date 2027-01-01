@@ -156,13 +156,20 @@ func TestDroppedRunsLeaveEarlierListsAlone(t *testing.T) {
 	t.Parallel()
 	f := newEndedRuns(t)
 	id := f.end("Repair the cart", "canceled", "")
-	f.exec("INSERT INTO ended_run_digests (account_id,day,checked_at) VALUES ($1,'2027-03-01',now())", f.acc)
+	f.exec("INSERT INTO notices (account_id,kind,dedupe_key,status) VALUES ($1,'runs.ended','runs.ended:2027-03-01','moot')", f.acc)
 	f.exec("INSERT INTO ended_run_digest_runs (account_id,day,run_id) VALUES ($1,'2027-03-01',$2)", f.acc, id)
 	f.look(f.srv.wf, f.at(2, "08:00"))
 	page := f.page("/ended-runs/2027-03-01")
 	if len(f.notices()) != 0 || strings.Contains(page, "No dropped runs") || !strings.Contains(page, "Repair the cart") {
 		t.Fatal("reclassified an old list")
 	}
+}
+
+// told has the owner told that run failed, ago: in the stream, or through PDW.
+func (f *endedRuns) told(kind, run, ago string) {
+	f.t.Helper()
+	f.exec(`INSERT INTO notices (account_id, kind, run_id, status, created_at, sent_at)
+		SELECT $1, $2, $3, 'sent', now() - $4::interval, now() - $4::interval`, f.acc, kind, run, ago)
 }
 
 func (f *endedRuns) handOff(key, from, to string) {
@@ -180,11 +187,9 @@ func TestDroppedRunsHandoffAfterNoticeOrOwnerStop(t *testing.T) {
 	owner := f.end("Stopped earlier", "running", "")
 	f.browserCancel(owner)
 	told := f.end("Failed earlier", "failed", "No tools")
-	f.exec(`INSERT INTO notification_events (account_id, kind, conversation_id, conversation_title, title, body, url, created_at)
-		VALUES ($1,'workflow_failed',$2,'T','T','B','/',now()-interval '1 hour')`, f.acc, "workflow-"+told)
+	f.told("workflow_failed", told, "1 hour")
 	alerted := f.end("Alerted earlier", "failed", "No shovel")
-	f.exec(`INSERT INTO workflow_run_failure_alerts (run_id, account_id, workflow_id, alert_sent_at)
-		VALUES ($1, $2, $3, now()-interval '1 hour')`, alerted, f.acc, f.wf)
+	f.told("run.failed", alerted, "1 hour")
 	f.look(f.restarted(), f.at(1, "08:00"))
 	for _, target := range []string{owner, told, alerted, told} {
 		f.handOff(key, f.end("New job", "running", ""), target)
@@ -322,10 +327,8 @@ func TestDroppedRunsQuietMorning(t *testing.T) {
 	}
 	f.browserCancel(owner)
 	f.exec("UPDATE workflow_runs SET status='failed', finished_at=now() WHERE id IN ($1,$2)", told, alerted)
-	f.exec(`INSERT INTO notification_events (account_id, kind, conversation_id, conversation_title, title, body, url)
-  VALUES ($1,'workflow_failed',$2,'T','T','B','/')`, f.acc, "workflow-"+told)
-	f.exec(`INSERT INTO workflow_run_failure_alerts (run_id, account_id, workflow_id, alert_sent_at)
-		VALUES ($1, $2, $3, now())`, alerted, f.acc, f.wf)
+	f.told("workflow_failed", told, "0")
+	f.told("run.failed", alerted, "0")
 	retry := f.end("Try again", "failed", "Out of time")
 	f.exec("UPDATE workflow_runs SET retried_from_run_id=$1 WHERE id=$2", retry, f.end("Retry", "succeeded", ""))
 	f.look(f.srv.wf, f.at(2, "08:00"))

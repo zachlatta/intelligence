@@ -1,16 +1,16 @@
 // Package hostwatch notices a host that stopped reporting and tells the account holder: once when it
 // has been silent for After (8 minutes), once when it reports again, never a repeat while it stays
 // down. A host that keeps reporting while its Paseo daemon has been disconnected for After
-// (hosts.disconnected_since) alerts the same way, as a 'daemon' alert. Hosts that go away on purpose
+// (hosts.disconnected_since) alerts the same way, as host_engine_down. Hosts that go away on purpose
 // raise nothing: one that comes and goes (hosts.intermittent: a laptop that sleeps), an archived one
 // (hosts.archived_at), an ephemeral or a draining one; nor does an idle host gone for over GoneAfter.
 //
 // Each notice takes three independent ways. The transaction that opens or closes the alert also
-// writes it to the account's notification feed (notification_events), which the phone app streams.
+// writes it to the account's notification feed (notices with a stream_id), which the phone app streams.
 // After that commits it goes to Web Push, once, and to PDW, retried until PDW takes it. PDW often
 // runs on a host this package watches, so nothing about the feed may wait for it. The state is in
-// Postgres (host_silence_alerts), so every server instance and a restarted server agree on what was
-// sent, and the red banner reads it through the SQL API.
+// Postgres (one more notice, of kind host_silent or host_engine_down), so every server instance and a
+// restarted server agree on what was sent, and the red banner reads it through the SQL API.
 package hostwatch
 
 import (
@@ -157,14 +157,20 @@ func (w *Watcher) Check(ctx context.Context) error {
 	return w.send(ctx)
 }
 
-// alertColumns are what scanAlert reads, of host_silence_alerts a and host_keys k.
-const alertColumns = `a.id, coalesce(k.account_id, 0), a.kind, a.host, a.last_seen, a.opened_at, a.active_runs, a.running_runs, a.waiting_runs,
-	a.bot_waiting_runs, a.queued_runs, a.oom_kills, a.last_oom_at, a.oom_comms, a.pinned_bots, a.recovered_at, a.alert_sent_at IS NOT NULL`
+// The kinds of notice that are a host's alert: it stopped reporting, or it reports and its Paseo daemon is disconnected.
+const (
+	kindSilent = "host_silent"
+	kindDaemon = "host_engine_down"
+)
+
+const alertKinds = `('` + kindSilent + `', '` + kindDaemon + `')`
+
+// alertColumns are what scanAlert reads, of an alert a.
+const alertColumns = `a.id, a.account_id, a.kind, a.host, a.data, a.cleared_at, a.sent_at IS NOT NULL`
 
 func scanAlert(r pgx.CollectableRow) (alert, error) {
 	var a alert
-	err := r.Scan(&a.id, &a.account, &a.kind, &a.host, &a.lastSeen, &a.opened, &a.active, &a.running, &a.waiting,
-		&a.botWaiting, &a.queued, &a.oom, &a.lastOOM, &a.comms, &a.bots, &a.recovered, &a.alertSent)
+	err := r.Scan(&a.id, &a.account, &a.kind, &a.host, &a.found, &a.recovered, &a.alertSent)
 	return a, err
 }
 
@@ -172,15 +178,14 @@ func scanAlert(r pgx.CollectableRow) (alert, error) {
 // alert PDW has not taken yet waits retryFirst at most from here: long enough for a call still in
 // flight to end, so PDW gets the alert or the message covering both, not both.
 func (w *Watcher) closeAlerts(ctx context.Context, tx pgx.Tx, now time.Time) ([]alert, error) {
-	rows, err := tx.Query(ctx, `UPDATE host_silence_alerts a
-		SET recovered_at = CASE a.kind WHEN 'silent' THEN h.last_seen ELSE $1::timestamptz END,
-			next_attempt_at = CASE WHEN a.alert_sent_at IS NULL
-				THEN least(a.next_attempt_at, $1::timestamptz + make_interval(secs => $2::float8)) END
+	rows, err := tx.Query(ctx, `UPDATE notices a
+		SET cleared_at = CASE a.kind WHEN '`+kindSilent+`' THEN h.last_seen ELSE $1::timestamptz END,
+			due_at = CASE WHEN a.sent_at IS NULL
+				THEN least(a.due_at, $1::timestamptz + make_interval(secs => $2::float8)) END
 		FROM hosts h
-		LEFT JOIN host_keys k ON k.host = h.name
-		WHERE h.name = a.host AND a.recovered_at IS NULL AND CASE a.kind
-			WHEN 'silent' THEN h.last_seen > a.last_seen
-			ELSE h.connected OR h.disconnected_since IS NULL OR h.disconnected_since > a.last_seen END
+		WHERE h.name = a.host AND a.kind IN `+alertKinds+` AND a.cleared_at IS NULL AND CASE a.kind
+			WHEN '`+kindSilent+`' THEN h.last_seen > (a.data->>'last_seen')::timestamptz
+			ELSE h.connected OR h.disconnected_since IS NULL OR h.disconnected_since > (a.data->>'last_seen')::timestamptz END
 		RETURNING `+alertColumns, now, retryFirst.Seconds())
 	if err != nil {
 		return nil, err
@@ -193,22 +198,23 @@ func (w *Watcher) closeAlerts(ctx context.Context, tx pgx.Tx, now time.Time) ([]
 // container-only host has no daemon).
 func (w *Watcher) openAlerts(ctx context.Context, tx pgx.Tx, now time.Time, after time.Duration) ([]alert, error) {
 	rows, err := tx.Query(ctx, `WITH watched AS (
-		-- not the hosts that go away on purpose
-		SELECT * FROM hosts WHERE archived_at IS NULL AND NOT intermittent AND NOT ephemeral AND NOT draining
+		-- not the hosts that go away on purpose, nor one of no account: there is nobody to tell
+		SELECT h.*, k.account_id FROM hosts h JOIN host_keys k ON k.host = h.name
+		WHERE h.archived_at IS NULL AND NOT h.intermittent AND NOT h.ephemeral AND NOT h.draining
 	), due AS (
-		SELECT h.name, 'silent' AS kind, h.last_seen AS since FROM watched h
+		SELECT h.name, h.account_id, '`+kindSilent+`' AS kind, h.last_seen AS since FROM watched h
 		WHERE greatest(h.last_seen, $4::timestamptz) < $1::timestamptz - make_interval(secs => $2::float8)
 		UNION ALL
-		SELECT h.name, 'daemon', h.disconnected_since FROM watched h
+		SELECT h.name, h.account_id, '`+kindDaemon+`', h.disconnected_since FROM watched h
 		WHERE NOT h.connected AND h.runtime <> 'container'
 		  AND h.disconnected_since < $1::timestamptz - make_interval(secs => $2::float8)
 		  AND greatest(h.last_seen, $4::timestamptz) >= $1::timestamptz - make_interval(secs => $2::float8)
 	), a AS (
-		INSERT INTO host_silence_alerts (host, kind, last_seen, opened_at, active_runs, running_runs, waiting_runs,
-			bot_waiting_runs, queued_runs, oom_kills, last_oom_at, oom_comms, pinned_bots, notify)
-		SELECT h.name, h.kind, h.since, $1::timestamptz, r.active, r.running, r.waiting, r.bot_waiting, r.queued, coalesce(o.kills, 0), o.last_at, coalesce(o.comms, ''),
-		       coalesce(b.names, ''),
-		       EXISTS (SELECT 1 FROM host_keys k JOIN accounts acc ON acc.id = k.account_id WHERE k.host = h.name AND acc.username = $3::text AND $3::text <> '')
+		INSERT INTO notices (account_id, kind, incident_key, host, status, created_at, data)
+		SELECT h.account_id, h.kind, h.kind || ':' || h.name, h.name,
+		       CASE WHEN EXISTS (SELECT 1 FROM accounts acc WHERE acc.id = h.account_id AND acc.username = $3::text AND $3::text <> '') THEN 'held' ELSE 'suppressed' END, $1::timestamptz,
+		       jsonb_build_object('last_seen', h.since, 'active_runs', r.active, 'running_runs', r.running, 'waiting_runs', r.waiting, 'bot_waiting_runs', r.bot_waiting,
+		         'queued_runs', r.queued, 'oom_kills', coalesce(o.kills, 0), 'last_oom_at', o.last_at, 'oom_comms', coalesce(o.comms, ''), 'pinned_bots', coalesce(b.names, ''))
 		FROM due h
 		CROSS JOIN LATERAL (SELECT count(*)::int AS active,
 		         count(*) FILTER (WHERE r.status IN ('finding_project','starting','running','stalled'))::int AS running,
@@ -226,11 +232,11 @@ func (w *Watcher) openAlerts(ctx context.Context, tx pgx.Tx, now time.Time, afte
 		       FROM bots b JOIN host_keys k ON k.host = b.host AND k.account_id = b.account_id
 		       WHERE b.host = h.name AND b.deleted_at IS NULL AND b.status <> 'archived') b ON true
 		WHERE (r.active > 0 OR h.since > $1::timestamptz - make_interval(secs => $5::float8))
-		  AND NOT EXISTS (SELECT 1 FROM host_silence_alerts a WHERE a.host = h.name AND a.kind = h.kind AND a.recovered_at IS NULL)
+		  AND NOT EXISTS (SELECT 1 FROM notices a WHERE a.host = h.name AND a.kind = h.kind AND a.cleared_at IS NULL)
 		ON CONFLICT DO NOTHING
 		RETURNING *
 	)
-	SELECT `+alertColumns+` FROM a LEFT JOIN host_keys k ON k.host = a.host ORDER BY a.id`,
+	SELECT `+alertColumns+` FROM a ORDER BY a.id`,
 		now, after.Seconds(), w.Account, w.Started, GoneAfter.Seconds())
 	if err != nil {
 		return nil, err
@@ -241,12 +247,9 @@ func (w *Watcher) openAlerts(ctx context.Context, tx pgx.Tx, now time.Time, afte
 // recordEvent writes a's alert or recovery to its account's notification feed and names the row on
 // the alert, in the transaction that opened or closed it: so exactly once.
 func (w *Watcher) recordEvent(ctx context.Context, tx pgx.Tx, a alert, now time.Time) error {
-	if a.account == 0 {
-		return nil
-	}
-	n, kind, column := w.alertNotice(a, now), "host_alert", "alert_event_id"
+	n, kind, key := w.alertNotice(a, now), "host_alert", "event_id"
 	if a.recovered != nil {
-		n, kind, column = w.recoveryNotice(a), "host_recovered", "recovery_event_id"
+		n, kind, key = w.recoveryNotice(a), "host_recovered", "recovery_event_id"
 	}
 	// The bots-only phone app shows only bot kinds and links under /bots and drops everything else
 	// (NotificationFilter in android/), so the link must be /bots for the alert to reach that phone.
@@ -255,7 +258,7 @@ func (w *Watcher) recordEvent(ctx context.Context, tx pgx.Tx, a alert, now time.
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE host_silence_alerts SET `+column+` = $2 WHERE id = $1`, a.id, id)
+	_, err = tx.Exec(ctx, `UPDATE notices SET data = data || jsonb_build_object($2::text, $3::bigint) WHERE id = $1`, a.id, key, id)
 	return err
 }
 
@@ -268,9 +271,6 @@ func (w *Watcher) push(ctx context.Context, changed []alert, now time.Time) {
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	for _, a := range changed {
-		if a.account == 0 {
-			continue
-		}
 		n := w.alertNotice(a, now)
 		if a.recovered != nil {
 			n = w.recoveryNotice(a)
@@ -282,16 +282,25 @@ func (w *Watcher) push(ctx context.Context, changed []alert, now time.Time) {
 }
 
 type alert struct {
-	id, account                                       int64
-	kind                                              string // silent, or daemon: still reporting, its Paseo daemon disconnected since lastSeen
-	host                                              string
-	lastSeen, opened                                  time.Time
-	active, running, waiting, botWaiting, queued, oom int
-	lastOOM                                           *time.Time
-	comms                                             string
-	bots                                              string // those pinned to the host, "; " between them
-	recovered                                         *time.Time
-	alertSent                                         bool // PDW took the alert
+	id, account int64
+	kind, host  string
+	found
+	recovered *time.Time
+	alertSent bool // PDW took the alert
+}
+
+// found is how the host was when its alert opened (notices.data).
+type found struct {
+	LastSeen   time.Time  `json:"last_seen"` // for kindDaemon, since when its daemon was disconnected
+	Active     int        `json:"active_runs"`
+	Running    int        `json:"running_runs"`
+	Waiting    int        `json:"waiting_runs"`
+	BotWaiting int        `json:"bot_waiting_runs"`
+	Queued     int        `json:"queued_runs"`
+	OOM        int        `json:"oom_kills"`
+	LastOOM    *time.Time `json:"last_oom_at"`
+	Comms      string     `json:"oom_comms"`
+	Bots       string     `json:"pinned_bots"` // those pinned to the host, "; " between them
 }
 
 // send gives PDW each notice due, oldest try first. It holds no transaction while PDW is called:
@@ -312,21 +321,19 @@ func (w *Watcher) send(ctx context.Context) error {
 			n = w.combinedNotice(a)
 		}
 		sendErr := w.Notify.Notify(ctx, n)
-		msg, sent := "", any(now)
 		if sendErr != nil {
-			msg, sent = Clip(sendErr.Error(), 500), nil
 			log.Printf("host watch: notify %s: %v", a.host, sendErr)
-		}
-		// next_attempt_at goes once sent, so a recovery that comes later is sent at once
-		q := `UPDATE host_silence_alerts SET alert_text = $2, alert_sent_at = $3, alert_error = $4,
-			next_attempt_at = CASE WHEN $3::timestamptz IS NULL THEN next_attempt_at END WHERE id = $1`
-		if a.recovered != nil {
-			q = `UPDATE host_silence_alerts SET recovery_text = $2, recovery_sent_at = $3, recovery_error = $4,
-				next_attempt_at = CASE WHEN $3::timestamptz IS NULL THEN next_attempt_at END WHERE id = $1`
 		}
 		// PDW's answer is recorded even when the check's time ran out waiting for it
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_, err = w.DB.Exec(rctx, q, a.id, n.Title+"\n"+n.Body, sent, msg)
+		if a.recovered == nil {
+			err = answered(rctx, w.DB, a.id, n, now, sendErr, 0)
+		} else {
+			sent, msg := answer(now, sendErr)
+			_, err = w.DB.Exec(rctx, `UPDATE notices SET due_at = CASE WHEN $3::timestamptz IS NULL THEN due_at END,
+				data = data || jsonb_build_object('recovery_text', $2::text, 'recovery_sent_at', $3::timestamptz, 'recovery_error', $4::text)
+				WHERE id = $1`, a.id, n.Title+"\n"+n.Body, sent, msg)
+		}
 		cancel()
 		if err != nil {
 			return err
@@ -337,23 +344,47 @@ func (w *Watcher) send(ctx context.Context) error {
 	}
 }
 
+// answer is what to record of a send: when PDW took it, or what it said instead.
+func answer(now time.Time, sendErr error) (sent *time.Time, msg string) {
+	if sendErr != nil {
+		return nil, Clip(sendErr.Error(), 500)
+	}
+	return &now, ""
+}
+
+// answered records on notice id what was sent to PDW, and what came of it. Once sent it is due no more, so a
+// recovery that comes later is sent at once.
+func answered(ctx context.Context, q webpush.Execer, id int64, n Notice, now time.Time, sendErr error, tries int) error {
+	sent, msg := answer(now, sendErr)
+	_, err := q.Exec(ctx, `UPDATE notices SET title = $2, body = $3, sent_at = $4, status = CASE WHEN $4::timestamptz IS NULL THEN status ELSE 'sent' END,
+		due_at = CASE WHEN $4::timestamptz IS NULL THEN due_at END,
+		data = data || jsonb_build_object('send_error', $5::text, 'attempts', coalesce((data->>'attempts')::int, 0) + $6::int) WHERE id = $1`,
+		id, n.Title, n.Body, sent, msg, tries)
+	return err
+}
+
+// Tried counts a try to send notice id, and records what was sent and what PDW said. One that it refused stays held.
+func Tried(ctx context.Context, q webpush.Execer, id int64, n Notice, now time.Time, sendErr error) error {
+	return answered(ctx, q, id, n, now, sendErr, 1)
+}
+
 // claim takes one notice that PDW is due, counting the try and putting off the next: the alert of a
 // host still away (unless archived since), or the recovery of one back for less than giveUpAfter.
 func (w *Watcher) claim(ctx context.Context, now time.Time) (alert, bool, error) {
-	rows, err := w.DB.Query(ctx, `WITH a AS (
-		UPDATE host_silence_alerts SET
-			alert_attempts = alert_attempts + (recovered_at IS NULL)::int,
-			recovery_attempts = recovery_attempts + (recovered_at IS NOT NULL)::int,
-			next_attempt_at = $1::timestamptz + make_interval(secs => least($3::float8,
-				$2::float8 * power(2, least(CASE WHEN recovered_at IS NULL THEN alert_attempts ELSE recovery_attempts END, 20))))
-		WHERE id = (SELECT d.id FROM host_silence_alerts d JOIN hosts h ON h.name = d.host
-			WHERE d.notify AND coalesce(d.next_attempt_at, '-infinity') <= $1::timestamptz
-			  AND ((d.recovered_at IS NULL AND d.alert_sent_at IS NULL AND h.archived_at IS NULL)
-			    OR (d.recovered_at > $1::timestamptz - make_interval(secs => $4::float8) AND d.recovery_sent_at IS NULL))
-			ORDER BY d.next_attempt_at NULLS FIRST, d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
-		RETURNING *
+	rows, err := w.DB.Query(ctx, `WITH due AS MATERIALIZED (
+		SELECT d.id, CASE WHEN d.cleared_at IS NULL THEN 'attempts' ELSE 'recovery_attempts' END AS counter FROM notices d JOIN hosts h ON h.name = d.host
+		WHERE d.kind IN `+alertKinds+` AND d.status <> 'suppressed' AND coalesce(d.due_at, '-infinity') <= $1::timestamptz
+		  AND ((d.cleared_at IS NULL AND d.sent_at IS NULL AND h.archived_at IS NULL)
+		    OR (d.cleared_at > $1::timestamptz - make_interval(secs => $4::float8) AND d.data->>'recovery_sent_at' IS NULL))
+		ORDER BY d.due_at NULLS FIRST, d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
+	), a AS (
+		UPDATE notices n SET
+			data = n.data || jsonb_build_object(due.counter, coalesce((n.data->>due.counter)::int, 0) + 1),
+			due_at = $1::timestamptz + make_interval(secs => least($3::float8, $2::float8 * power(2, least(coalesce((n.data->>due.counter)::int, 0), 20))))
+		FROM due WHERE n.id = due.id
+		RETURNING n.*
 	)
-	SELECT `+alertColumns+` FROM a LEFT JOIN host_keys k ON k.host = a.host`,
+	SELECT `+alertColumns+` FROM a`,
 		now, retryFirst.Seconds(), retryMax.Seconds(), giveUpAfter.Seconds())
 	if err != nil {
 		return alert{}, false, err
@@ -371,7 +402,7 @@ func (w *Watcher) clock(t time.Time) string {
 
 // tag is the alert's Web Push tag: a later push for the same alert replaces the earlier one.
 func (a alert) tag() string {
-	if a.kind == "daemon" {
+	if a.kind == kindDaemon {
 		return "host-daemon-" + a.host
 	}
 	return "host-silent-" + a.host
@@ -380,47 +411,47 @@ func (a alert) tag() string {
 // affected says what the host's trouble holds up: its active runs by kind, and its pinned bots.
 func (a alert) affected() string {
 	text := "No active runs."
-	if a.active > 0 {
+	if a.Active > 0 {
 		var parts []string
 		for _, p := range []struct {
 			n    int
 			what string
-		}{{a.running, "running"}, {a.waiting, "waiting on you"}, {a.botWaiting, "waiting on bot"}, {a.queued, "queued"}} {
+		}{{a.Running, "running"}, {a.Waiting, "waiting on you"}, {a.BotWaiting, "waiting on bot"}, {a.Queued, "queued"}} {
 			if p.n > 0 {
 				parts = append(parts, fmt.Sprintf("%d %s", p.n, p.what))
 			}
 		}
-		text = plural(a.active, "run", "runs") + " affected: " + strings.Join(parts, ", ") + "."
+		text = plural(a.Active, "run", "runs") + " affected: " + strings.Join(parts, ", ") + "."
 	}
 	return text + a.pinned()
 }
 
 func (a alert) pinned() string {
-	if a.bots == "" {
+	if a.Bots == "" {
 		return ""
 	}
-	return " Bots pinned to it: " + Clip(a.bots, 400) + "."
+	return " Bots pinned to it: " + Clip(a.Bots, 400) + "."
 }
 
 func (w *Watcher) alertNotice(a alert, now time.Time) Notice {
 	var b strings.Builder
-	if a.kind == "daemon" {
-		fmt.Fprintf(&b, "Paseo daemon disconnected %s (since %s), the host still reporting. %s", Span(now.Sub(a.lastSeen)), w.clock(a.lastSeen), a.affected())
-		if a.active > 0 {
+	if a.kind == kindDaemon {
+		fmt.Fprintf(&b, "Paseo daemon disconnected %s (since %s), the host still reporting. %s", Span(now.Sub(a.LastSeen)), w.clock(a.LastSeen), a.affected())
+		if a.Active > 0 {
 			b.WriteString(" Runs not yet started wait for it to reconnect, up to an hour past their retry.")
 		}
 		return Notice{Title: Clip(a.host+"'s Paseo daemon is disconnected", 60), Body: b.String(), ThreadID: "intelligence-hosts", Level: "time-sensitive"}
 	}
-	fmt.Fprintf(&b, "Silent %s (last heard %s). %s", Span(now.Sub(a.lastSeen)), w.clock(a.lastSeen), a.affected())
+	fmt.Fprintf(&b, "Silent %s (last heard %s). %s", Span(now.Sub(a.LastSeen)), w.clock(a.LastSeen), a.affected())
 	switch {
-	case a.oom > 0 && a.lastOOM != nil:
-		at := w.clock(*a.lastOOM)
-		if a.lastSeen.Sub(*a.lastOOM) > time.Hour {
-			at = a.lastOOM.In(w.loc()).Format("Jan 2 15:04 MST")
+	case a.OOM > 0 && a.LastOOM != nil:
+		at := w.clock(*a.LastOOM)
+		if a.LastSeen.Sub(*a.LastOOM) > time.Hour {
+			at = a.LastOOM.In(w.loc()).Format("Jan 2 15:04 MST")
 		}
-		fmt.Fprintf(&b, " Last recorded: %s up to %s", plural(a.oom, "OOM kill", "OOM kills"), at)
-		if a.comms != "" {
-			b.WriteString(" (" + Clip(a.comms, 120) + ")")
+		fmt.Fprintf(&b, " Last recorded: %s up to %s", plural(a.OOM, "OOM kill", "OOM kills"), at)
+		if a.Comms != "" {
+			b.WriteString(" (" + Clip(a.Comms, 120) + ")")
 		}
 		b.WriteString(".")
 	default:
@@ -431,11 +462,11 @@ func (w *Watcher) alertNotice(a alert, now time.Time) Notice {
 
 func (w *Watcher) recoveryNotice(a alert) Notice {
 	title, what := " is reporting again", "silent"
-	if a.kind == "daemon" {
+	if a.kind == kindDaemon {
 		title, what = "'s Paseo daemon reconnected", "disconnected"
 	}
-	body := fmt.Sprintf("Back at %s after %s %s.", w.clock(*a.recovered), Span(a.recovered.Sub(a.lastSeen)), what)
-	if a.active > 0 {
+	body := fmt.Sprintf("Back at %s after %s %s.", w.clock(*a.recovered), Span(a.recovered.Sub(a.LastSeen)), what)
+	if a.Active > 0 {
 		body += " Its runs can move again."
 	}
 	return Notice{Title: Clip(a.host+title, 60), Body: body + a.pinned(), ThreadID: "intelligence-hosts", Level: "active"}
@@ -445,11 +476,11 @@ func (w *Watcher) recoveryNotice(a alert) Notice {
 func (w *Watcher) combinedNotice(a alert) Notice {
 	n := w.recoveryNotice(a)
 	what := "It stopped reporting"
-	if a.kind == "daemon" {
+	if a.kind == kindDaemon {
 		what = "Its Paseo daemon disconnected"
 	}
 	n.Body = fmt.Sprintf("%s at %s and was back at %s, after %s. This could not be sent sooner. %s",
-		what, w.clock(a.lastSeen), w.clock(*a.recovered), Span(a.recovered.Sub(a.lastSeen)), a.affected())
+		what, w.clock(a.LastSeen), w.clock(*a.recovered), Span(a.recovered.Sub(a.LastSeen)), a.affected())
 	return n
 }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/caller"
 )
 
@@ -226,7 +227,7 @@ func turnPartyTx(ctx context.Context, tx pgx.Tx, t AgentToken) (host string, p p
 		return "", p, nil, err
 	}
 	if status != "starting" && status != "running" {
-		return host, p, conflict("the bot's turn is %s, so its session approves nothing", status), nil
+		return host, p, conflict("the bot's turn is %s, so its session approves nothing", audit.Words(status)), nil
 	}
 	if p, err = partyTx(ctx, tx, t.Account, host, agent); err != nil {
 		return host, p, nil, err
@@ -339,8 +340,8 @@ func proposalByTx(ctx context.Context, tx pgx.Tx, account int64, proposalID, pro
 			coalesce(t.requested_host, ''), coalesce(t.requested_agent_id, '')
 		FROM (SELECT agent_token_id, bot_id, actor_agent_id FROM workflow_proposal_revisions WHERE proposal_id = $1
 			UNION ALL
-			SELECT agent_token_id, bot_id, actor_agent_id FROM workflow_proposal_events WHERE proposal_id = $1 AND kind = 'edited') x
-		LEFT JOIN agent_approval_tokens t ON t.id = x.agent_token_id`, proposalID)
+			SELECT grant_id, bot_id, agent_id FROM audit WHERE account_id = $2 AND object_kind = 'workflow_proposal' AND object_id = $1::uuid::text AND action = 'request.edited') x
+		LEFT JOIN agent_approval_tokens t ON t.id = x.agent_token_id`, proposalID, account)
 	if err != nil {
 		return by, err
 	}

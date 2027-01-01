@@ -192,7 +192,7 @@ func checkGroupRetry(t *testing.T, failure, want string) {
 		Scan(&firingTurn); err != nil || firingTurn != a2.TurnID {
 		t.Fatalf("firing turn_id = %q (%v); want %q", firingTurn, err, a2.TurnID)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND title LIKE '%error%'`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND title LIKE '%error%'`, f.ann); n != 0 {
 		t.Fatalf("unexpected error notification when retry succeeded: %d", n)
 	}
 }
@@ -244,7 +244,7 @@ func TestEngineProviderErrorDoubleFailureNotifiesOwnerOnce(t *testing.T) {
 	}
 	var count int
 	var body string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT count(*), coalesce(max(body), '') FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT count(*), coalesce(max(body), '') FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).
 		Scan(&count, &body); err != nil || count != 1 || body == "" {
 		t.Fatalf("notifications = (%d, %q, %v); want 1 plain-word alert", count, body, err)
 	}
@@ -440,14 +440,14 @@ func TestProviderErrorAlertDeliveredAfterQuietHours(t *testing.T) {
 	f.pass()
 
 	// Still in quiet hours (10:00:30 UTC): 0 alerts so far.
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
 		t.Fatalf("alerts during quiet hours = %d, want 0", n)
 	}
 	// Advance past quiet hours (11:05 UTC): alert is delivered once.
 	f.clock.Add(65 * time.Minute)
 	f.pass()
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
 		t.Fatalf("alerts after quiet hours = %d, want 1", n)
 	}
 }
@@ -482,7 +482,7 @@ func TestRetryNonProviderFailureAlertsWithTrueReason(t *testing.T) {
 	}
 	var count int
 	var body string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT count(*), coalesce(max(body), '') FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT count(*), coalesce(max(body), '') FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).
 		Scan(&count, &body); err != nil || count != 1 {
 		t.Fatalf("alerts = (%d, %q, %v); want 1", count, body, err)
 	}
@@ -546,7 +546,7 @@ func TestGoalProviderErrorUnifiedRetryPauseAndCheckpoint(t *testing.T) {
 	if n := len(f.commands(hostclient.BotTurnStartKind)); n != 2 {
 		t.Fatalf("starts after goal pause = %d, want 2", n)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
 		t.Fatalf("goal alerts = %d, want 1", n)
 	}
 
@@ -686,7 +686,7 @@ func TestGoalPausedInQuietHoursAlertsAfterQuietHours(t *testing.T) {
 	if gStatus != GoalPaused || pauseAlerted != nil || retryAlerted != nil {
 		t.Fatalf("during quiet hours: status=%s pauseAlerted=%v retryAlerted=%v; want paused, nil, nil", gStatus, pauseAlerted, retryAlerted)
 	}
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
 		t.Fatalf("alerts during quiet hours = %d, want 0", n)
 	}
 
@@ -694,7 +694,7 @@ func TestGoalPausedInQuietHoursAlertsAfterQuietHours(t *testing.T) {
 	f.clock.Add(65 * time.Minute)
 	f.pass()
 	f.pass()
-	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
 		t.Fatalf("alerts after quiet hours = %d, want 1", n)
 	}
 }

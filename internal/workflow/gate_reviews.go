@@ -12,7 +12,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
@@ -30,8 +29,7 @@ import (
 //     gate on it, by when the host may have reported more.
 //   - A failed verdict sends the run back to its build step, and stands on that work: the gate needs a
 //     new verdict on changed work, whatever anyone answers the run meanwhile.
-//   - Runs created before the rule was live, or while the setting was off, are not held to it
-//     (workflow_runs.gate_reviews); the setting (gate_review_settings) turns it off at the next move.
+//   - Runs created before the rule was live are not held to it (workflow_runs.gate_reviews).
 
 // V1GateRule is appended to each gate of a V1 run held to verdicts, so saved workflows get it too.
 const V1GateRule = "Gate verdict: leaving this gate forward (next, skip or done, also when the instructions above let you skip it) needs a passing verdict recorded for this gate on the run's exact work. " +
@@ -46,66 +44,27 @@ const V1GateRule = "Gate verdict: leaving this gate forward (next, skip or done,
 // V1ReviewerContract follows "Only the orchestrator moves the run." in such a run's contract.
 const V1ReviewerContract = "A gate's reviewer also records its own verdict with intelligence workflow review."
 
-// Why a gate was left with no verdict asked for (gate_passes.unchecked).
-const (
-	uncheckedOff       = "the setting for gate verdicts was off"
-	uncheckedOldClient = "the host's client was too old to say what the work was"
-)
+// uncheckedOldClient is why a gate was left with no verdict asked for (gate_passes.unchecked).
+const uncheckedOldClient = "the host's client was too old to say what the work was"
 
 // lateReport is how long an agent may take to end an earlier turn once a step has begun: a checker
 // whose fail sent the run back is still in its own. One from before that was active later than this
 // worked on the step. One active within it did if the work had changed by then (reviewCase.workedAt).
 const lateReport = 2 * time.Minute
 
-// GateReviewsEnforced says whether account's V1 gates need verdicts: so until its owner turns it off.
-func GateReviewsEnforced(ctx context.Context, q interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}, account int64) (bool, error) {
-	on := true
-	err := q.QueryRow(ctx, `SELECT coalesce((SELECT enforced FROM gate_review_settings WHERE account_id = $1), true)`, account).Scan(&on)
-	return on, err
-}
-
-// SetGateReviews turns the rule on or off for account, by its owner, and records the change.
-func (e *Engine) SetGateReviews(ctx context.Context, account int64, by string, on bool) error {
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO gate_review_settings (account_id, updated_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`, account, e.Now()); err != nil {
-			return err
-		}
-		var was bool
-		if err := tx.QueryRow(ctx, `SELECT enforced FROM gate_review_settings WHERE account_id = $1 FOR UPDATE`, account).Scan(&was); err != nil {
-			return err
-		}
-		if was == on {
-			return nil
-		}
-		if _, err := tx.Exec(ctx, `UPDATE gate_review_settings SET enforced = $2, updated_by = $3, updated_at = $4 WHERE account_id = $1`, account, on, by, e.Now()); err != nil {
-			return err
-		}
-		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt: e.Now(), AccountID: audit.AccountID(account), Action: "gate_reviews.update", ObjectType: "gate_reviews", ObjectID: "gate_review_settings",
-			Summary: map[string]any{"before": map[string]any{"enforced": was}, "after": map[string]any{"enforced": on}, "changed_fields": []string{"enforced"}},
-		})
-	})
-}
-
-// holdToGateReviews marks r, just created, as one whose gates need verdicts, unless the setting is off.
+// holdToGateReviews marks r, just created, as one whose gates need verdicts.
 func holdToGateReviews(ctx context.Context, tx pgx.Tx, r run) error {
-	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET gate_reviews = true WHERE id = $1 AND runtime = $2
-		AND coalesce((SELECT enforced FROM gate_review_settings WHERE account_id = $3), true)`, r.ID, RuntimePaseo, r.Account)
+	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET gate_reviews = true WHERE id = $1 AND runtime = $2`, r.ID, RuntimePaseo)
 	return err
 }
 
-// gateReviews says whether r was created under the rule (held), and whether it applies now (on).
-func gateReviews(ctx context.Context, tx pgx.Tx, r run) (held, on bool, err error) {
+// heldToGateReviews says whether r is a V1 run whose gates need verdicts: one created under the rule.
+func heldToGateReviews(ctx context.Context, tx pgx.Tx, r run) (held bool, err error) {
 	if r.Runtime == RuntimeContainer {
-		return false, false, nil
+		return false, nil
 	}
-	if err := tx.QueryRow(ctx, `SELECT gate_reviews FROM workflow_runs WHERE id = $1`, r.ID).Scan(&held); err != nil || !held {
-		return false, false, err
-	}
-	on, err = GateReviewsEnforced(ctx, tx, r.Account)
-	return held, on, err
+	err = tx.QueryRow(ctx, `SELECT gate_reviews FROM workflow_runs WHERE id = $1`, r.ID).Scan(&held)
+	return held, err
 }
 
 // hostAgent is one of a run's agents as its host reports it.
@@ -321,7 +280,7 @@ func (e *Engine) recordWorkers(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind == KindGate {
 		return nil
 	}
-	if held, _, err := gateReviews(ctx, tx, r); err != nil || !held {
+	if held, err := heldToGateReviews(ctx, tx, r); err != nil || !held {
 		return err
 	}
 	if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
@@ -411,17 +370,13 @@ func (e *Engine) requireVerdict(ctx context.Context, tx pgx.Tx, r run, m Move) e
 	if r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind != KindGate {
 		return nil
 	}
-	held, on, err := gateReviews(ctx, tx, r)
-	if err != nil || !held {
+	if held, err := heldToGateReviews(ctx, tx, r); err != nil || !held {
 		return err
 	}
 	pass := func(attestation *int64, unchecked string) error {
 		_, err := tx.Exec(ctx, `INSERT INTO gate_passes (account_id, run_id, step, attestation_id, unchecked, passed_at) VALUES ($1, $2, $3, $4, $5, $6)`,
 			r.Account, r.ID, r.Step, attestation, unchecked, e.Now())
 		return err
-	}
-	if !on {
-		return pass(nil, uncheckedOff)
 	}
 	if m.Work == nil {
 		return pass(nil, uncheckedOldClient) // hosts update themselves: a run must not wait for that
@@ -479,11 +434,11 @@ func (e *Engine) requireVerdict(ctx context.Context, tx pgx.Tx, r run, m Move) e
 
 // reviewV1 records a reviewer's verdict (m) for a gate of V1 run r on the work the CLI read.
 func (e *Engine) reviewV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
-	held, on, err := gateReviews(ctx, tx, r)
+	held, err := heldToGateReviews(ctx, tx, r)
 	if err != nil {
 		return "", err
 	}
-	if !held || !on {
+	if !held {
 		return "Nothing recorded: this run's gates need no recorded verdict. Report your verdict to the orchestrator, which follows the gate's instructions, then end your turn.", nil
 	}
 	step := r.Step
@@ -585,7 +540,7 @@ func (e *Engine) alreadyBack(ctx context.Context, tx pgx.Tx, r run, to int) (str
 	if to != r.Step {
 		return "", false, nil
 	}
-	if held, _, err := gateReviews(ctx, tx, r); err != nil || !held {
+	if held, err := heldToGateReviews(ctx, tx, r); err != nil || !held {
 		return "", false, err
 	}
 	var kind, why string

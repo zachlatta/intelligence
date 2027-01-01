@@ -16,7 +16,7 @@ JSON request; a host key cannot make these decisions. A rejected, unexpired prop
 Reopen to its account owner (`POST /api/workflow-proposals/{id}/reopen` with `{}`). Reopening
 returns the exact snapshot to pending review, refuses the same workflow drift as approval,
 and does not apply a change or start a run. `workflow_proposal_reopens` records every reopening,
-its actor and time, the prior rejection time, and any authorizing reviewer question.
+its actor and time, the time and reason of the prior rejection, and any authorizing reviewer question.
 
 `summary` is rendered as safe Markdown at the top of the review. Explain **what changes and why**,
 including tradeoffs or risks, in up to 2000 bytes. Raw HTML is escaped and unsafe links are dropped.
@@ -217,7 +217,7 @@ runs. A one-time routine whose time has passed by then is refused (409).
 routine` in one of its turns, and a proposal for its own routine that it files from there with `intelligence bot
 propose routine`, is applied at once and is on record as a proposal. Both show the turn's key ([Bots](bots.md): Turn keys),
 since the host's key and an agent's name say only which computer asks. The record has `status` `applied`, `pre_approval` `own_routine`,
-an `approved` row in `workflow_proposal_events` with the bot and turn, and the `bot_routine.*` row in `audit_events`.
+an `approved` `request.decided` row in `audit` with the bot and turn, and the `bot_routine.*` row there.
 The response then has `"status": "applied", "preApproval": "own_routine"`. The owner is not asked, sees it in
 Proposals and can undo it. It takes no grant and no check; `"autoApprove": false` has the owner decide it all the same.
 Everything else waits for the owner unless a token covers it (next): a proposal through MCP (its callers share a token),
@@ -244,7 +244,7 @@ JSON) is applied at once, or refused (403) with nothing filed.
 `modelGroupId` is the group's id or token, `baseRevision` an optional guard, and `members` the whole list in order
 (each `enabled` unless it says false). A proposal is refused for whatever the Model groups editor would refuse,
 when it is filed and again when it is approved, and goes stale when the group's `revision` changes. `plan_update`
-turns agents of a provider on or off (`provider_plan_settings`). That is a setting of the whole server, so only the
+turns agents of a provider on or off (`settings`, scope `provider`). That is a setting of the whole server, so only the
 account that was made first on it can propose or approve one. Turned off, commands that wait for a host and would
 start or resume an agent of that provider fail (`provider <name> is disabled`), also one queued at that moment, which
 is checked again as it would be delivered; hosts pause the schedules they keep for it; and what already runs goes on.
@@ -447,7 +447,7 @@ or a run's sign-off inline in the chat:
   then). So, as with those panels, whoever holds the MCP result could decide the request through
   `embedURL`; agents leave the decision to the owner and never approve a token for themselves. The
   panel opens with every action asked for checked, `launch` and `create` included. Every try is a
-  row of `agent_token_inline_attempts` (`approved`, `denied` or `refused` with why; `bad_password`
+  `request.password_try` row of `audit` (`data.outcome` `approved`, `denied` or `refused` with why; `bad_password`
   and `locked` rows are from before the panel stopped asking for the password).
 - **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
   approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
@@ -495,8 +495,8 @@ or a run's sign-off inline in the chat:
   link's ask is the one `version` names, and, under the run's lock, that the run still waits on that
   very ask (a re-ask, even in the same words, is a new one and refused as changed), on a sign-off
   step; then it answers as the run page does (`signoff_approved` for an approval; a reply never approves, and on a
-  required or V2 sign-off the orchestrator is told so). The decision and its audit row in
-  `signoff_inline_attempts` commit in one transaction. Refusals after panel verification record
+  required or V2 sign-off the orchestrator is told so). The decision and its `request.password_try` row in
+  `audit` commit in one transaction. Refusals after panel verification record
   `bad_password`, `locked` or `refused` with a reason, never a password or reply. Five wrong passwords
   in 15 minutes pause password-based decisions (`workflow.InlinePasswordFailures`). Signed-in
   Bots sessions can still decide. The owner-input runs query lists runs `waiting` or
@@ -514,8 +514,8 @@ or a run's sign-off inline in the chat:
     `/embed/form/signoffs/{id}/choice/{key}` with no text: the server takes the words from the ask,
     under the run's lock. Each button has its own one-time value. The checks are a sign-off's
     (`panelControls`, `usePanelAction`), and the answer goes through the run page's reply: one `reply`
-    event with `via` `bots_chat` and the session, no `signoff_approved`, and a `reply` row in
-    `signoff_inline_attempts`. Requested secrets have the sign-off panel's masked fields.
+    event with `via` `bots_chat` and the session, no `signoff_approved`, and a `reply` try in
+    `audit`. Requested secrets have the sign-off panel's masked fields.
   - *A tap answers only what it was aimed at.* The buttons' place on the screen is read before
     each frame is drawn (`lib/aim.ts`; the chat and the card tell the panel of moves it cannot see), while the panel
     is there and shown. Before an answer that a pointer gave is sent the panel has them look once more. Without
@@ -550,7 +550,7 @@ or a run's sign-off inline in the chat:
   against the account password hash, including a check with surrounding whitespace trimmed.
   External MCP panels refuse any secret or note containing the password entered for the decision.
   Values travel only in the form's body to Intelligence, never in a URL, the redirect, an error,
-  a log, `signoff_inline_attempts`, an event, a tool result or a `postMessage`, and the panel's script
+  a log, `audit`, an event, a tool result or a `postMessage`, and the panel's script
   does not read them. A refused form comes back empty. A run whose pending secrets belong to another
   ask than the link's is not decided here: it gets no `embedURL` and stays on the run page.
 - **Colours.** The card and panels follow the host's `theme` and CSS variables. Where the host names
@@ -671,20 +671,20 @@ ORDER BY kind, surface
 ```
 
 Decisions record `via` and the browser session ID (`bots_chat`, `session_id`) or the MCP
-token ID (`mcp_card`, `mcp_token_id`) in the event caller or audit summary. To count decisions
+token ID (`mcp_card`, `mcp_token_id`) in the run event's `caller`, or `audit`'s `client` or `data`. To count decisions
 in Bots, including Undo and Revoke, run this read-only query.
 
 ```sql
 -- decisions made in Bots chat
-SELECT 'proposal' AS request, kind AS decision, count(*) AS decisions
-FROM workflow_proposal_events
-WHERE caller->>'via' = 'bots_chat'
-GROUP BY kind
+SELECT 'proposal' AS request, coalesce(data->>'decision', split_part(action, '.', 2)) AS decision, count(*) AS decisions
+FROM audit
+WHERE object_kind = 'workflow_proposal' AND action LIKE 'request.%' AND client->>'via' = 'bots_chat'
+GROUP BY 2
 UNION ALL
-SELECT CASE object_type WHEN 'workflow_schedule' THEN 'schedule' ELSE 'agent token' END,
+SELECT CASE object_kind WHEN 'workflow_schedule' THEN 'schedule' ELSE 'agent token' END,
        CASE split_part(action, '.', 2) WHEN 'approve_model' THEN 'approve' ELSE split_part(action, '.', 2) END, count(*)
-FROM audit_events
-WHERE summary->>'via' = 'bots_chat' AND result = 'done' AND object_type IN ('agent_token', 'workflow_schedule')
+FROM audit
+WHERE data->>'via' = 'bots_chat' AND result = 'done' AND object_kind IN ('agent_token', 'workflow_schedule')
 GROUP BY 1, 2
 UNION ALL
 SELECT CASE WHEN kind = 'signoff_approved' OR (SELECT a.to_step IS NULL AND v.definition->'steps'->a.step->>'kind' = 'signoff'
@@ -970,13 +970,55 @@ and, where useful, `.intelligence/gates.yaml`.
   Later releases preserve edits and deletions. Renamed workflows and model variants still
   require the access check.
 
+### Ending V1
+
+`WORKFLOW_HOST_RUNTIME=off` ([Configuration](configuration-and-deploy.md#configuration)) ends V1 for workflow
+runs (`internal/workflow/host_runtime.go`). Unset or `on`, V1 works as ever.
+
+- **No new V1 run.** A start by any way in is refused (400) when its workflow is V1: the pages, the API, an
+  agent's session, an approved proposal, a schedule, an email, a voice memo, a retry of a failed run and a
+  message to a finished one. So is a CI retry (Fixed actions), which needs a host's own login. An email or a
+  voice memo is kept with the reason, and a schedule's slot is recorded as refused.
+- **Nothing that would start one.** A V1 workflow is not saved or proposed any more, an edit or an undo of one
+  included. A run of one is not proposed, and a proposal of one from before is not edited or reopened. A
+  schedule of one is not saved, changed, approved or resumed, and none of these, or a run of it, is proposed.
+  One that is active stays so, each slot refused, until it is paused, deleted or given a V2 workflow.
+- **The way out stays open.** Deleting a V1 workflow, pausing or deleting a schedule of one, and turning down
+  what waits for approval work, and so does proposing to pause or delete.
+- **Instead.** Each refusal says so: use a V2 workflow, or give this one `"runtime": "v2"` and a repository's
+  https URL wherever it names a folder on a host.
+- **Open V1 runs go on to their end.** They leave their host's queue, start again after a failed start, move to
+  another host, and take moves, answers and messages as before.
+- **Bots** whose own turns run on a host are not workflow runs, and the switch leaves them alone.
+
+What still is V1, one line for each workflow: whether its current version is, its active schedules, its open V1
+runs, and its V1 runs of the last 7 days. V1 has ended when no line is left:
+
+```sql
+WITH w AS (
+  SELECT w.id, w.name, w.deleted_at IS NULL AND coalesce(v.definition ->> 'runtime', '') NOT IN ('v2', 'container') AS is_v1
+  FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+), r AS (
+  SELECT workflow_id, count(*) FILTER (WHERE finished_at IS NULL) AS open_runs,
+         count(*) FILTER (WHERE created_at > now() - interval '7 days') AS runs_7_days
+  FROM workflow_runs WHERE runtime = 'paseo' GROUP BY workflow_id
+)
+SELECT w.name, w.is_v1,
+       (SELECT count(*) FROM workflow_schedules s WHERE w.is_v1 AND s.workflow_id = w.id AND s.status = 'active') AS active_schedules,
+       coalesce(r.open_runs, 0) AS open_runs, coalesce(r.runs_7_days, 0) AS runs_7_days
+FROM w LEFT JOIN r ON r.workflow_id = w.id
+WHERE w.is_v1 OR r.open_runs > 0 OR r.runs_7_days > 0
+ORDER BY runs_7_days DESC, w.name
+```
+
 ### V2 workflow runs
 
 A workflow's definition names its runtime: `"runtime"` absent, `"v1"` or `"paseo"` runs on the
 host's Paseo daemon as above (V1, the default, unchanged); `"v2"` (or `"container"`) runs each run
 in its own run container (`workflow_runs.runtime = 'container'`). The editor shows it as the Run in
 a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when the server has
-`WORKFLOW_CONTAINER_RUNTIME=on` (else 400); `internal/workflow/container_runs.go` drives them.
+`WORKFLOW_CONTAINER_RUNTIME=on` (else 400); `internal/workflow/container_runs.go` drives them. A V1
+workflow's start unless it has `WORKFLOW_HOST_RUNTIME=off` (Ending V1, above).
 
 - **Definition.** A fixed project is the repository's URL (`https://github.com/<owner>/<repo>`,
   which the container clones), not a host directory. A mapped project's routes name repositories
@@ -1188,7 +1230,7 @@ or `back`):
   it out), so other runs are placed; only its own `on_success` dependents wait on it. The run page
   shows it as needs your sign-off, under Needs you, with Approve sign-off.
 - **Digest.** Instead of a push per ask, the minute stall worker (`SendSignoffDigests`) sends each
-  account one push listing its parked runs, at most every 2 hours (`signoff_digests`).
+  account one push listing its parked runs, at most every 2 hours (`notices` of kind `signoff_digest`).
   `ReconcileSignoffReviews` decides a review whose checkpoint command finished or expired unheard.
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
   run moved first), its reasons, the changed files classified and the commit it decided on (`sha`:
@@ -1459,17 +1501,13 @@ runner. `internal/workflow/gate_reviews.go` drives it; `internal/cli/gate_work_c
 - **What a gate was left on** is a `gate_passes` row: the verdict (`attestation_id`), or why none was
   asked for (`unchecked`). A run's page lists both under **Gate verdicts**: who gave each verdict, on
   which commit or report, and when the run left the gate on it.
-- **Safe start.** Only runs created by a server that has this rule, while the setting is on, are held
+- **Safe start.** Only runs created by a server that has this rule are held
   to it (`workflow_runs.gate_reviews`, set as the run is created). Runs under way when it goes live, and
   runs an older server creates after a rollback, have it false and go on as before. A host whose client is
   too old to read the work moves its runs on unchecked, and says so in `gate_passes`; hosts update
   within a minute of a deploy. A run that moves to another machine keeps its verdicts, as they are on the
   commit, and gets new ones from the agents there. A repeated `review` or `back` changes nothing, and a
   repeated `next` stops at the next gate.
-- **Turning it off.** **Gate verdicts** on `/settings` (`PUT /api/gate-reviews`, table
-  `gate_review_settings`, on by default) needs no deploy. Off applies from the next move, also to runs
-  under way; runs created while it is off are never held to it. On again holds the runs created while it
-  was on. Only the owner can change it, in a browser, and each change is in `audit_log`.
 
 The review a V1 land asks to run again (Approved changes and holds, below) is a rule of its own and
 is unchanged.
@@ -1880,7 +1918,7 @@ reported provider catalog (`provider_models`) has the orchestrator's provider an
 the provider's models when the plan names none) and, while a matched project is not chosen, the
 project finder's; and its daemon has not refused that provider (`host_provider_refusals`). A host
 that has not reported its catalog yet (a fresh devbox, before its daemon lists its providers) has
-none of them. A provider the deployment disables (`provider_plan_settings`) is not waited for: the
+none of them. A provider the deployment disables (`settings`, scope `provider`) is not waited for: the
 start refuses it and fails the run. An agent on a model group needs a host where the group has an
 eligible model (Model groups, below). Host auto passes such a host over; a run on a named one waits
 there with a queue reason that names the host and the missing provider (or says the host has not
@@ -1915,7 +1953,7 @@ queue for a run on host auto or one nobody named a host for, `replace` after a l
 **Burst devboxes and logins.** A burst devbox (`hosts.ephemeral`) has no PDW login, vault agent or
 other login of the account's; at most it reads PDW through this server (Subscription broker, PDW
 access), which placement does not count on. So the system puts a run on one only when its workflow is listed in
-`devbox_allowed_work` for the GitHub repository of every directory it works in, matched by the origin
+`settings` (scope `devbox_work`) for the GitHub repository of every directory it works in, matched by the origin
 the account's hosts report. A scheduled run never qualifies, nor does one that retries or continues a
 scheduled run, or one whose project is not chosen yet; whatever is not listed waits for its own
 host. The first entry is Factory Task on Intelligence's own repository. The owner changes the list
@@ -2009,7 +2047,7 @@ in the same repository on the same host at the same time wait on one `read_git_f
 sent at most `workflow.OutlineReadsPerHost` (2) at once, and each waits up to 30 seconds, the
 read's own limit on the host. A dependency that fails, is
 canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
-run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`), and, for a
+run `dependency_blocked`, with a push and a phone alert (`notices` of kind `run.blocked`), and, for a
 bot-owned run, a message to its bot (Bots: Agent sessions); its
 page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages
 show the dependency graph.
@@ -2369,7 +2407,7 @@ in its inline card using a signed-in Bots session or the account password in an 
     a person piping it into another command, not for agents).
 
   `<name>` is the name asked for (any case) or the secret's id. Each fetch adds a
-  `workflow_run_secret_fetches` row and a `secret_fetched` event (host, which secret, when).
+  `run.secret_fetched` row to `audit` and a `secret_fetched` event (host, which secret, when).
 - **Secret files in a V2 run container.** A checkpoint takes the checkout's untracked files (Run
   containers (V2), Checkpoints), the work volume (HOME included) outlives the container, and the
   io directory is the host's. So in a container (one with an agent socket) `get --to-file` takes
@@ -2577,7 +2615,7 @@ run, and never cancels another's or Zach's own runs:
 those stay with Zach in Intelligence (a token or bot session with `launch` may cancel only live
 runs it started or its bot owns, with a reason). Every proposal edit records a new revision in `workflow_proposal_revisions` and
 resets any prior approval; every proposal action records which token or session acted, on Zach's
-behalf, in `workflow_proposal_events` and `agent_approval_token_uses`.
+behalf, in `audit` (`request.*` and `grant.use`).
 
 **Who filed a proposal.** An agent token or bot session approves a proposal only when the server's own record says
 who filed it, who edited it and who approves it, and that they are not the same (`internal/workflow/proposal_filer.go`).
@@ -2619,7 +2657,7 @@ or `codex-session:<thread id>`, at most 200 characters. The CLI takes it from `P
 `CLAUDE_CODE_SESSION_ID`, else `CODEX_THREAD_ID` (with both of the last two set, one runs inside the other and
 nothing says which, so Claude Code's is taken), when it uses a token and when it asks for one. The server names a
 bot's session itself, by bot and turn; a caller cannot call itself a bot. A use with no name or a malformed one is
-refused (400) before it does anything, and recorded as refused in `agent_approval_token_uses` and so in `audit_log`.
+refused (400) before it does anything, and recorded as refused in `audit` (`grant.use`) and so in `audit_log`.
 Reading a token's status and revoking it need no name. A name is the caller's own word: it is kept for the record and
 never allows anything. **Agent tokens** and the audit log say it in words; uses from before this rule read "Not
 recorded". CLIs from before it send no session and Go's own `User-Agent` (`Go-http-client/`); until 2027-01-02 00:00
@@ -2663,7 +2701,7 @@ an agent does in work under way is no such change: *Not proposals*, below.
 - *`autoApprove`.* Left out, the proposal is applied when covered and waits otherwise, with why in
   `autoApprovalNote`. `true` claims the approval: without a grant that covers it the request is refused and nothing is
   filed (401 for an expired or revoked token or no live session, 403 out of scope), and the refusal is in
-  `agent_approval_token_uses` when the token is known: for a bot whose session has ended, that session's. `false` has Zach review it all the same.
+  `audit` (`grant.use`) when the token is known: for a bot whose session has ended, that session's. `false` has Zach review it all the same.
 - *With a reviewer bot.* A covered run is applied and assigned to no reviewer. One that is not covered goes to a reviewer
   bot first when one may approve it (Needs you), never to the bot whose turn filed it. A run filed with `ownerNeed`, or that
   replaces one Zach was to decide, is not pre-approved, and a turn woken to decide a request pre-approves nothing of its own.
@@ -2680,8 +2718,8 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `bot_routine_create`, `bot_routine_update` or `bot_routine_delete`, and can be undone. The few from before those operations are a
   `bot_update` with the `routine` in `before_state` and `after_state`, and have no Undo (409).
 - *Not proposals.* What a token does in work under way changes no workflow, bot or routine, and is in
-  `agent_approval_token_uses` only: replies and more input to a run, sign-off decisions, cancels, decisions on others'
-  proposals (also in `workflow_proposal_events`), messages, threads and goals of a bot, canceling or retrying its turn, running a
+  `audit` as a `grant.use` only: replies and more input to a run, sign-off decisions, cancels, decisions on others'
+  proposals (also a `request.*` row), messages, threads and goals of a bot, canceling or retrying its turn, running a
   routine or testing its gate now, and having it reflect. What a bot changes of its files in its turn uses no
   token either, and is in `bot_file_revisions`.
 
@@ -2734,7 +2772,7 @@ role, status, notify policy, quiet hours), `PUT`/`DELETE /api/bots/{id}/files`, 
 (whereas a token with only `create` is refused, 403, on primary bots). With `bot_delete`, a token may call `DELETE /api/bots/{id}` to archive a bot; with
 `bot_unarchive`, `POST /api/bots/{id}/unarchive` to bring one back, which `bot_delete` does not give. A bot's own
 agent session refuses `create`, `bot_edit`, `bot_delete` and `bot_unarchive`. Every allowed and refused bot call is
-audited in `agent_approval_token_uses` with `bot_id` and `action` (`bot_update`, `bot_delete`, `bot_unarchive`,
+audited in `audit` (`grant.use`) with `bot_id` and `permission` (`bot_update`, `bot_delete`, `bot_unarchive`,
 `bot_file_put`, `bot_file_delete`, `bot_routine_update`, `bot_routine_delete`, `bot_host_turns`, which has no `bot_id`, etc.).
 
 **Settings (`bot_routine_edit`, `model_group_edit`, `plan_edit`).** Narrow grants for an agent that only looks after
@@ -2751,7 +2789,7 @@ With scope `all` each covers every bot, group or provider, and `model_group_edit
 `intelligence agent-token request --bot scout --actions bot_routine_edit` (or `--model-group`, `--provider`); the
 owner decides, and it ends and is revoked, as any token. `propose` files a change with it (Proposed workflow
 mutations, Approved in advance); `bot_routine_edit` also works on the routine routes of its bot (`/api/bots/{id}/routines`).
-Every use and refusal is a row of `agent_approval_token_uses` with the action and the proposal. A bot's own session
+Every use and refusal is a `grant.use` row of `audit` with the permission and the proposal. A bot's own session
 takes none of them.
 
 **A bot's own.** A bot asks from one of its turns for an agent session: a token of this kind that
@@ -2900,13 +2938,13 @@ The audit trail is SQL: `agent_approval_token_status` (who asked, what Zach gran
 stands: `pending`, `request_expired`, `denied`, `approved` until claimed, `active`, `expired` or
 `revoked`, with `requested_workflow_ids`, `workflow_ids`, `requested_launch_repos` and
 `launch_repos`), `agent_approval_token_workflows` (each workflow a token names, with its name,
-whether deleted, asked for, granted and `launchable`), `agent_approval_token_uses` (each use:
+whether deleted, asked for, granted and `launchable`), `audit` where `action = 'grant.use'` (each use, by `permission`:
 approve, deny, reply, input, launch or create, allowed or refused and why, with the run, the
-workflow, who used it (`agent_id`; Who used it, above) and a launch's idempotency key; never the token or claim
-secret), `workflow_run_events.agent_token_id` with `actor_agent_id`, `workflow_runs.agent_token_id`
+workflow, who used it (`agent_id`; Who used it, above) and the SHA-256 of a launch's idempotency key; never the token or
+claim secret, or what a refused request said), `workflow_run_events.agent_token_id` with `actor_agent_id`, `workflow_runs.agent_token_id`
 and `workflows.created_by_agent_token_id`. For example:
-`SELECT u.at, u.action, u.allowed, u.refusal, u.run_id, t.scope, t.scope_value FROM
-agent_approval_token_uses u JOIN agent_approval_token_status t ON t.id = u.token_id ORDER BY u.at DESC`.
+`SELECT u.at, u.permission, u.result, u.data->>'refusal' AS refusal, u.run_id, t.scope, t.scope_value FROM
+audit u JOIN agent_approval_token_status t ON t.id = u.grant_id WHERE u.action = 'grant.use' ORDER BY u.at DESC`.
 
 #### Backfill task summaries after deployment
 
@@ -3423,7 +3461,8 @@ The command answers with the run at once. The run's end wakes the bot with what 
   after the grant. If nothing shows what came of it the outcome is `unknown`, the run fails and nothing is sent
   again. A retry is followed for 6 hours.
 - **Off.** `WORKFLOW_FIXED_ACTIONS=off` ([Configuration](configuration-and-deploy.md#configuration)) starts none and lets none act that has not yet. What
-  was sent is followed to its end, every record stays, and ordinary launches go on.
+  was sent is followed to its end, every record stays, and ordinary launches go on. With V1 off (Ending V1)
+  none starts either, and those that have started go on to their end.
 - **Its run** takes no moves, input, follow-ups or retries (409), and saving its workflow does not start it
   again. Canceling it before the grant ends it with nothing sent, and frees its claim and the request. After the grant a
   cancel is refused (409), as it could not take back what was sent: the run keeps its claim, ends by itself within
@@ -3920,7 +3959,7 @@ shows them on `/queue/releases`: it runs no tests, pushes nothing, writes no `re
   empty until the owner fills them, and only the owner changes them or the mode. A bot
   acts from its turn, with its agent session, which must allow `input` and cover the run or the
   repository: `intelligence bot queue remove|undo|first --run <id>` and `stop|start --repo <repo>`. Each
-  use, a refused one too, is in `agent_approval_token_uses` with the turn. There are no hours at
+  use, a refused one too, is in `audit` (`grant.use`) with the turn. There are no hours at
   which the queue does not run.
 
 SQL: `repo_merge_queue` (each change now: its train and place, or why it stays out),
@@ -4389,7 +4428,7 @@ ends it. Runs already parked on a model-only ask, V1 or V2, resume the same way 
 resolved (`ask_resolved`). An ask only the owner may answer (blocked by money, destructive, security or
 credential, or with a secret still asked for), or one that carries such an ask, keeps waiting for the
 answer whatever the quota. If a host stays blocked on model quota for 30 minutes, Intelligence opens
-at most one host-level alert (`model_quota_alerts`, deduplicated per account and host) and sends one
+at most one host-level alert (`notices` of kind `model_quota`, one open per account and host by `incident_key`) and sends one
 phone notification listing the waiting runs and why each member of their groups could not be used at
 the last check (up to six), through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for
 `PDW_INTELLIGENCE_ACCOUNT`'s hosts).

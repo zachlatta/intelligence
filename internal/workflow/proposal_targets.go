@@ -241,10 +241,8 @@ func settleOwnRoutineTx(ctx context.Context, tx pgx.Tx, id string, p OwnRoutineC
 		id, p.After, p.At, by, p.AgentID, targetObjectID(p.Operation, p.After)); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, actor_agent_id, bot_id, bot_turn_id, revision, reason, on_behalf_of, at, caller)
-		VALUES ($1, $2, 'approved', $3, $4, $5, $6, 1, 'Approved in advance: a bot may change its own routines', true, $7, $8)`,
-		id, p.Account, by, p.AgentID, nullableUUID(p.BotID), nullableUUID(p.TurnID), p.At, audit.Caller(ctx))
-	return err
+	return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: p.At, Account: p.Account, ID: id, Kind: "approved", Actor: by, Revision: 1,
+		OnBehalfOf: true, AgentID: p.AgentID, BotID: uuidOnly(p.BotID), TurnID: uuidOnly(p.TurnID)})
 }
 
 // postsToMainChanges reports whether a proposal of op would choose what reaches a bot's main chat. The owner does,

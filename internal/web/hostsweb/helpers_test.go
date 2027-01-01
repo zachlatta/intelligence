@@ -140,7 +140,7 @@ func allowOnBoxes(t *testing.T, d dbtest.DB, wf, host, dir string) {
 	webtest.Exec(t, d, `UPDATE hosts SET projects = coalesce((SELECT jsonb_agg(p) FROM jsonb_array_elements(projects) p WHERE p->>'directory' <> $2), '[]')
 		|| jsonb_build_array(jsonb_build_object('directory', $2::text, 'name', 'app', 'kind', 'git', 'originUrl', 'https://github.com/acme/app'))
 		WHERE name = $1`, host, dir)
-	webtest.Exec(t, d, `INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) SELECT account_id, id, 'acme/app' FROM workflows WHERE id = $1
+	webtest.Exec(t, d, `INSERT INTO settings (account_id, scope, key, value) SELECT account_id, 'devbox_work', id || '/acme/app', jsonb_build_object('workflow_id', id, 'repository', 'acme/app') FROM workflows WHERE id = $1
 		ON CONFLICT DO NOTHING`, wf)
 }
 

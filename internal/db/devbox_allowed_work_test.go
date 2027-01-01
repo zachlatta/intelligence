@@ -47,7 +47,7 @@ func TestDevboxAllowedWorkMigrationListsOnlyFactoryTask(t *testing.T) {
 	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
-	if got := id(`SELECT string_agg(workflow_id::text || ' ' || repository, ',') FROM devbox_allowed_work`); got != factory+" zachlatta/intelligence" {
+	if got := id(`SELECT string_agg(key, ',') FROM settings WHERE scope = 'devbox_work'`); got != factory+"/zachlatta/intelligence" {
 		t.Errorf("listed %q, want only Factory Task on Intelligence", got)
 	}
 	must(`DELETE FROM workflow_schedules`)
@@ -82,27 +82,5 @@ func TestGithubRepositoryReadsOnlyGithubOrigins(t *testing.T) {
 		if err := d.Owner.QueryRow(ctx, "SELECT github_repository($1)", origin).Scan(&got); err != nil || got != want {
 			t.Errorf("github_repository(%q) = %q, %v; want %q", origin, got, err, want)
 		}
-	}
-}
-
-// Each account reads only its own list.
-func TestDevboxAllowedWorkIsPerAccount(t *testing.T) {
-	t.Parallel()
-	d := dbtest.New(t)
-	_, ann, bob := twoAccounts(t, d)
-	if _, err := d.Owner.Exec(ctx, `WITH w AS (INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'Listed', 1, now(), now()) RETURNING id)
-		INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) SELECT 1, id, 'acme/listed' FROM w`); err != nil {
-		t.Fatal(err)
-	}
-	const count = "SELECT count(*) FROM devbox_allowed_work WHERE repository = 'acme/listed'"
-	var a, b int
-	if err := ann.QueryRow(ctx, count).Scan(&a); err != nil {
-		t.Fatal(err)
-	}
-	if err := bob.QueryRow(ctx, count).Scan(&b); err != nil {
-		t.Fatal(err)
-	}
-	if a != 1 || b != 0 {
-		t.Fatalf("ann reads %d and bob %d, want 1 and 0", a, b)
 	}
 }

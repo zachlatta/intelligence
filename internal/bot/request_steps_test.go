@@ -40,8 +40,8 @@ func (f *stepsFixture) titled(run, title string) {
 
 func (f *stepsFixture) launches(turn, run string) {
 	f.t.Helper()
-	f.exec(`INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-		SELECT id, $1, $2, $3, 'launch', 'agent-x', $4, true, $5 FROM agent_approval_tokens LIMIT 1`, f.ann, run, f.workflow, f.clock.Now(), turn)
+	f.exec(`INSERT INTO audit (grant_id, account_id, run_id, action, permission, agent_id, at, actor_kind, turn_id)
+		SELECT id, $1, $2, 'grant.use', 'launch', 'agent-x', $3, 'bot_turn', $4 FROM agent_approval_tokens LIMIT 1`, f.ann, run, f.clock.Now(), turn)
 }
 
 func (f *stepsFixture) lands(run string) {
@@ -101,7 +101,7 @@ func (f *stepsFixture) wantLines(when string, want ...string) {
 
 func (f *stepsFixture) pushes() int {
 	f.t.Helper()
-	return f.count(`SELECT count(*) FROM notification_events WHERE title LIKE '%of what you asked for failed%'`)
+	return f.count(`SELECT count(*) FROM notices WHERE title LIKE '%of what you asked for failed%'`)
 }
 
 // hearer is the turn that was told of run's end.
@@ -137,7 +137,7 @@ func TestAPartThatGoesLiveIsOneQuietLineInTheChat(t *testing.T) {
 		if n := f.unread(f.b.ID); n != unread {
 			t.Errorf("%d unread, %d before", n, unread)
 		}
-		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind <> 'bot_reply'`); n != 0 {
+		if n := f.count(`SELECT count(*) FROM notices WHERE kind <> 'bot_reply'`); n != 0 {
 			t.Errorf("%d notices", n)
 		}
 		// the bot that owns the run is woken for its end as before, by one turn; the line starts none
@@ -382,7 +382,7 @@ func TestStepsShareALineWhileNothingCameAfterIt(t *testing.T) {
 			f.settled()
 			f.wantLines("the second", c.want...)
 			edits := 2 - len(c.want)
-			if n := f.count(`SELECT count(*) FROM audit_events WHERE object_type = 'bot_message' AND action = 'bot_message.edit'`); n != edits {
+			if n := f.count(`SELECT count(*) FROM audit WHERE object_kind = 'bot_message' AND action = 'bot_message.edit'`); n != edits {
 				t.Errorf("%d edits for open pages, want %d", n, edits)
 			}
 		})
@@ -513,7 +513,7 @@ func TestAFailedPartIsAPushOnceNobodyWorksOnIt(t *testing.T) {
 		if n := f.pushes(); n != 1 {
 			t.Fatalf("%d pushes", n)
 		}
-		body := f.str(`SELECT body FROM notification_events WHERE title LIKE '%of what you asked for failed%'`)
+		body := f.str(`SELECT body FROM notices WHERE title LIKE '%of what you asked for failed%'`)
 		has(t, "the notice", body, "Failed: “Two”. 1 of 3 parts done, 1 still open, 1 failed. Nobody is working on it again.")
 		hasNot(t, "the notice", body, "One", "secret")
 		f.goesLive(runs[2])
@@ -643,7 +643,7 @@ func TestTheLastPartThatFailedIsOneNotice(t *testing.T) {
 				f.clock.Add(5 * time.Minute)
 				f.pass()
 			}
-			if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert'`); n != 1 {
+			if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_alert'`); n != 1 {
 				t.Errorf("%d parts, paused %v: %d notices", len(titles), paused, n)
 			}
 			if n := len(f.lines()); n != 1 {

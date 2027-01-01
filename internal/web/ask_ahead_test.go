@@ -72,7 +72,7 @@ func TestAskAheadReachesZachAtOnceAndTheRunKeepsGoing(t *testing.T) {
 	if n := countRows(t, d, `SELECT count(*) FROM commands WHERE kind = 'park_agents'`); n != 0 {
 		t.Fatalf("ask ahead parked the run's agents (%d park commands)", n)
 	}
-	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 1 {
+	if n := countRows(t, d, `SELECT count(*) FROM notices WHERE kind = 'workflow_ask' AND conversation = $1`, "workflow-"+run); n != 1 {
 		t.Fatalf("ask ahead notifications = %d, want 1", n)
 	}
 	page := call(t, h, http.MethodGet, "/workflow-runs/"+run, "", nil)
@@ -163,7 +163,7 @@ func TestAskAheadUnansweredWaitsAtItsStep(t *testing.T) {
 		t.Fatalf("park commands = %d, want 1", n)
 	}
 	// Zach was told when it was asked: the same ask, now that the run waits on it, does not alert him again.
-	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 1 {
+	if n := countRows(t, d, `SELECT count(*) FROM notices WHERE kind = 'workflow_ask' AND conversation = $1`, "workflow-"+run); n != 1 {
 		t.Fatalf("ask notifications = %d, want 1", n)
 	}
 	// That one notice is linked to the run's card, for this ask, and stands until he answers.
@@ -172,8 +172,8 @@ func TestAskAheadUnansweredWaitsAtItsStep(t *testing.T) {
 		if err := webpush.CloseCards(t.Context(), d.Owner, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE card_closed_at IS NULL), count(*) FILTER (WHERE card_closed_at IS NOT NULL)
-			FROM notification_events WHERE card_kind = 'run' AND card_id = $1 AND card_revision = ask_event_id`, run).Scan(&open, &shut); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE cleared_at IS NULL), count(*) FILTER (WHERE cleared_at IS NOT NULL)
+			FROM notices WHERE card_kind = 'run' AND card_id = $1 AND card_revision = (data->>'ask')::bigint`, run).Scan(&open, &shut); err != nil {
 			t.Fatal(err)
 		}
 		return open, shut
@@ -273,7 +273,7 @@ func TestAskAheadSurvivesAnAutomaticSignoff(t *testing.T) {
 		t.Fatalf("after the automatic sign-off the run is %s at step %d, note %q; want waiting at step 2 with the ask", status, step, note(run))
 	}
 	// An automatic sign-off (signoff_auto) closes no notice, so the first still stands and the owner is not told again.
-	if n := countRows(t, g.d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 1 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM notices WHERE kind = 'workflow_ask' AND conversation = $1`, "workflow-"+run); n != 1 {
 		t.Fatalf("ask notifications after the automatic sign-off = %d, want 1", n)
 	}
 	if msg := g.lastMessage(run); !strings.Contains(msg, "End your turn") || !strings.Contains(msg, "approved automatically") {
@@ -323,12 +323,12 @@ func TestAskAheadAlertsAgainAfterAnApproval(t *testing.T) {
 	if r := readRun(t, h, run); r["status"] != workflow.Waiting || r["step"] != float64(2) {
 		t.Fatalf("at the unanswered step: %v", r)
 	}
-	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 2 {
+	if n := countRows(t, d, `SELECT count(*) FROM notices WHERE kind = 'workflow_ask' AND conversation = $1`, "workflow-"+run); n != 2 {
 		t.Fatalf("ask notifications after the approval = %d, want 2", n)
 	}
 	// The new notice is the one that stands for the ask now.
-	if n := countRows(t, d, `SELECT count(*) FROM notification_events n WHERE n.ask_event_id IS NOT NULL AND n.conversation_id = $1
-		AND n.id = (SELECT max(id) FROM notification_events WHERE conversation_id = $1)`, "workflow-"+run); n != 1 {
+	if n := countRows(t, d, `SELECT count(*) FROM notices n WHERE n.dedupe_key = 'ask:' || (n.data->>'ask') AND n.conversation = $1
+		AND n.id = (SELECT max(id) FROM notices WHERE conversation = $1)`, "workflow-"+run); n != 1 {
 		t.Fatalf("the new notice is not linked to the ask")
 	}
 }

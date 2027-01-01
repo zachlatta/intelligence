@@ -75,16 +75,16 @@ func (e *Engine) useQueueSession(ctx context.Context, tx pgx.Tx, a QueueActor, r
 		return ErrAgentTokenInvalid
 	}
 	if !cur.HasAction(AgentTokenInput) {
-		return forbidden("this agent session does not allow input, which the merge queue needs (it allows %s)", strings.Join(cur.Actions, ", "))
+		return forbidden("this agent session does not allow input, which the merge queue needs (it allows %s)", cur.allows())
 	}
 	var covers bool
-	var run, wf any
+	var wfID string
 	if runID != "" {
-		var wfID, dir, url string
+		var dir, url string
 		if err := tx.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, '') FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, a.Account).Scan(&wfID, &dir, &url); err != nil {
 			return err
 		}
-		covers, run, wf = agentTokenScopeMatches(cur, runID, wfID, dir, url), runID, wfID
+		covers = agentTokenScopeMatches(cur, runID, wfID, dir, url)
 	} else {
 		// The whole queue: a session for one run or for another repository does not reach it.
 		covers = cur.Scope == AgentTokenScopeAll || cur.Scope == AgentTokenScopeWorkflow || cur.Scope == AgentTokenScopeWorkflows
@@ -96,12 +96,7 @@ func (e *Engine) useQueueSession(ctx context.Context, tx pgx.Tx, a QueueActor, r
 	if !covers {
 		return forbidden("this is outside the agent session's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, run, wf, AgentTokenInput, a.name(), e.Now(), botTurnOf(ctx))
-	return err
+	return usedTokenTx(ctx, tx, audit.GrantUse{At: e.Now(), Account: cur.Account, TokenID: cur.ID, Permission: AgentTokenInput, AgentID: a.name(), RunID: runID, WorkflowID: wfID})
 }
 
 // queueRefusal records that a's bot was refused with err, if it was, and returns err.
@@ -110,14 +105,7 @@ func (e *Engine) queueRefusal(ctx context.Context, a QueueActor, runID string, e
 	if err == nil || a.BotID == "" || !errors.As(err, &no) && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	var run, wf any
-	if uuidRe.MatchString(runID) {
-		var wfID string
-		if e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, a.Account).Scan(&wfID) == nil {
-			run, wf = runID, wfID
-		}
-	}
-	return e.recordAgentTokenRefusal(ctx, a.session, AgentTokenInput, a.name(), run, wf, "", err, "no such change or repository in a merge queue")
+	return e.recordAgentTokenRefusal(ctx, a.session, e.useOnRun(ctx, a.Account, AgentTokenInput, a.name(), runID), err, "no such change or repository in a merge queue")
 }
 
 var (
@@ -140,8 +128,17 @@ func queueWhy(s string) (string, error) {
 	return s, nil
 }
 
-// changeQueue makes a change to k's queue in one transaction with its record, then a pass over the line.
-func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, action, event, runID, text string, change func(tx pgx.Tx, s queueSettings) error) error {
+// withoutWhy is text, which says what the owner settled and why, without the why, for audit: those are their words.
+func withoutWhy(text, why string) audit.Words {
+	if why == "" {
+		return audit.Words(text)
+	}
+	return audit.Words(strings.ReplaceAll(text, why, "…"))
+}
+
+// changeQueue makes a change to k's queue in one transaction with its record, then a pass over the line. text, with any
+// reason someone gave, is in the queue's own event; resolution is what audit says of how something was settled.
+func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, action, event, runID, text string, resolution audit.Words, change func(tx pgx.Tx, s queueSettings) error) error {
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := k.lock(ctx, tx); err != nil {
 			return err
@@ -160,8 +157,8 @@ func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, act
 			return err
 		}
 		summary := map[string]any{"by": a.name()}
-		if action == "merge_queue.resolve_lease" || action == "merge_queue.resolve_stuck" {
-			summary["resolution"] = text
+		if resolution != "" {
+			summary["resolution"] = string(resolution)
 		}
 		if a.BotID != "" {
 			summary["bot_id"] = a.BotID
@@ -196,7 +193,7 @@ func (e *Engine) stopQueue(ctx context.Context, a QueueActor, repo string, stop 
 	if stop {
 		event, action = "stopped", "merge_queue.stop"
 	}
-	return e.changeQueue(ctx, queueRepo{a.Account, repo}, a, action, event, "", why, func(tx pgx.Tx, s queueSettings) error {
+	return e.changeQueue(ctx, queueRepo{a.Account, repo}, a, action, event, "", why, "", func(tx pgx.Tx, s queueSettings) error {
 		if a.BotID != "" && !slices.Contains(s.stopBots, a.BotID) {
 			return forbidden("the owner has not named %s among the bots that may stop this queue", a.slug)
 		}
@@ -253,7 +250,7 @@ func (e *Engine) removeFromQueue(ctx context.Context, a QueueActor, runID string
 	if back {
 		event, action = "put_back", "merge_queue.put_back"
 	}
-	return e.changeQueue(ctx, k, a, action, event, runID, why, func(tx pgx.Tx, _ queueSettings) error {
+	return e.changeQueue(ctx, k, a, action, event, runID, why, "", func(tx pgx.Tx, _ queueSettings) error {
 		if back {
 			_, err := tx.Exec(ctx, `UPDATE repo_queue_items SET removed_at = NULL, removed_by = '', removed_why = '' WHERE run_id = $1`, runID)
 			return err
@@ -273,7 +270,7 @@ func (e *Engine) putFirst(ctx context.Context, a QueueActor, runID string) error
 	if err != nil {
 		return err
 	}
-	return e.changeQueue(ctx, k, a, "merge_queue.put_first", "put_first", runID, "", func(tx pgx.Tx, s queueSettings) error {
+	return e.changeQueue(ctx, k, a, "merge_queue.put_first", "put_first", runID, "", "", func(tx pgx.Tx, s queueSettings) error {
 		if a.BotID != "" && !slices.Contains(s.reorderBots, a.BotID) {
 			return forbidden("the owner has not named %s among the bots that may put a change first", a.slug)
 		}
@@ -336,7 +333,7 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 	c.Password, c.LandBinding = "", "" // what is kept of a change never has them
 	said, _ := json.Marshal(c)
 	k := queueRepo{a.Account, c.Repo}
-	return e.changeQueue(ctx, queueRepo{a.Account, c.Repo}, a, "merge_queue.settings", "settings", "", string(said), func(tx pgx.Tx, _ queueSettings) error {
+	return e.changeQueue(ctx, queueRepo{a.Account, c.Repo}, a, "merge_queue.settings", "settings", "", string(said), "", func(tx pgx.Tx, _ queueSettings) error {
 		land, landRules, setRules, err := e.nextConfirmation(ctx, tx, k, a, c, binding)
 		if err != nil {
 			return err

@@ -64,6 +64,8 @@ type RunContainers interface {
 	Verify(ctx context.Context, runID, cmdID, sha, base string) (runner.VerifyResult, error)
 	// Paseo is the run's own Paseo daemon, over the socket its container serves.
 	Paseo(ctx context.Context, runID string) (*paseo.Client, error)
+	// RunWorkDir is the host directory mounted at runner.WorkDir in the run's container.
+	RunWorkDir(runID string) (string, error)
 }
 
 // TrainContainers is the optional interface a host with its runner on (runner.Manager) implements
@@ -573,6 +575,12 @@ func splitRunContainer(kind string, args json.RawMessage) (string, json.RawMessa
 	return run, rest, err
 }
 
+// RunContainerOf is the run whose container an agent command of kind with args runs in, "" for none.
+func RunContainerOf(kind string, args json.RawMessage) (string, error) {
+	run, _, err := splitRunContainer(kind, args)
+	return run, err
+}
+
 // WithRunContainer adds runContainer to an agent command's args, so its host runs it in run's
 // container.
 func WithRunContainer(args json.RawMessage, run string) (json.RawMessage, error) {
@@ -600,6 +608,13 @@ func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run st
 	if key == "" {
 		key = cmd.ID
 	}
+	create := func(a CreateAgentArgs, agentKey, freshKey string) (CommandResult, error) {
+		if err := w.materializeInRun(run, a.Cwd, a.Attachments); err != nil {
+			return CommandResult{}, err
+		}
+		a.Attachments = nil // there already: createAgent writes to a directory of the host
+		return createAgent(ctx, c, nil, nil, a, key, agentKey, freshKey)
+	}
 	switch a := parsed.(type) {
 	case CreateWorkspaceArgs:
 		ws, err := c.CreateWorkspace(ctx, paseo.CreateWorkspace{Cwd: a.Cwd, Title: a.Title, IdempotencyKey: key})
@@ -611,14 +626,14 @@ func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run st
 		if ag.Cwd == "" {
 			ag.Cwd = a.Cwd
 		}
-		res, err := createAgent(ctx, c, nil, nil, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+		res, err := create(ag, key+":agent", key+":agent:retry:"+cmd.ID)
 		res.WorkspaceID = ws.ID
 		if err != nil {
 			err = fmt.Errorf("made workspace %s, but its agent: %w", ws.ID, err)
 		}
 		return res, err
 	case CreateAgentArgs:
-		return createAgent(ctx, c, nil, nil, a, key, key, key+":retry:"+cmd.ID)
+		return create(a, key, key+":retry:"+cmd.ID)
 	case WorkspaceArgs:
 		if cmd.Kind == ArchiveWorkspaceKind {
 			return CommandResult{WorkspaceID: a.WorkspaceID}, c.ArchiveWorkspace(ctx, a.WorkspaceID)
@@ -666,6 +681,18 @@ func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run st
 				return r, err
 			}
 			defer unlock()
+			if len(a.Attachments) > 0 {
+				ag, err := c.InspectAgent(ctx, a.AgentID)
+				if err != nil {
+					return r, err
+				}
+				if ag == nil {
+					return r, fmt.Errorf("Agent not found: %s", a.AgentID)
+				}
+				if err := w.materializeInRun(run, ag.Cwd, a.Attachments); err != nil {
+					return r, err
+				}
+			}
 			behavior := paseo.Steer
 			if a.Behavior == Interrupt {
 				behavior = paseo.Interrupt

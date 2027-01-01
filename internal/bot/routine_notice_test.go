@@ -51,7 +51,7 @@ func TestGateNoticeDisposition(t *testing.T) {
 				if n := f.count(`SELECT count(*) FROM bot_routine_firings WHERE routine_id=$1 AND notice_state=$2 AND notice_recorded_at IS NOT NULL`, r.ID, state); n != 1 {
 					t.Errorf("got %d %s records", n, state)
 				}
-				if n := f.count("SELECT count(*) FROM notification_events"); n != events {
+				if n := f.count("SELECT count(*) FROM notices"); n != events {
 					t.Fatalf("%d events, want %d", n, events)
 				}
 			}
@@ -66,7 +66,7 @@ func TestGateNoticeDisposition(t *testing.T) {
 			f.pass()
 			if want == "deferred" {
 				check("sent", 1)
-				if f.count("SELECT count(*) FROM bot_routine_firings f JOIN notification_events e ON e.id=f.notice_event_id WHERE f.notice_sent_at>f.notice_recorded_at") != 1 {
+				if f.count("SELECT count(*) FROM bot_routine_firings f JOIN notices e ON e.id=f.notice_event_id WHERE f.notice_sent_at>f.notice_recorded_at") != 1 {
 					t.Fatal("missing delivery receipt")
 				}
 			} else {
@@ -107,7 +107,7 @@ func TestUnmarkedPauseAfterUpgrade(t *testing.T) {
 	f.pass()
 	f.pass()
 	if f.count("SELECT count(*) FROM bot_routine_firings WHERE notice_state='suppressed' AND notice_kind='pause' AND notice_event_id IS NULL") != 1 ||
-		f.count("SELECT count(*) FROM notification_events") != 0 {
+		f.count("SELECT count(*) FROM notices") != 0 {
 		t.Fatal("old pause was announced or unrecorded")
 	}
 }
@@ -122,7 +122,7 @@ func TestGateNoticeExpiredJobsShareReceipt(t *testing.T) {
 	f.pass()
 	f.failFor(11 * time.Minute)
 	f.alerts(1, "after two missed slots")
-	if f.count(`SELECT count(*) FROM bot_routine_firings f JOIN notification_events e ON e.id=f.notice_event_id
+	if f.count(`SELECT count(*) FROM bot_routine_firings f JOIN notices e ON e.id=f.notice_event_id
 		WHERE f.status='expired' AND f.notice_kind='expiry'`) != 2 {
 		t.Fatal("expired slots missing their shared event")
 	}

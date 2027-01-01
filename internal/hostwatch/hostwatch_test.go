@@ -6,10 +6,15 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -146,7 +151,7 @@ func TestSilentHostWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 		t.Fatalf("a host that stays down alerts once: %+v", got)
 	}
 	var open int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM host_silence_alerts WHERE host = 'box-idle'`).Scan(&open); err != nil || open != 0 {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notices WHERE host = 'box-idle'`).Scan(&open); err != nil || open != 0 {
 		t.Fatalf("a reporting host alerts: %d %v", open, err)
 	}
 
@@ -180,16 +185,15 @@ func TestSilentHostWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	reader := dbtest.Reader(t, f.d, "box-busy")
 	var host string
 	var sent, recovered, recoverySent bool
-	if err := reader.QueryRow(ctx, `SELECT host, alert_sent_at IS NOT NULL, recovered_at IS NOT NULL, recovery_sent_at IS NOT NULL
-		FROM host_silence_alerts`).Scan(&host, &sent, &recovered, &recoverySent); err != nil {
+	if err := reader.QueryRow(ctx, `SELECT host, sent_at IS NOT NULL, cleared_at IS NOT NULL, data->>'recovery_sent_at' IS NOT NULL
+		FROM notices WHERE kind = 'host_silent'`).Scan(&host, &sent, &recovered, &recoverySent); err != nil {
 		t.Fatal(err)
 	}
 	if host != "box-busy" || !sent || !recovered || !recoverySent {
 		t.Fatalf("row: %s %v %v %v", host, sent, recovered, recoverySent)
 	}
-	var banners int
-	if err := reader.QueryRow(ctx, `SELECT count(*) FROM host_silence_current`).Scan(&banners); err != nil || banners != 0 {
-		t.Fatalf("a recovered host still shows: %d %v", banners, err)
+	if banners := bannerOf(t, reader); len(banners) != 0 {
+		t.Fatalf("a recovered host still shows: %v", banners)
 	}
 	if err := db.CheckContract(ctx, f.d.Owner, f.d.Readonly); err != nil {
 		t.Fatal(err)
@@ -205,17 +209,13 @@ func TestBannerShowsOpenAlertToItsAccountOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := dbtest.Reader(t, f.d, "box-busy")
-	var host string
-	var runs, kills int
-	if err := reader.QueryRow(ctx, `SELECT host, active_runs, oom_kills FROM host_silence_current`).Scan(&host, &runs, &kills); err != nil {
-		t.Fatal(err)
-	}
-	if host != "box-busy" || runs != 3 || kills != 2 {
-		t.Fatalf("banner row: %s %d %d", host, runs, kills)
+	banners := bannerOf(t, reader)
+	if len(banners) != 1 || banners[0][0] != "box-busy" || banners[0][3] != int32(3) || banners[0][4] != int32(2) {
+		t.Fatalf("banners: %v, want box-busy with 3 runs and 2 OOM kills", banners)
 	}
 	stranger := dbtest.Reader(t, f.d, "someone-elses-box")
 	var n int
-	if err := stranger.QueryRow(ctx, `SELECT count(*) FROM host_silence_alerts`).Scan(&n); err != nil || n != 0 {
+	if err := stranger.QueryRow(ctx, `SELECT count(*) FROM notices`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("another account reads the alert: %d %v", n, err)
 	}
 }
@@ -236,7 +236,7 @@ func TestAlertNamesTheLastOOMKillsHoweverOld(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	f.exec(`DELETE FROM oom_kills`)
-	f.exec(`DELETE FROM host_silence_alerts`)
+	f.exec(`DELETE FROM notices`)
 	rec = &recorder{}
 	if err := f.watcher(rec, &now).Check(context.Background()); err != nil {
 		t.Fatal(err)
@@ -272,7 +272,7 @@ func TestFailedSendIsRetriedNotLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	var msg string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT alert_error FROM host_silence_alerts`).Scan(&msg); err != nil || !strings.Contains(msg, "502") {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT data->>'send_error' FROM notices WHERE kind = 'host_silent'`).Scan(&msg); err != nil || !strings.Contains(msg, "502") {
 		t.Fatalf("error not kept: %q %v", msg, err)
 	}
 	rec.mu.Lock()
@@ -364,7 +364,7 @@ func TestOtherAccountsHostsGetBannerButNoPush(t *testing.T) {
 		t.Fatalf("pushed for a host outside the notified account: %+v", got)
 	}
 	var n int
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM host_silence_alerts WHERE NOT notify`).Scan(&n); err != nil || n != 1 {
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM notices WHERE kind = 'host_silent' AND status = 'suppressed'`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("banner state: %d %v", n, err)
 	}
 }
@@ -429,7 +429,7 @@ func TestAnIntermittentHostThatSleepsDoesNotAlert(t *testing.T) {
 		t.Fatalf("an intermittent host's sleep alerted: %+v", got)
 	}
 	var open int
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM host_silence_alerts`).Scan(&open); err != nil || open != 0 {
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM notices`).Scan(&open); err != nil || open != 0 {
 		t.Fatalf("alerts opened: %d %v", open, err)
 	}
 }
@@ -440,7 +440,8 @@ func TestAnIntermittentHostThatSleepsDoesNotAlert(t *testing.T) {
 func TestAnArchivedHostDoesNotAlert(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
-	f.exec(`INSERT INTO host_silence_alerts (host, last_seen, opened_at, active_runs, notify) VALUES ('box-idle', $1, $1, 1, false)`, t0)
+	f.exec(`INSERT INTO notices (account_id, kind, incident_key, host, status, created_at, data)
+		SELECT account_id, 'host_silent', 'host_silent:box-idle', host, 'suppressed', $1, jsonb_build_object('last_seen', $1::timestamptz) FROM host_keys WHERE host = 'box-idle'`, t0)
 	f.exec(`UPDATE hosts SET archived_at = $1, last_seen = $1 WHERE name IN ('box-busy', 'box-idle')`, t0)
 	rec := &recorder{}
 	now := t0.Add(3 * time.Hour)
@@ -450,13 +451,38 @@ func TestAnArchivedHostDoesNotAlert(t *testing.T) {
 	if got := rec.notices(); len(got) != 0 {
 		t.Fatalf("an archived host's silence alerted: %+v", got)
 	}
-	var opened, shown int
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM host_silence_alerts WHERE host = 'box-busy'`).Scan(&opened); err != nil || opened != 0 {
+	var opened int
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM notices WHERE host = 'box-busy'`).Scan(&opened); err != nil || opened != 0 {
 		t.Fatalf("alerts opened: %d %v", opened, err)
 	}
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM host_silence_current`).Scan(&shown); err != nil || shown != 0 {
-		t.Fatalf("banners for archived hosts: %d %v", shown, err)
+	if shown := bannerOf(t, f.d.Owner); len(shown) != 0 {
+		t.Fatalf("banners for archived hosts: %v", shown)
 	}
+}
+
+var bannerQuery = regexp.MustCompile("(?s)querySQLRowsOrNull\\(`(.*?)`\\)")
+
+// bannerOf is what the red banner shows p's account, with the query of its own script (host, last seen, opened, runs,
+// OOM kills and so on).
+func bannerOf(t *testing.T, p *pgxpool.Pool) [][]any {
+	t.Helper()
+	script, err := os.ReadFile("../web/ts/hostalerts.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := bannerQuery.FindSubmatch(script)
+	if query == nil {
+		t.Fatal("hostalerts.ts has no query")
+	}
+	rows, err := p.Query(context.Background(), string(query[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) ([]any, error) { return row.Values() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
 }
 
 func TestCheckSkipsWhenAdvisoryLockHeldAndHandlesCancel(t *testing.T) {

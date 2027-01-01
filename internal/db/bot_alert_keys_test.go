@@ -65,28 +65,26 @@ func TestBotAlertKeysSchemaAndRLS(t *testing.T) {
 		t.Fatalf("bob saw %d rows in bot_alert_keys (err=%v)", bobCount, err)
 	}
 
-	// Insert a delivery row and check uniqueness + urgency constraint + RLS.
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_alert_deliveries (account_id, key_id, bot_id, idempotency_key, urgency, title, body, created_at)
-		VALUES ($1, $2, $3, 'evt-1', 'urgent', 'Power lost', 'On battery', $4)`,
-		annID, keyID, botID, now); err != nil {
-		t.Fatalf("insert delivery: %v", err)
+	// A device's alert is a notice with the key's and its own id: once, with an urgency that exists, and its account's alone.
+	send := func(id, urgency string) error {
+		_, err := d.Owner.Exec(ctx, `INSERT INTO notices (account_id, kind, dedupe_key, status, urgency, title, body, bot_id, created_at, sent_at)
+			VALUES ($1, 'bot_alert', 'device:' || $2 || ':' || $3, 'sent', $4, 'Power lost', 'On battery', $5, $6, $6)`, annID, keyID, id, urgency, botID, now)
+		return err
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_alert_deliveries (account_id, key_id, bot_id, idempotency_key, urgency, title, body, created_at)
-		VALUES ($1, $2, $3, 'evt-1', 'urgent', 'Power lost', 'On battery', $4)`,
-		annID, keyID, botID, now); err == nil {
-		t.Fatal("expected unique violation on duplicate (key_id, idempotency_key)")
+	if err := send("evt-1", "urgent"); err != nil {
+		t.Fatalf("insert an alert: %v", err)
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_alert_deliveries (account_id, key_id, bot_id, idempotency_key, urgency, title, body, created_at)
-		VALUES ($1, $2, $3, 'evt-2', 'critical', 'Bad urgency', '', $4)`,
-		annID, keyID, botID, now); err == nil {
-		t.Fatal("expected check violation for urgency='critical'")
+	if err := send("evt-1", "urgent"); err == nil {
+		t.Fatal("expected a unique violation for the same id of the same key")
 	}
-
-	var annDeliveries, bobDeliveries int
-	if err := ann.QueryRow(ctx, `SELECT count(*) FROM bot_alert_deliveries`).Scan(&annDeliveries); err != nil || annDeliveries != 1 {
-		t.Fatalf("ann saw %d deliveries (err=%v)", annDeliveries, err)
+	if err := send("evt-2", "critical"); err == nil {
+		t.Fatal("expected a check violation for urgency 'critical'")
 	}
-	if err := bob.QueryRow(ctx, `SELECT count(*) FROM bot_alert_deliveries`).Scan(&bobDeliveries); err != nil || bobDeliveries != 0 {
-		t.Fatalf("bob saw %d deliveries (err=%v)", bobDeliveries, err)
+	var annAlerts, bobAlerts int
+	if err := ann.QueryRow(ctx, `SELECT count(*) FROM notices`).Scan(&annAlerts); err != nil || annAlerts != 1 {
+		t.Fatalf("ann saw %d alerts (err=%v)", annAlerts, err)
+	}
+	if err := bob.QueryRow(ctx, `SELECT count(*) FROM notices`).Scan(&bobAlerts); err != nil || bobAlerts != 0 {
+		t.Fatalf("bob saw %d alerts (err=%v)", bobAlerts, err)
 	}
 }

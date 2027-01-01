@@ -86,8 +86,11 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 		case len(command) > maxGateBytes || !utf8Valid(command):
 			return bad("gate command is longer than %d bytes", maxGateBytes)
 		}
-		actions, err := e.Store.useTokenWithActions(ctx, tx, account, actor, action, b.ID)
+		actions, err := e.Store.checkToken(ctx, tx, account, actor, action, b.ID)
 		if err != nil {
+			return err
+		}
+		if err := e.Store.recordUse(ctx, tx, account, actor, action, b.ID); err != nil {
 			return err
 		}
 		if routineID == "" {

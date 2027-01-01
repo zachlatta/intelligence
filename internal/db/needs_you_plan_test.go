@@ -421,6 +421,7 @@ func TestNeedsYouIsQuickToPlan(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `DO $$
 		DECLARE t regclass; is_empty boolean; empty text[] := '{}';
 		BEGIN
+			DELETE FROM settings; -- what the migrations put there would keep accounts, which it refers to, from being emptied
 			FOR t IN SELECT oid::regclass FROM pg_class WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace LOOP
 				EXECUTE format('SELECT NOT EXISTS (SELECT 1 FROM %s)', t) INTO is_empty;
 				IF is_empty THEN empty := empty || t::text; END IF;

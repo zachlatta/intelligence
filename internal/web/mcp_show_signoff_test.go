@@ -195,7 +195,7 @@ func TestMCPShowSignoffOrdinaryV1(t *testing.T) {
 		t.Errorf("inline attempts = %v", counts)
 	}
 	var asks int
-	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT count(DISTINCT ask_event_id) FROM signoff_inline_attempts WHERE run_id = $1 AND outcome IN ('approved', 'replied')`, run).Scan(&asks); err != nil || asks != 2 {
+	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT count(DISTINCT data->>'ask_event_id') FROM audit WHERE action = 'request.password_try' AND run_id = $1 AND data->>'outcome' IN ('approved', 'replied')`, run).Scan(&asks); err != nil || asks != 2 {
 		t.Errorf("decisions name %d asks (%v), want 2", asks, err)
 	}
 }
@@ -475,8 +475,8 @@ func TestMCPSignoffDecisionAndAuditCommitTogether(t *testing.T) {
 	f := url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {version}, "password": {testPassword}}
 	// Make the audit row of a decision made impossible to write.
 	if _, err := d.Owner.Exec(t.Context(), `CREATE FUNCTION refuse_decided_audit() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN IF NEW.outcome IN ('approved', 'replied') THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$;
-		CREATE TRIGGER refuse_decided_audit BEFORE INSERT ON signoff_inline_attempts FOR EACH ROW EXECUTE FUNCTION refuse_decided_audit()`); err != nil {
+		BEGIN IF NEW.data->>'outcome' IN ('approved', 'replied') THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$;
+		CREATE TRIGGER refuse_decided_audit BEFORE INSERT ON audit FOR EACH ROW EXECUTE FUNCTION refuse_decided_audit()`); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := decideSignoff(t, h, run, "approve", f, opaqueForm); code != http.StatusInternalServerError {
@@ -485,15 +485,15 @@ func TestMCPSignoffDecisionAndAuditCommitTogether(t *testing.T) {
 	if ev, st := signoffEvents(t, h, run), runStatus(t, h, run); ev != "ask" || st != workflow.Waiting {
 		t.Fatalf("a decision whose audit failed still happened: %s %s", ev, st)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `DROP TRIGGER refuse_decided_audit ON signoff_inline_attempts; DROP FUNCTION refuse_decided_audit()`); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `DROP TRIGGER refuse_decided_audit ON audit; DROP FUNCTION refuse_decided_audit()`); err != nil {
 		t.Fatal(err)
 	}
 	if code, q := decideSignoff(t, h, run, "approve", f, opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "approve" {
 		t.Fatalf("approve = %d %v", code, q)
 	}
 	var n int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM signoff_inline_attempts a JOIN workflow_run_events e ON e.id = a.ask_event_id
-		WHERE a.run_id = $1 AND a.outcome = 'approved' AND e.kind = 'ask' AND e.id = $2`, run, s.AskEventID).Scan(&n); err != nil || n != 1 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit a JOIN workflow_run_events e ON e.id = (a.data->>'ask_event_id')::bigint
+		WHERE a.action = 'request.password_try' AND a.run_id = $1 AND a.data->>'outcome' = 'approved' AND e.kind = 'ask' AND e.id = $2`, run, s.AskEventID).Scan(&n); err != nil || n != 1 {
 		t.Errorf("approved audit rows for the ask = %d (%v)", n, err)
 	}
 	if ev := signoffEvents(t, h, run); ev != "ask,reply,signoff_approved" {

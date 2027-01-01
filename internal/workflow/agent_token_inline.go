@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -13,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Inline review of an agent approval token request (README, Agent approval tokens): the owner
@@ -31,18 +32,18 @@ const (
 
 // ErrAgentTokenChanged is an inline decision on a version of the request that is no longer its
 // present one: it was decided elsewhere, or changed, since the panel showed it.
-var ErrAgentTokenChanged = errors.New("this agent token request changed since it was shown; review it again")
+var ErrAgentTokenChanged error = audit.Words("this agent token request changed since it was shown; review it again")
 
 // ErrAgentTokenTooWide is an inline approval wider than what was asked: in scope, actions or lifetime.
-var ErrAgentTokenTooWide = errors.New("inline review can only keep or narrow what was asked")
+var ErrAgentTokenTooWide error = audit.Words("inline review can only keep or narrow what was asked")
 
 // ErrAgentTokenNarrowing is an inline approval whose narrowing contradicts itself, so granting either
 // reading of it could grant more than the owner chose.
-var ErrAgentTokenNarrowing = errors.New("the narrowing chosen contradicts itself")
+var ErrAgentTokenNarrowing error = audit.Words("the narrowing chosen contradicts itself")
 
 // ErrAgentTokenUnfamiliar is an inline approval of a request holding a permission this code does
 // not know, which the panel cannot show.
-var ErrAgentTokenUnfamiliar = errors.New("this request has permissions the inline review cannot show")
+var ErrAgentTokenUnfamiliar error = audit.Words("this request has permissions the inline review cannot show")
 
 // agentTokenKnownColumns is every column of agent_approval_tokens the inline review knows how to
 // show. A column that is not here (a permission added later) blocks approval.
@@ -452,12 +453,10 @@ func approveAgentTokenTx(ctx context.Context, tx pgx.Tx, account int64, id strin
 // RecordAgentTokenInlineAttempt records one decision tried in the inline panel (README, Agent
 // approval tokens): outcome approved, denied or refused, with why (bad_password and locked are
 // from before the panel stopped asking for the password).
-func (e *Engine) RecordAgentTokenInlineAttempt(ctx context.Context, account int64, id, action, outcome, detail string) error {
-	if len(detail) > 500 {
-		detail = detail[:500]
+func (e *Engine) RecordAgentTokenInlineAttempt(ctx context.Context, account int64, id, action, outcome string, detail audit.Words) error {
+	var theirs bool
+	if err := e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agent_approval_tokens WHERE id = $1 AND account_id = $2)`, id, account).Scan(&theirs); err != nil || !theirs {
+		return err
 	}
-	_, err := e.p.Exec(ctx, `INSERT INTO agent_token_inline_attempts (token_id, account_id, action, outcome, detail, at)
-		SELECT id, account_id, $3, $4, $5, $6 FROM agent_approval_tokens WHERE id = $1 AND account_id = $2`,
-		id, account, action, outcome, detail, e.Now())
-	return err
+	return audit.RecordTry(ctx, e.p, audit.CardTry{At: e.Now(), Account: account, TokenID: id, Decision: action, Outcome: outcome, Detail: detail})
 }

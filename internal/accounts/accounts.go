@@ -70,7 +70,9 @@ type Store struct {
 	Now   func() time.Time
 	// SignInKey keys the hashes that failed sign-ins of unknown usernames are counted under.
 	SignInKey []byte
-	hasher    *passwordHasher
+	// Joined, when set, writes what each new account starts with, as it is made.
+	Joined func(ctx context.Context, tx pgx.Tx, account int64) error
+	hasher *passwordHasher
 }
 
 // New keeps accounts in owner's database, each reading through its role from roles.
@@ -131,6 +133,11 @@ func (s *Store) Create(ctx context.Context, username, password string) (Account,
 		}
 		if err := s.roles.Ensure(ctx, tx, a.Role); err != nil {
 			return err
+		}
+		if s.Joined != nil {
+			if err := s.Joined(ctx, tx, a.ID); err != nil {
+				return err
+			}
 		}
 		actor := audit.ActorFrom(ctx)
 		if actor.Kind == audit.ActorServer {

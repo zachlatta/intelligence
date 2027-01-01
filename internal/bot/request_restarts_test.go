@@ -39,7 +39,7 @@ func (f *stepsFixture) allQuiet() {
 func (f *stepsFixture) wantPushes(when string, want int) {
 	f.t.Helper()
 	if n := f.pushes(); n != want {
-		f.t.Fatalf("%s: %d pushes, want %d: %s", when, n, want, f.str(`SELECT coalesce(string_agg(body, ' // '), '') FROM notification_events WHERE title LIKE '%of what you asked for failed%'`))
+		f.t.Fatalf("%s: %d pushes, want %d: %s", when, n, want, f.str(`SELECT coalesce(string_agg(body, ' // '), '') FROM notices WHERE title LIKE '%of what you asked for failed%'`))
 	}
 }
 
@@ -157,7 +157,7 @@ func TestFailedWorkStartedAfreshThatStopsToo(t *testing.T) {
 					f.allQuiet()
 				}
 				// with nothing left of the request, the notice that it stopped can be the one
-				if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert'`); n != 1 {
+				if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'bot_alert'`); n != 1 {
 					t.Fatalf("%d notices, want 1", n)
 				}
 				if !only && c.title == "One" {
@@ -166,7 +166,7 @@ func TestFailedWorkStartedAfreshThatStopsToo(t *testing.T) {
 					}
 				}
 				if !only {
-					has(t, "the notice", f.str(`SELECT body FROM notification_events WHERE kind = 'bot_alert'`), c.says, "Nobody is working on it again.")
+					has(t, "the notice", f.str(`SELECT body FROM notices WHERE kind = 'bot_alert'`), c.says, "Nobody is working on it again.")
 				}
 			})
 		}

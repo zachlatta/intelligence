@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // One proposal that updates several workflows (workflow_update) or several schedules
@@ -88,9 +90,7 @@ func ofItem(op, item string, err error, outcome string) error {
 	case errors.Is(err, ErrNotFound):
 		return bad("no %s %s: %s", groupNoun(op), item, outcome)
 	case errors.As(err, &refusal):
-		named := *refusal
-		named.Msg = item + ": " + refusal.Msg + " (" + outcome + ")"
-		return &named
+		return refusal.saying("%s: %s (%s)", item, refusal, audit.Words(outcome))
 	}
 	return err
 }

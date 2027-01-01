@@ -16,7 +16,7 @@ func (r *postRig) wantNotice(id int64, closed bool) {
 	if id == 0 {
 		r.t.Fatal("notice was not sent")
 	}
-	if got := needsValue[bool](r.t, r.d, `SELECT card_closed_at IS NOT NULL FROM notification_events WHERE id=$1`, id); got != closed {
+	if got := needsValue[bool](r.t, r.d, `SELECT cleared_at IS NOT NULL FROM notices WHERE id=$1`, id); got != closed {
 		r.t.Fatalf("notice %d closed=%v want %v", id, got, closed)
 	}
 }
@@ -30,8 +30,8 @@ func TestCardNoticeDecision(t *testing.T) {
 			turn := r.turn(r.bot)
 			p := r.notify(turn, map[string]any{"reason": "decision", "new": true, "kind": "money", "title": "Which bed?", "body": "North or south?"}, 200)
 			r.wantNotice(p.EventID, false)
-			other := needsValue[int64](t, r.d, `INSERT INTO notification_events(account_id,kind,conversation_id,conversation_title,title,body,url,created_at)
-   SELECT account_id,kind,conversation_id,conversation_title,title,body,url,created_at FROM notification_events WHERE id=$1 RETURNING id`, p.EventID)
+			other := needsValue[int64](t, r.d, `INSERT INTO notices(stream_id,account_id,kind,status,conversation,title,body,url,created_at,sent_at)
+   SELECT nextval('notices_id_seq'),account_id,kind,status,conversation,title,body,url,created_at,sent_at FROM notices WHERE id=$1 RETURNING id`, p.EventID)
 			switch how {
 			case "dismiss":
 				r.owner("POST", "/api/bots/fern/posts/"+p.PostID+"/dismiss", `{}`, 204, nil)
@@ -126,10 +126,10 @@ func TestCardNoticeFailed(t *testing.T) {
 				t.Fatal("failed card remained")
 			}
 			if how == "deferred" {
-				if needsValue[int](t, r.d, `SELECT count(*) FROM notification_events WHERE conversation_id=$1`, "bot-"+b.ID) != 0 {
+				if needsValue[int](t, r.d, `SELECT count(*) FROM notices WHERE conversation=$1`, "bot-"+b.ID) != 0 {
 					t.Fatal("late notice for settled failure")
 				}
-			} else if needsValue[int](t, r.d, `SELECT count(*) FROM notification_events WHERE card_kind='failed' AND card_id=$1 AND card_closed_at IS NOT NULL`, id) != 1 {
+			} else if needsValue[int](t, r.d, `SELECT count(*) FROM notices WHERE card_kind='failed' AND card_id=$1 AND cleared_at IS NOT NULL`, id) != 1 {
 				t.Fatal("failed alert not closed")
 			}
 		})
@@ -197,21 +197,22 @@ func TestCardNoticeRun(t *testing.T) {
 	run := r.signoff("garden", "plant")
 	second := startRun(t, r.h, r.wf, "trees")
 	needsExec(t, r.d, `INSERT INTO workflow_run_events(run_id,account_id,kind,at) SELECT id,account_id,'ask',now() FROM workflow_runs WHERE id=$1`, second)
-	id := needsValue[int64](t, r.d, `SELECT id FROM notification_events WHERE kind='workflow_ask' AND conversation_id=$1`, "workflow-"+run)
+	id := needsValue[int64](t, r.d, `SELECT id FROM notices WHERE kind='workflow_ask' AND conversation=$1`, "workflow-"+run)
 	r.pass()
 	r.wantNotice(id, false)
-	other := needsValue[int64](t, r.d, `INSERT INTO notification_events(account_id,kind,conversation_id,conversation_title,title,body,url,created_at)
- SELECT account_id,'workflow_failed',conversation_id,conversation_title,title,body,url,created_at FROM notification_events WHERE id=$1 RETURNING id`, id)
+	other := needsValue[int64](t, r.d, `INSERT INTO notices(stream_id,account_id,kind,status,conversation,title,body,url,created_at,sent_at)
+ SELECT nextval('notices_id_seq'),account_id,'workflow_failed',status,conversation,title,body,url,created_at,sent_at FROM notices WHERE id=$1 RETURNING id`, id)
 	needsExec(t, r.d, `INSERT INTO workflow_run_events(run_id,account_id,kind,at) SELECT id,account_id,'ask',now() FROM workflow_runs WHERE id=$1`, run)
 	r.pass()
 	r.wantNotice(id, true)
 	r.wantNotice(other, false)
 	needsExec(t, r.d, `UPDATE workflow_runs SET status='parked_signoff' WHERE id=$1 OR id=$2`, run, second)
-	digest := needsValue[int64](t, r.d, `INSERT INTO signoff_digests(account_id,run_ids,sent_at) SELECT account_id,ARRAY[id,$2::uuid],now() FROM workflow_runs WHERE id=$1 RETURNING id`, run, second)
+	digest := needsValue[int64](t, r.d, `INSERT INTO notices(account_id,kind,status,sent_at,data)
+ SELECT account_id,'signoff_digest','sent',now(),jsonb_build_object('run_ids',ARRAY[id,$2::uuid]) FROM workflow_runs WHERE id=$1 RETURNING id`, run, second)
 	for i, ask := range []string{run, second} {
 		needsExec(t, r.d, `INSERT INTO workflow_run_events(run_id,account_id,kind,at) SELECT id,account_id,'signoff_approved',now() FROM workflow_runs WHERE id=$1`, ask)
 		r.pass()
-		if got := needsValue[bool](t, r.d, "SELECT closed_at IS NOT NULL FROM signoff_digests WHERE id=$1", digest); got != (i == 1) {
+		if got := needsValue[bool](t, r.d, "SELECT cleared_at IS NOT NULL FROM notices WHERE id=$1", digest); got != (i == 1) {
 			t.Fatal("digest lost original ask identity")
 		}
 	}
@@ -232,13 +233,13 @@ func TestCardNoticeStream(t *testing.T) {
 	t.Parallel()
 	p := newPhoneStream(t)
 	p.exec(`WITH other AS (INSERT INTO accounts(username,password_hash,role_name) VALUES('example','unused','example_role') RETURNING id)
- INSERT INTO notification_events(account_id,kind,conversation_id,conversation_title,title,body,url,card_kind,card_id,card_revision,card_closed_at)
- SELECT id,'bot_alert','bot-other','','','','/','decision',gen_random_uuid(),0,now() FROM other`)
+ INSERT INTO notices(stream_id,account_id,kind,status,conversation,url,card_kind,card_id,card_revision,sent_at,cleared_at)
+ SELECT nextval('notices_id_seq'),id,'bot_alert','sent','bot-other','/','decision',gen_random_uuid(),0,now(),now() FROM other`)
 	b := p.bot("maple")
 	th := p.mainThread(b)
 	id := p.urgent(b, webpush.NotificationEvent{MessageID: p.says(b, th, "bot", "")})
 	live := p.open("")
-	p.exec(`UPDATE notification_events SET card_kind='decision', card_id=gen_random_uuid(),card_revision=0,card_post_id=gen_random_uuid() WHERE id=$1`, id)
+	p.exec(`UPDATE notices SET card_kind='decision', card_id=gen_random_uuid(),card_revision=0,card_post_id=gen_random_uuid() WHERE id=$1`, id)
 	var sent closeRecorder
 	for range 2 {
 		if err := webpush.CloseCards(t.Context(), p.d.Owner, &sent); err != nil {

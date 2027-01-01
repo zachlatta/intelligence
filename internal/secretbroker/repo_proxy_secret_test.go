@@ -91,7 +91,7 @@ func TestRepositoryGrantMeetsTheRepositorysRequest(t *testing.T) {
 	}
 	var grants, revokes int
 	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FILTER (WHERE action = 'proxy_secret.grant'), count(*) FILTER (WHERE action = 'proxy_secret.revoke')
-		FROM audit_events WHERE account_id = 1 AND summary ->> 'repo' = $1`, demoRepo).Scan(&grants, &revokes); err != nil || grants != 1 || revokes != 1 {
+		FROM audit WHERE account_id = 1 AND data ->> 'repo' = $1`, demoRepo).Scan(&grants, &revokes); err != nil || grants != 1 || revokes != 1 {
 		t.Fatalf("audited %d grants, %d revokes: %v", grants, revokes, err)
 	}
 }

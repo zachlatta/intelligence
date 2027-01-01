@@ -32,7 +32,7 @@ func newEndedRuns(t *testing.T) *endedRuns {
 	sendReport(t, h, wfReport())
 	ts := h.(*testServer)
 	f := &endedRuns{t: t, h: h, srv: ts.srv, d: d, acc: ts.acct.ID, wf: agentTokenSignoffWorkflow(t, h, "/w/app")}
-	f.exec(`INSERT INTO owner_time_zones (account_id, time_zone, reported_at) VALUES ($1, 'America/New_York', now())`, f.acc)
+	f.exec(`INSERT INTO settings (account_id, scope, key, value) VALUES ($1, 'owner', 'time_zone', '{"time_zone": "America/New_York"}')`, f.acc)
 	return f
 }
 
@@ -82,7 +82,7 @@ type endedNotice struct{ kind, title, body, url string }
 
 func (f *endedRuns) notices() []endedNotice {
 	f.t.Helper()
-	rows, err := f.d.Owner.Query(f.t.Context(), `SELECT kind, title, body, url FROM notification_events WHERE tag = 'ended-runs' ORDER BY id`)
+	rows, err := f.d.Owner.Query(f.t.Context(), `SELECT kind, title, body, url FROM notices WHERE data->>'tag' = 'ended-runs' ORDER BY id`)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -116,8 +116,7 @@ func TestEndedRunsAreListedOnceADayInTheMorning(t *testing.T) {
 	failed := f.end("Water the plants", "failed", "the hose was missing")
 	canceled := f.end("Paint the fence", "canceled", "")
 	told := f.end("Sweep the porch", "failed", "no broom")
-	f.exec(`INSERT INTO notification_events (account_id, kind, conversation_id, conversation_title, title, body, url)
-		VALUES ($1, 'workflow_failed', $2, 'T', 'T', 'B', '/')`, f.acc, "workflow-"+told)
+	f.told("workflow_failed", told, "0")
 	f.end("Bake the bread", "succeeded", "")
 	e := f.srv.wf
 
@@ -184,7 +183,7 @@ func TestEndedRunDigestFollowsTheOwnersZone(t *testing.T) {
 	t.Parallel()
 	f := newEndedRuns(t)
 	f.end("Paint the fence", "canceled", "")
-	f.exec(`UPDATE owner_time_zones SET time_zone = 'America/Los_Angeles'`)
+	f.exec(`UPDATE settings SET value = '{"time_zone": "America/Los_Angeles"}' WHERE scope = 'owner'`)
 	f.look(f.srv.wf, f.at(2, "10:59")) // 7:59 AM in Los Angeles
 	if got := f.notices(); len(got) != 0 {
 		t.Fatalf("a digest before 8 AM where the owner is: %+v", got)
@@ -197,7 +196,7 @@ func TestEndedRunDigestFollowsTheOwnersZone(t *testing.T) {
 	// With no zone known, the server's own zone for notices counts.
 	g := newEndedRuns(t)
 	g.end("Paint the fence", "canceled", "")
-	g.exec(`DELETE FROM owner_time_zones`)
+	g.exec(`DELETE FROM settings WHERE scope = 'owner'`)
 	g.srv.wf.HomeZone = time.FixedZone("Home", 2*3600)
 	g.look(g.srv.wf, time.Date(2027, 3, 2, 5, 59, 0, 0, time.UTC))
 	if got := g.notices(); len(got) != 0 {
@@ -314,7 +313,7 @@ func TestTheDigestNamesTheRunACancelReasonNames(t *testing.T) {
 			t.Fatal(err)
 		}
 		// each has a day of its own
-		f.exec(`DELETE FROM ended_run_digests`)
+		f.exec(`DELETE FROM notices WHERE kind = 'runs.ended'`)
 		f.look(f.srv.wf, f.at(2, "08:00"))
 		all := f.notices()
 		body, page := all[len(all)-1].body, html.UnescapeString(f.page("/ended-runs/2027-03-02"))
@@ -399,10 +398,9 @@ func TestTheFirstDigestListsTheDayBeforeIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.exec(`DROP TABLE ended_run_digests, ended_run_digest_runs`)
+	f.exec(`DROP TABLE IF EXISTS ended_run_digests, ended_run_digest_runs`)
 	f.exec(`DROP INDEX workflow_run_events_continued`)
 	f.exec(string(src))
-	f.exec("ALTER TABLE ended_run_digests ADD COLUMN dropped_run_ids uuid[]")
 	if n := countRows(t, f.d, `SELECT count(*) FROM ended_run_digest_runs d JOIN workflow_runs r ON r.id = d.run_id WHERE d.day IS NULL AND r.title IN ('Mow the lawn', 'Sweep the porch')`); n != 2 {
 		t.Errorf("%d of the 2 runs that ended over a day before are marked as told", n)
 	}
@@ -576,7 +574,7 @@ func TestTheDigestSaysWhichAgentCanceled(t *testing.T) {
 			t.Errorf("a cancel by %q is not said to be by %q", name, who)
 		}
 	}
-	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE conversation_id = ANY($1)`, []string{"workflow-" + own, "workflow-" + launched.RunID}); n != 0 {
+	if n := countRows(t, d, `SELECT count(*) FROM notices WHERE conversation = ANY($1)`, []string{"workflow-" + own, "workflow-" + launched.RunID}); n != 0 {
 		t.Errorf("%d notices of their own for canceled runs", n)
 	}
 }

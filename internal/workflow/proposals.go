@@ -181,8 +181,8 @@ func (e *Engine) withdrawTx(ctx context.Context, tx pgx.Tx, account int64, propo
 	return e.auditProposal(ctx, tx, account, id, "withdrawn", nil)
 }
 
-// auditProposal records what workflow_proposal_events does not: a proposal filed or withdrawn by
-// its proposer, and its discussion. Its words are left out.
+// auditProposal records a proposal filed or withdrawn by its proposer, and its discussion; what becomes
+// of one is audit.RecordRequest's. Its words are left out.
 func (e *Engine) auditProposal(ctx context.Context, tx pgx.Tx, account int64, id, did string, summary map[string]any) error {
 	return audit.RecordTx(ctx, tx, audit.Entry{
 		CreatedAt: e.Now(), AccountID: audit.AccountID(account), Action: "workflow_proposal." + did, ObjectType: "workflow_proposal", ObjectID: id, Summary: summary,
@@ -222,7 +222,7 @@ func ofBot(ref string, err error) error {
 	case errors.Is(err, ErrNotFound):
 		return bad("no bot %s: nothing was proposed", ref)
 	case errors.As(err, &refusal):
-		return &Refusal{Conflict: refusal.Conflict, Forbidden: refusal.Forbidden, Msg: ref + ": " + refusal.Msg + " (nothing was proposed)"}
+		return Refusal{Conflict: refusal.Conflict, Forbidden: refusal.Forbidden}.saying("%s: %s (nothing was proposed)", ref, refusal)
 	default:
 		return err
 	}
@@ -545,6 +545,9 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			b, _ = json.Marshal(before)
 			p, _ = json.Marshal(r.Workflow)
 		}
+		if err := e.refuseV1ProposalTx(ctx, tx, account, r.Operation, b, p); err != nil {
+			return err
+		}
 		slotsJSON := []byte("[]")
 		if len(r.SecretSlots) > 0 {
 			slotsJSON, _ = json.Marshal(r.SecretSlots)
@@ -744,7 +747,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 			}
 		} else {
 			if status != "pending" {
-				return conflict("proposal is %s", status)
+				return conflict("proposal is %s", audit.Words(status))
 			}
 			if expired {
 				refusal = conflict("proposal expired; propose again")
@@ -762,9 +765,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 				if _, err := tx.Exec(ctx, "UPDATE workflow_proposals SET status='rejected', decided_at=$2, reject_reason=$3, decided_by=$4 WHERE id=$1", id, now, reason, decidedBy); err != nil {
 					return err
 				}
-				_, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, reason, on_behalf_of, at, caller)
-					VALUES ($1, $2, 'rejected', $3, $4, false, $5, $6)`, id, account, decidedBy, reason, now, audit.Caller(ctx))
-				return err
+				return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "rejected", Actor: decidedBy})
 			}
 			if action != "approve" {
 				return bad("unknown decision")
@@ -806,9 +807,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 				if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='undone',undo_state=$2,undone_at=$3 WHERE id=$1", id, undoState, now); err != nil {
 					return err
 				}
-				_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
-					VALUES ($1, $2, 'undone', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
-				return err
+				return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "undone", Actor: decidedBy})
 			}
 			appliedBotID, afterState, stale, err := e.applyTargetTx(ctx, tx, account, actorName, operation, botID, before, proposed)
 			if err != nil {
@@ -822,9 +821,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 				approved_at=$4,approved_by=$5,decided_by=$5,object_id=$6 WHERE id=$1`, id, appliedBotID, afterState, now, decidedBy, targetObjectID(operation, afterState)); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
-				VALUES ($1, $2, 'approved', $3, $4, false, $5, $6)`, id, account, decidedBy, rev, now, audit.Caller(ctx))
-			return err
+			return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "approved", Actor: decidedBy, Revision: rev})
 		}
 		if operation == ChannelPost {
 			stale, err := e.approvePostTx(ctx, tx, account, actorUsername, id, proposed, rev)
@@ -856,9 +853,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 				if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='undone',undo_state=$2,undone_at=$3 WHERE id=$1", id, state, now); err != nil {
 					return err
 				}
-				_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
-					VALUES ($1, $2, 'undone', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
-				return err
+				return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "undone", Actor: decidedBy})
 			}
 			if changed != "" {
 				refusal = conflict("proposal is stale; %s %s changed (nothing was changed)", groupNoun(operation), changed)
@@ -868,9 +863,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 				approved_at=$3,approved_by=$4,decided_by=$4 WHERE id=$1`, id, state, now, decidedBy); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
-				VALUES ($1, $2, 'approved', $3, $4, false, $5, $6)`, id, account, decidedBy, rev, now, audit.Caller(ctx))
-			return err
+			return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "approved", Actor: decidedBy, Revision: rev})
 		}
 		var current, base, target *WorkflowState
 		if wid != nil {
@@ -938,8 +931,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 			if _, err := tx.Exec(ctx, "UPDATE workflow_proposals SET status='applied',after_state=$2,decided_at=$3,started_run_id=$4,approved_at=$3,approved_by=$5,decided_by=$5 WHERE id=$1", id, state, now, run, decidedBy); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
-				VALUES ($1, $2, 'approved', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx)); err != nil {
+			if err := audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "approved", Actor: decidedBy}); err != nil {
 				return err
 			}
 			// Link any runs that were already waiting on this proposal to the newly created run.
@@ -972,16 +964,12 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 			if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='undone',undo_state=$2,undone_at=$3 WHERE id=$1", id, state, now); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
-				VALUES ($1, $2, 'undone', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
-		} else {
-			if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='applied',workflow_id=$2,after_state=$3,decided_at=$4,approved_at=$4,approved_by=$5,decided_by=$5 WHERE id=$1", id, *wid, state, now, decidedBy); err != nil {
-				return err
-			}
-			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
-				VALUES ($1, $2, 'approved', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
+			return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "undone", Actor: decidedBy})
 		}
-		return err
+		if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='applied',workflow_id=$2,after_state=$3,decided_at=$4,approved_at=$4,approved_by=$5,decided_by=$5 WHERE id=$1", id, *wid, state, now, decidedBy); err != nil {
+			return err
+		}
+		return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "approved", Actor: decidedBy})
 	})
 	if err != nil {
 		return nil, nil, err

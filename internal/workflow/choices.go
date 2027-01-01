@@ -175,7 +175,7 @@ func (e *Engine) ReplyChoiceFromBrowser(ctx context.Context, account int64, runI
 			return err
 		}
 		if open.ID != askEventID {
-			return conflict("%s", questionAnswered)
+			return conflict(questionAnswered)
 		}
 		return e.replyTx(ctx, tx, account, runID, text, true, false)
 	})

@@ -425,7 +425,7 @@ func TestRequestScheduledTurnKeepsResultNotice(t *testing.T) {
 				wantAlerts = 1
 			}
 			if f.count(`SELECT count(*) FROM bot_turns WHERE routine_id=$1`, id) != 1 ||
-				f.count(`SELECT count(*) FROM notification_events WHERE kind='bot_alert'`) != wantAlerts {
+				f.count(`SELECT count(*) FROM notices WHERE kind='bot_alert'`) != wantAlerts {
 				t.Fatalf("expected one scheduled turn and %d alerts, got %q", wantAlerts, f.toldAlerts())
 			}
 		})
@@ -710,7 +710,7 @@ func TestRequestLostCheckKeepsFailedRunAlert(t *testing.T) {
 				f.quietFor(15 * time.Minute)
 			}
 			f.passesAfter(20 * time.Minute)
-			if f.count(`SELECT count(*) FROM notification_events WHERE kind='bot_alert' AND title LIKE '%could not finish%'`) != 1 {
+			if f.count(`SELECT count(*) FROM notices WHERE kind='bot_alert' AND title LIKE '%could not finish%'`) != 1 {
 				t.Fatalf("expected one failed-run notice, got %q", f.toldAlerts())
 			}
 			if f.count(`SELECT count(*) FROM bot_messages WHERE untold`) != 0 {

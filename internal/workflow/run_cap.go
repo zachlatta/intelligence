@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -49,7 +50,7 @@ func (e *Engine) raiseCapWithAgentToken(ctx context.Context, t AgentToken, runID
 		}
 		switch r.Status {
 		case Succeeded, Failed, Canceled:
-			return conflict("this run is over (%s)", r.Status)
+			return conflict("this run is over (%s)", audit.Words(r.Status))
 		}
 		var now, used int64
 		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT max(d.cap_tokens) FROM derived_credentials d JOIN run_credentials c ON c.id = d.run_credential_id
@@ -101,7 +102,7 @@ func (e *Engine) ownRunForToken(ctx context.Context, tx pgx.Tx, t AgentToken, ru
 		return cur, run{}, ErrAgentTokenInvalid
 	}
 	if !cur.HasAction(AgentTokenLaunch) {
-		return cur, run{}, forbidden("this agent approval token does not allow %s (needed to %s a run; it allows %s)", AgentTokenLaunch, does, strings.Join(cur.Actions, ", "))
+		return cur, run{}, forbidden("this agent approval token does not allow %s (needed to %s a run; it allows %s)", audit.Words(AgentTokenLaunch), audit.Words(does), cur.allows())
 	}
 	r, err := e.lockQueueAndRun(ctx, tx, cur.Account, runID)
 	if err != nil {
@@ -116,22 +117,16 @@ func (e *Engine) ownRunForToken(ctx context.Context, tx pgx.Tx, t AgentToken, ru
 	}
 	switch {
 	case cur.BotID != "" && bot != cur.BotID:
-		return cur, r, forbidden("a bot can only %s its own runs", does)
+		return cur, r, forbidden("a bot can only %s its own runs", audit.Words(does))
 	case cur.BotID == "" && token != cur.ID:
-		return cur, r, forbidden("this agent approval token can only %s runs it started", does)
+		return cur, r, forbidden("this agent approval token can only %s runs it started", audit.Words(does))
 	}
 	return cur, r, nil
 }
 
 // usedAgentToken records that cur did action on r.
 func (e *Engine) usedAgentToken(ctx context.Context, tx pgx.Tx, cur AgentToken, r run, action, agentID string) error {
-	now := e.Now()
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, r.ID, r.WorkflowID, action, agentID, now, botTurnOf(ctx))
-	return err
+	return usedTokenTx(ctx, tx, audit.GrantUse{At: e.Now(), Account: cur.Account, TokenID: cur.ID, Permission: action, AgentID: agentID, RunID: r.ID, WorkflowID: r.WorkflowID})
 }
 
 // refusedAgentToken records err, if any, as the refusal of action on run runID, and returns it.
@@ -139,12 +134,16 @@ func (e *Engine) refusedAgentToken(ctx context.Context, t AgentToken, action, ag
 	if err == nil {
 		return nil
 	}
-	var runRef, wfRef any
+	return e.recordAgentTokenRefusal(ctx, t, e.useOnRun(ctx, t.Account, action, agentID, runID), err, "no such run in this account")
+}
+
+// useOnRun is a use of action on run runID and its workflow, when it is the account's.
+func (e *Engine) useOnRun(ctx context.Context, account int64, action, agentID, runID string) audit.GrantUse {
+	u := audit.GrantUse{Permission: action, AgentID: agentID}
 	if uuidRe.MatchString(runID) {
-		var wf string
-		if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
-			runRef, wfRef = runID, wf
+		if err := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, account).Scan(&u.WorkflowID); err == nil {
+			u.RunID = runID
 		}
 	}
-	return e.recordAgentTokenRefusal(ctx, t, action, agentID, runRef, wfRef, "", err, "no such run in this account")
+	return u
 }

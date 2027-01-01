@@ -212,7 +212,7 @@ func TestAgentTokenFlowApprovesSignoffWithinScope(t *testing.T) {
 	}
 
 	// Audit: one allowed approve, refusals with reasons.
-	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE allowed), count(*) FILTER (WHERE NOT allowed AND refusal <> '') FROM agent_approval_token_uses WHERE token_id = `+sqlString(req.ID)))
+	code, res = sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE result = 'done'), count(*) FILTER (WHERE result = 'refused' AND data->>'refusal' <> '') FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(req.ID)))
 	if code != http.StatusOK || res.Rows[0][0] != float64(1) || res.Rows[0][1].(float64) < 3 {
 		t.Fatalf("uses = %d %+v", code, res)
 	}
@@ -432,7 +432,7 @@ func TestAgentTokenRepoScopeBindsToTheRunsOneRepository(t *testing.T) {
 	if code := input(alphaTok, v1); code != http.StatusForbidden {
 		t.Errorf("URL token on a run with only a checkout = %d, want 403", code)
 	}
-	code, res := sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE allowed), count(*) FILTER (WHERE NOT allowed AND refusal LIKE '%outside%') FROM agent_approval_token_uses`))
+	code, res := sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE result = 'done'), count(*) FILTER (WHERE result = 'refused' AND data->>'refusal' LIKE '%outside%') FROM audit WHERE action = 'grant.use'`))
 	if code != http.StatusOK || res.Rows[0][0] != float64(2) || res.Rows[0][1] != float64(5) {
 		t.Fatalf("uses = %d %+v, want 2 allowed and 5 refused as outside the scope", code, res)
 	}

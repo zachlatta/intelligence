@@ -112,7 +112,7 @@ func (a *app) ownerOnly(action string, h botHandler) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		refusal := &bot.Error{Status: http.StatusForbidden, Msg: "only the account's owner edits About you here, signed in to /bots: no token or key does"}
+		refusal := bot.Refuse(http.StatusForbidden, "only the account's owner edits About you here, signed in to /bots: no token or key does")
 		if !strings.HasPrefix(raw, workflow.AgentTokenPrefix) {
 			botAnswer(w, refusal)
 			return

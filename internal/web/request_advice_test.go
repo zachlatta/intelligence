@@ -155,7 +155,7 @@ func TestWakePrimaryBotForAdviceCoalescesAndStaysQuiet(t *testing.T) {
 	run := askedRun(t, h, host, key, wf, "nursery job", "agent-a")
 	perm := requestAgentToken(t, h, key, `{"scope":"run","scopeValue":"`+run+`","actions":["input"],"ttl":"2h","reason":"Answer questions"}`).ID
 
-	notifsBefore := needsValue[int](t, d, `SELECT count(*) FROM notification_events`)
+	notifsBefore := needsValue[int](t, d, `SELECT count(*) FROM notices`)
 	ts := h.(*testServer)
 	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
 		t.Fatalf("WakePrimaryBotForAdvice: %v", err)
@@ -182,8 +182,8 @@ func TestWakePrimaryBotForAdviceCoalescesAndStaysQuiet(t *testing.T) {
 	}
 
 	// No owner notification and no unread increment!
-	if n := needsValue[int](t, d, `SELECT count(*) FROM notification_events`); n != notifsBefore {
-		t.Fatalf("notification_events = %d, want %d (no new owner notice)", n, notifsBefore)
+	if n := needsValue[int](t, d, `SELECT count(*) FROM notices`); n != notifsBefore {
+		t.Fatalf("notices = %d, want %d (no new owner notice)", n, notifsBefore)
 	}
 	if n := needsValue[int](t, d, `SELECT unread_count FROM bot_status WHERE id = $1`, chief.ID); n != 0 {
 		t.Fatalf("unread_count = %d, want 0", n)

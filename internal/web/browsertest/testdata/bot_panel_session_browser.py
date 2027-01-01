@@ -542,7 +542,7 @@ def signoffs(browser, view, plan):
     # No click above can have answered a run or recorded a decision attempt.
     counts = page.request.post(base_url + "/api/sql", headers={"Sec-Fetch-Site": "same-origin"}, data={"query": """
         SELECT count(*) FILTER (WHERE kind='signoff_approved'), count(*) FILTER (WHERE kind='reply'),
-               (SELECT count(*) FROM signoff_inline_attempts) FROM workflow_run_events"""})
+               (SELECT count(*) FROM audit WHERE action='request.password_try') FROM workflow_run_events"""})
     assert counts.ok and [int(n) for n in counts.json()["rows"][0]] == [0, 0, 0]
 
     # A browser with no session, a different session, or a different owner sees only the link.
@@ -796,7 +796,7 @@ def signoff_isolation(page, run, slug, second_origin):
     # Read the same run while the decision is still on screen.
     before = read(f"""
         SELECT count(*) FILTER (WHERE kind='signoff_approved'), count(*) FILTER (WHERE kind='reply'),
-               (SELECT count(*) FROM signoff_inline_attempts WHERE run_id='{run}')
+               (SELECT count(*) FROM audit WHERE action='request.password_try' AND run_id='{run}')
         FROM workflow_run_events WHERE run_id='{run}'""")
     print("Postgres before click (approvals, replies, attempts):", before)
     assert before == [0, 0, 0]

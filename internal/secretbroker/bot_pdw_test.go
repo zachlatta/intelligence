@@ -372,7 +372,7 @@ func TestPaseoBotTurnPDWProposesByNameOrNotAtAll(t *testing.T) {
 					t.Error("a refused proposal cost the turn's reads their child")
 				}
 				var n int
-				if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE kind = 'deny' AND detail LIKE '%bot:alpha-bot%'`).Scan(&n); err != nil || n < len(namedCalls) {
+				if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'secret.deny' AND data->>'detail' LIKE '%bot:alpha-bot%'`).Scan(&n); err != nil || n < len(namedCalls) {
 					t.Errorf("%d refusals in the audit, %v", n, err)
 				}
 				if _, err := client.PDW(ctx, PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodGet, Path: "/api/approval-token-requests/abcdefghij234567"}); err != nil {

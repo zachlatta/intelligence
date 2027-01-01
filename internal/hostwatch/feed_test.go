@@ -22,7 +22,7 @@ type feedRow struct {
 // feed is the notification feed the phone app streams, oldest first.
 func (f *fixture) feed() []feedRow {
 	f.t.Helper()
-	rows, err := f.d.Owner.Query(context.Background(), `SELECT account_id, kind, conversation_id, title, body, url FROM notification_events ORDER BY id`)
+	rows, err := f.d.Owner.Query(context.Background(), `SELECT account_id, kind, conversation, title, body, url FROM notices WHERE stream_id IS NOT NULL ORDER BY stream_id`)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -131,8 +131,8 @@ func TestFeedGetsAlertAndRecoveryOnceWhilePDWFails(t *testing.T) {
 			if r.Kind != "host_recovered" || r.Conversation != a.Conversation || r.URL != "/bots" || !strings.Contains(r.Title, "box-busy") {
 				t.Errorf("recovery row %+v", r)
 			}
-			if n := f.count(`SELECT count(*) FROM host_silence_alerts a JOIN notification_events x ON x.id = a.alert_event_id
-				JOIN notification_events y ON y.id = a.recovery_event_id WHERE x.kind = 'host_alert' AND y.kind = 'host_recovered'`); n != 1 {
+			if n := f.count(`SELECT count(*) FROM notices a JOIN notices x ON x.id = (a.data->>'event_id')::bigint
+				JOIN notices y ON y.id = (a.data->>'recovery_event_id')::bigint WHERE a.kind IN ('host_silent', 'host_engine_down') AND x.kind = 'host_alert' AND y.kind = 'host_recovered'`); n != 1 {
 				t.Errorf("the alert does not name its feed rows: %d", n)
 			}
 			if len(rec.notices()) != 0 {
@@ -164,7 +164,7 @@ type hanging struct {
 func (h *hanging) Notify(ctx context.Context, _ hostwatch.Notice) error {
 	// what another connection sees while the call is held: only what is committed
 	var n int
-	err := h.f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events`).Scan(&n)
+	err := h.f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notices WHERE stream_id IS NOT NULL`).Scan(&n)
 	if err == nil && n != 1 {
 		err = fmt.Errorf("%d feed rows committed, want 1", n)
 	}
@@ -200,7 +200,7 @@ func TestAHangingPDWNeitherDelaysNorRollsBackTheFeed(t *testing.T) {
 	if got := f.feed(); len(got) != 1 {
 		t.Fatalf("feed after PDW hung: %+v", got)
 	}
-	if n := f.count(`SELECT count(*) FROM host_silence_alerts WHERE alert_sent_at IS NULL AND alert_attempts = 1 AND alert_error <> ''`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'host_silent' AND sent_at IS NULL AND data->>'attempts' = '1' AND data->>'send_error' <> ''`); n != 1 {
 		t.Fatal("the try that ran out of time was not recorded")
 	}
 }
@@ -269,7 +269,7 @@ func TestRecoveryBeforePDWAcceptsSendsOneMessageForBoth(t *testing.T) {
 			t.Errorf("body %q lacks %q", got[0].Body, want)
 		}
 	}
-	if n := f.count(`SELECT count(*) FROM host_silence_alerts WHERE alert_sent_at IS NULL AND recovery_sent_at IS NOT NULL`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM notices WHERE kind = 'host_silent' AND sent_at IS NULL AND data->>'recovery_sent_at' IS NOT NULL`); n != 1 {
 		t.Error("the row does not say only the combined message went out")
 	}
 	if got := f.feed(); len(got) != 2 {
@@ -283,8 +283,9 @@ func TestAnOldRecoveredAlertIsNotSentLate(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	f.exec(`UPDATE hosts SET last_seen = $1`, t0.Add(30*24*time.Hour))
-	f.exec(`INSERT INTO host_silence_alerts (host, last_seen, opened_at, active_runs, notify, alert_attempts, recovered_at)
-		VALUES ('box-busy', $1, $1, 1, true, 10, $2)`, t0.Add(-72*time.Hour), t0.Add(-70*time.Hour))
+	f.exec(`INSERT INTO notices (account_id, kind, incident_key, host, status, created_at, cleared_at, data)
+		SELECT account_id, 'host_silent', 'host_silent:box-busy', host, 'held', $1, $2, jsonb_build_object('last_seen', $1::timestamptz, 'active_runs', 1, 'attempts', 10)
+		FROM host_keys WHERE host = 'box-busy'`, t0.Add(-72*time.Hour), t0.Add(-70*time.Hour))
 	now := t0
 	rec := &recorder{}
 	f.check(f.watcher(rec, &now))

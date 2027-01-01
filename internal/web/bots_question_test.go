@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -57,7 +58,7 @@ func (s *waitingCardSeeder) answered(t *testing.T, run, ask, want string) {
 	if ev := signoffEvents(t, s.Handler, run); ev != "ask,reply" {
 		t.Errorf("events = %s", ev)
 	}
-	if got := s.SQL(t, `SELECT string_agg(action||':'||outcome||':'||ask_event_id, ',') FROM signoff_inline_attempts WHERE run_id=$1`, run); got != "reply:replied:"+ask {
+	if got := s.SQL(t, `SELECT string_agg(concat_ws(':', data->>'decision', data->>'outcome', data->>'ask_event_id'), ',') FROM audit WHERE action='request.password_try' AND run_id=$1`, run); got != "reply:replied:"+ask {
 		t.Errorf("audited decisions = %q", got)
 	}
 	if st := runStatus(t, s.Handler, run); st == workflow.Waiting {
@@ -113,7 +114,7 @@ func TestBotsQuestionAnswers(t *testing.T) {
 		if code, q := s.answer(t, run, "reply", reply); code != http.StatusSeeOther || q.Get("err") != "refused" {
 			t.Errorf("an empty answer = %d %v", code, q)
 		}
-		needsExec(t, s.DB, `DELETE FROM signoff_inline_attempts WHERE run_id=$1`, run)
+		dbtest.EditAudit(t, s.DB.Owner, `DELETE FROM audit WHERE action='request.password_try' AND run_id=$1`, run)
 		_, reply, _ = s.openQuestion(t, run)
 		reply.Set("text", "Only the west bed.")
 		if code, q := s.answer(t, run, "reply", reply); code != http.StatusSeeOther || q.Get("decided") != "reply" {

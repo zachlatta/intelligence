@@ -942,7 +942,7 @@ func (g *pushRig) noLeaks(pages string) {
 	look("the environment", strings.Join(os.Environ(), "\n"), all...)
 	look("the pages", pages, all...)
 	look("the environment of the host's git", gitEnv, app...) // it has the host's key and the grant, and no more
-	for _, table := range []string{"audit_events", "commands", "repo_merge_trains", "repo_queue_settings", "repo_queue_events", "repo_land_requests", "workflow_run_events"} {
+	for _, table := range []string{"audit", "commands", "repo_merge_trains", "repo_queue_settings", "repo_queue_events", "repo_land_requests", "workflow_run_events"} {
 		var text string
 		if err := g.d.Owner.QueryRow(ctx, "SELECT coalesce(string_agg(x::text, ' '), '') FROM "+table+" x").Scan(&text); err != nil {
 			t.Error(g.clean("%s: %v", table, err))
@@ -978,13 +978,13 @@ func TestReleaseLands(t *testing.T) {
 		t.Fatal("the approved change is not on main")
 	}
 	want := "merge_queue.check_login browser done, merge_queue.push_grant host_key done, merge_queue.push host_key done, merge_queue.push_result host_key done"
-	if got := g.one("SELECT string_agg(action||' '||actor_kind||' '||result, ', ' ORDER BY id) FROM audit_events WHERE action IN ('merge_queue.check_login','merge_queue.push_grant','merge_queue.push','merge_queue.push_result')"); got != want {
+	if got := g.one("SELECT string_agg(action||' '||actor_kind||' '||result, ', ' ORDER BY id) FROM audit WHERE action IN ('merge_queue.check_login','merge_queue.push_grant','merge_queue.push','merge_queue.push_result')"); got != want {
 		t.Fatalf("the audit log has %s", got)
 	}
-	if got := g.one("SELECT summary->>'outcome'||' '||(summary->>'tip') FROM audit_events WHERE action='merge_queue.push_result'"); got != "sent "+tip {
+	if got := g.one("SELECT data->>'outcome'||' '||(data->>'tip') FROM audit WHERE action='merge_queue.push_result'"); got != "sent "+tip {
 		t.Fatalf("the push is logged as %s", got)
 	}
-	if got := g.one("SELECT string_agg(DISTINCT summary->>'command', ',') FROM audit_events WHERE action LIKE 'merge_queue.push%'"); got != g.one("SELECT id::text FROM commands WHERE args->>'op' = 'push'") {
+	if got := g.one("SELECT string_agg(DISTINCT data->>'command', ',') FROM audit WHERE action LIKE 'merge_queue.push%'"); got != g.one("SELECT id::text FROM commands WHERE args->>'op' = 'push'") {
 		t.Fatalf("the rows of one push name the commands %s", got)
 	}
 	host, app := g.secrets()
@@ -1159,7 +1159,7 @@ func (g *pushRig) auditFails(action string) {
 	g.t.Helper()
 	g.exec("CREATE TABLE a_test_audit_fails ()") // dbtest sees a new table, and makes this database again
 	g.exec("CREATE FUNCTION a_test_audit_fails() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'no audit row'; END$$")
-	g.exec("CREATE TRIGGER a_test_audit_fails BEFORE INSERT ON audit_events FOR EACH ROW WHEN (NEW.action = '" + action + "') EXECUTE FUNCTION a_test_audit_fails()")
+	g.exec("CREATE TRIGGER a_test_audit_fails BEFORE INSERT ON audit FOR EACH ROW WHEN (NEW.action = '" + action + "') EXECUTE FUNCTION a_test_audit_fails()")
 }
 
 // pushOver hands the change over, and drives the engine only until it queues the push: looking again would
@@ -1391,9 +1391,9 @@ func TestReleaseMainMoved(t *testing.T) {
 	}
 	g.release()
 	g.until("the push is over", func() bool {
-		return g.one("SELECT count(*)::text FROM audit_events WHERE action = 'merge_queue.push_result'") == "1"
+		return g.one("SELECT count(*)::text FROM audit WHERE action = 'merge_queue.push_result'") == "1"
 	})
-	if got := g.one("SELECT result||' '||(summary->>'release_result_code') FROM audit_events WHERE action = 'merge_queue.push_result'"); got != "refused moved" {
+	if got := g.one("SELECT result||' '||(data->>'release_result_code') FROM audit WHERE action = 'merge_queue.push_result'"); got != "refused moved" {
 		t.Fatalf("the push was %s", got)
 	}
 	if _, pushes := g.forge.counts(); pushes != 0 || g.forge.main() != moved {
@@ -1414,7 +1414,7 @@ func TestReleaseLostAnswer(t *testing.T) {
 	if got := g.one("SELECT result->'train'->'push'->>'result' FROM commands WHERE args->>'op' = 'push'"); got != "unknown" {
 		t.Fatalf("the host says %s", got)
 	}
-	if got := g.one("SELECT summary->>'outcome' FROM audit_events WHERE action = 'merge_queue.push_result'"); got != "unknown" {
+	if got := g.one("SELECT data->>'outcome' FROM audit WHERE action = 'merge_queue.push_result'"); got != "unknown" {
 		t.Fatalf("the audit log says %s", got)
 	}
 	g.mu.Lock()
@@ -1500,7 +1500,7 @@ func TestReleaseLostAnswer(t *testing.T) {
 	}
 	g.mu.Unlock()
 	one("a redelivered command")
-	if n := g.one("SELECT count(*)::text FROM audit_events WHERE action = 'merge_queue.push_grant'"); n != "1" {
+	if n := g.one("SELECT count(*)::text FROM audit WHERE action = 'merge_queue.push_grant'"); n != "1" {
 		t.Fatalf("%s permissions to push", n)
 	}
 	g.startBroker(0)
@@ -1625,7 +1625,7 @@ func TestReleaseHostLost(t *testing.T) {
 	if _, pushes := g.forge.counts(); pushes != 0 || g.forge.main() != g.base {
 		t.Fatalf("%d pushes", pushes)
 	}
-	if n := g.one("SELECT count(*)::text FROM audit_events WHERE action = 'merge_queue.resolve_stuck'"); n != "1" {
+	if n := g.one("SELECT count(*)::text FROM audit WHERE action = 'merge_queue.resolve_stuck'"); n != "1" {
 		t.Fatalf("%s rows of the audit log", n)
 	}
 }
@@ -1639,7 +1639,7 @@ func TestReleaseLoginNotRight(t *testing.T) {
 		if a := g.checkLogin(); a.OK || a.Code != code || a.Reason == "" {
 			t.Errorf("%s: %+v", name, a)
 		}
-		if got := g.one("SELECT (summary->>'ok')||' '||(summary->>'release_result_code') FROM audit_events WHERE action = 'merge_queue.check_login' ORDER BY id DESC LIMIT 1"); got != "false "+code {
+		if got := g.one("SELECT (data->>'ok')||' '||(data->>'release_result_code') FROM audit WHERE action = 'merge_queue.check_login' ORDER BY id DESC LIMIT 1"); got != "false "+code {
 			t.Errorf("%s: the audit log has %s", name, got)
 		}
 		if rec := g.browser("/api/queue/settings", landBody(testPassword, g.formToken())); rec.Code != http.StatusConflict {
@@ -1718,7 +1718,7 @@ func TestReleaseGrantAtTheRelay(t *testing.T) {
 	if refs, push := ask(grant(nil, mine)); refs != http.StatusOK || push != http.StatusOK {
 		t.Fatalf("this server's own grant: %d and %d", refs, push)
 	}
-	if got := g.one("SELECT string_agg(result||' '||(summary->>'release_result_code'), ',') FROM audit_events WHERE action = 'merge_queue.push_result'"); got != "refused state_mismatch" {
+	if got := g.one("SELECT string_agg(result||' '||(data->>'release_result_code'), ',') FROM audit WHERE action = 'merge_queue.push_result'"); got != "refused state_mismatch" {
 		t.Fatalf("the audit log has %s", got)
 	}
 	resp := g.asHost(http.MethodGet, "/api/queue/releases/"+command+"/git/info/refs?service=git-receive-pack", map[string]string{"Authorization": ""}, nil)

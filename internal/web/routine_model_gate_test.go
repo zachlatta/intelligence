@@ -173,7 +173,7 @@ func TestSettingsTokens(t *testing.T) {
 		"another provider":          {planTok, plan("claude", false), false},
 		"a routine with a selected": {scopedBotToken(t, h, ts.acct.ID, "workflows", "", "approve"), routine("scout", r.ID, map[string]any{"every": "5h"}), false},
 	} {
-		if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO provider_plan_settings VALUES ('antigravity', false) ON CONFLICT (provider) DO UPDATE SET enabled = false`); err != nil {
+		if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO settings (scope, key, value) VALUES ('provider', 'antigravity', '{"enabled": false}') ON CONFLICT (account_id, scope, key) DO UPDATE SET value = excluded.value`); err != nil {
 			t.Fatal(err)
 		}
 		before := ts.oneText(t, `SELECT count(*) FROM workflow_proposals`)
@@ -188,11 +188,11 @@ func TestSettingsTokens(t *testing.T) {
 	if got := ts.oneText(t, `SELECT status FROM bot_routines WHERE id = $1`, other.ID); got != "active" {
 		t.Errorf("another bot's routine is %q", got)
 	}
-	if got := ts.oneText(t, `SELECT string_agg(DISTINCT concat_ws(':', p.operation, p.auto_approved_action, u.action, u.allowed, p.pre_approval), ' ' ORDER BY concat_ws(':', p.operation, p.auto_approved_action, u.action, u.allowed, p.pre_approval))
-		FROM workflow_proposals p JOIN agent_approval_token_uses u ON u.proposal_id = p.id AND u.token_id = p.decided_agent_token_id`); got != "bot_routine_create:bot_routine_edit:bot_routine_edit:t: bot_routine_update:bot_routine_edit:bot_routine_edit:t: model_group_update:model_group_edit:model_group_edit:t: plan_update:plan_edit:plan_edit:t:" {
+	if got := ts.oneText(t, `SELECT string_agg(DISTINCT concat_ws(':', p.operation, p.auto_approved_action, u.permission, u.result = 'done', p.pre_approval), ' ' ORDER BY concat_ws(':', p.operation, p.auto_approved_action, u.permission, u.result = 'done', p.pre_approval))
+		FROM workflow_proposals p JOIN audit u ON u.action = 'grant.use' AND u.request_id = p.id AND u.grant_id = p.decided_agent_token_id`); got != "bot_routine_create:bot_routine_edit:bot_routine_edit:t: bot_routine_update:bot_routine_edit:bot_routine_edit:t: model_group_update:model_group_edit:model_group_edit:t: plan_update:plan_edit:plan_edit:t:" {
 		t.Errorf("on record: %s", got)
 	}
-	if got := ts.oneText(t, `SELECT count(*) > 5 FROM agent_approval_token_uses WHERE NOT allowed`); got != "true" {
+	if got := ts.oneText(t, `SELECT count(*) > 5 FROM audit WHERE action = 'grant.use' AND result = 'refused'`); got != "true" {
 		t.Error("the refusals are not on record")
 	}
 	// the routine routes take it too, for its bot alone

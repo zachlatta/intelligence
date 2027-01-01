@@ -124,7 +124,7 @@ func TestOnlyTheOwnersPasswordTurnsLandingOn(t *testing.T) {
 		t.Fatalf("the owner's hosts are %s", got)
 	}
 	for _, p := range []string{wrong, testPassword} {
-		if n := g.count(`SELECT (SELECT count(*) FROM repo_queue_events WHERE strpos(text, $1) > 0) + (SELECT count(*) FROM audit_events WHERE strpos(summary::text, $1) > 0)`, p); n != 0 {
+		if n := g.count(`SELECT (SELECT count(*) FROM repo_queue_events WHERE strpos(text, $1) > 0) + (SELECT count(*) FROM audit WHERE strpos(data::text, $1) > 0)`, p); n != 0 {
 			t.Error("a password was kept")
 		}
 	}
@@ -143,7 +143,7 @@ func TestWrongPasswordsForLandingAreCounted(t *testing.T) {
 	for _, p := range []string{"a-made-up-password", testPassword} {
 		g.settings(landBody(p, binding), http.StatusTooManyRequests, "Too many tries. Wait 15 minutes.")
 	}
-	if n := g.count(`SELECT count(*) FROM audit_events WHERE action = 'merge_queue.confirm' AND result = 'refused'`); n != confirmTries || g.gate() != workflow.ReleasesOff {
+	if n := g.count(`SELECT count(*) FROM audit WHERE action = 'merge_queue.confirm' AND result = 'refused'`); n != confirmTries || g.gate() != workflow.ReleasesOff {
 		t.Fatalf("%d refusals are kept", n)
 	}
 	// Turning it off never takes a password.

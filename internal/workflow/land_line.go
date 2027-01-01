@@ -348,7 +348,7 @@ func takenOut(ctx context.Context, tx pgx.Tx, k queueRepo, runID string) (who, w
 // waitTurn refuses a V1 land for now. MoveRun notes it (noteSharedWait), which keeps the run's place, and
 // callLandTurns wakes the run when the branch is free.
 func waitTurn(why string) error {
-	return sharedWait{refusal: &Refusal{Conflict: true, Msg: why + " Do not push. Run this again in a minute, or end your turn: a message says when the branch is free."}, turn: true}
+	return sharedWait{refusal: Refusal{Conflict: true}.saying("%s Do not push. Run this again in a minute, or end your turn: a message says when the branch is free.", why), turn: true}
 }
 
 // noteLandTurn tells the V2 run r once that its land q waits, and why.

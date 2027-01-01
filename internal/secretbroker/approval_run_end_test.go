@@ -60,7 +60,7 @@ func TestPendingApprovalOfAnEndedRunIsNoLongerActionable(t *testing.T) {
 		runs[status], approvals[status] = run, d.ApprovalID
 	}
 	var grantsBefore, eventsBefore int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM secret_grants), (SELECT count(*) FROM secret_events)`).Scan(&grantsBefore, &eventsBefore); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM secret_grants), (SELECT count(*) FROM audit WHERE action LIKE 'secret.%')`).Scan(&grantsBefore, &eventsBefore); err != nil {
 		t.Fatal(err)
 	}
 
@@ -91,7 +91,7 @@ func TestPendingApprovalOfAnEndedRunIsNoLongerActionable(t *testing.T) {
 		}
 	}
 	var grantsAfter, eventsAfter int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM secret_grants), (SELECT count(*) FROM secret_events)`).Scan(&grantsAfter, &eventsAfter); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM secret_grants), (SELECT count(*) FROM audit WHERE action LIKE 'secret.%')`).Scan(&grantsAfter, &eventsAfter); err != nil {
 		t.Fatal(err)
 	}
 	if grantsAfter != grantsBefore || eventsAfter != eventsBefore {

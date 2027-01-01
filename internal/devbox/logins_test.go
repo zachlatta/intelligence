@@ -19,7 +19,7 @@ import (
 
 // A burst box has no PDW login, vault or other login of the account's. These tests check that no
 // run reaches one unless its workflow and repository are recorded as working without them
-// (devbox_allowed_work), whatever the way in.
+// (settings.DevboxWork), whatever the way in.
 
 const (
 	loginsBox   = "devbox-l-1"
@@ -73,7 +73,7 @@ func (f *loginsFixture) load(host string, cpu int) {
 // allow records that the fixture's workflow works on repo without any login.
 func (f *loginsFixture) allow(repo string) {
 	f.t.Helper()
-	f.exec(`INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) VALUES ($1, $2, $3)`, f.accountID, f.workflow, repo)
+	f.allowWork(f.workflow, repo)
 }
 
 // queued is a run waiting on host with dir chosen for it ("": its project is not chosen yet).

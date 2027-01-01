@@ -14,14 +14,13 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Settings (/settings) is the account's own choices over the server's: its burst devbox spend
 // limits and how many devboxes may be active at once, with this month's spend, how many are active
-// and who changed what, whether V1 gates need verdicts, and a link to PDW settings. settings.js saves
-// through PUT /api/devbox/spend-limits/{limit}, PUT /api/devbox/max-active and PUT /api/gate-reviews,
-// which only the owner's browser may.
+// and who changed what, and a link to PDW settings. settings.js saves through
+// PUT /api/devbox/spend-limits/{limit} and PUT /api/devbox/max-active, which only the owner's
+// browser may.
 
 //go:embed settings.html
 var settingsHTML string
@@ -38,7 +37,6 @@ var (
 func (a *app) settingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /settings", a.page(a.settingsPage))
 	mux.HandleFunc("GET /settings.js", settingsScript)
-	mux.HandleFunc("PUT /api/gate-reviews", a.browserWrite(a.saveGateReviews))
 }
 
 func usdText(v float64) string { return fmt.Sprintf("$%.2f", v) }
@@ -98,14 +96,7 @@ func (a *app) settingsPage(v viewer) http.HandlerFunc {
 			Spent, Monthly      float64
 			Limits              []limitForm
 			Changes             []limitChange
-			GateReviews         bool
 		}{Configured: a.devboxRec != nil}
-		var err error
-		if data.GateReviews, err = workflow.GateReviewsEnforced(r.Context(), v.pool, v.acct.ID); err != nil {
-			log.Printf("settings page: %v", err)
-			http.Error(w, "could not read the settings", http.StatusInternalServerError)
-			return
-		}
 		if a.devboxRec != nil {
 			var active int
 			limits, err := a.devboxRec.SpendLimits(r.Context(), v.acct.ID)

@@ -100,7 +100,5 @@ func (e *Engine) decideScheduleTx(ctx context.Context, tx pgx.Tx, account int64,
 	if err != nil {
 		return false, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events(proposal_id,account_id,kind,actor,revision,on_behalf_of,at,caller)
-        VALUES ($1,$2,$3,$4,$5,false,$6,$7)`, id, account, kind, by, rev, now, audit.Caller(ctx))
-	return false, err
+	return false, audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: kind, Actor: by, Revision: rev})
 }

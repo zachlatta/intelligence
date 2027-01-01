@@ -3,10 +3,12 @@ package webpush
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/audit"
@@ -21,11 +23,12 @@ const StreamClientFreshTTL = 2 * time.Minute
 // Emergency events keep Urgency = "urgent" so older app versions still treat them as urgent.
 const AlertLevelEmergency = "emergency"
 
-// NotificationEvent is a single event written to notification_events and streamed over SSE to
+// NotificationEvent is a single notice (a row of notices with a place in the stream), streamed over SSE to
 // native clients such as the Intelligence Android app (shown as standard Android notifications).
 type NotificationEvent struct {
-	ID                int64  `json:"id"`
-	Kind              string `json:"kind"`
+	ID   int64  `json:"id"`
+	Kind string `json:"kind"`
+	// ConversationID is that of BotID or RunID when left out.
 	ConversationID    string `json:"conversationId"`
 	ConversationTitle string `json:"conversationTitle"`
 	Title             string `json:"title"`
@@ -37,7 +40,7 @@ type NotificationEvent struct {
 	Urgency string `json:"urgency,omitempty"`
 	// AlertLevel is "" or "emergency" (top level above urgent).
 	AlertLevel string `json:"alertLevel,omitempty"`
-	// Actions are the notice's buttons (notification_events.actions), as on a Web Push Message.
+	// Actions are the notice's buttons (notices.actions), as on a Web Push Message.
 	Actions []Action `json:"actions,omitempty"`
 	// AvatarShape and AvatarColor are a bot's character (bot.Look) for native conversation bubbles, as /bots draws it;
 	// BotEmoji and AvatarTone its picture in an app from before characters. All are hydrated when streaming from the bots table and omitted for non-bot events; older clients ignore them.
@@ -46,14 +49,17 @@ type NotificationEvent struct {
 	AvatarShape string    `json:"avatarShape,omitempty"`
 	AvatarColor string    `json:"avatarColor,omitempty"`
 	CreatedAt   time.Time `json:"createdAt"`
+	// BotID is the bot, or RunID the workflow run, that the notice is about.
+	BotID string `json:"-"`
+	RunID string `json:"-"`
 	// TurnID is the bot turn that sends the notice while it runs, MessageID the bot message it is about:
-	// the notice counts as read once that message is (the notification_event_reads view).
+	// the notice counts as read once that message is (SettleReads).
 	TurnID    string `json:"-"`
 	MessageID int64  `json:"-"`
-	// AskEventID is the ask a workflow_ask notice is about (workflow_run_events.id), which alerts once;
-	// AskEscalated says that this notice is an escalation of it, which may alert again.
-	AskEventID   int64 `json:"-"`
-	AskEscalated bool  `json:"-"`
+	// DedupeKey is what is told once for each account; a second notice with it fails.
+	DedupeKey string `json:"-"`
+	// Data is what only its kind has (notices.data).
+	Data map[string]any `json:"-"`
 }
 
 func normalizeUrgencyAndLevel(u, level string) (string, string) {
@@ -75,8 +81,10 @@ type RowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// RecordEvent inserts a notification event for accountID and announces it on Postgres NOTIFY
-// in the same statement/transaction so SSE clients wake up only after commit.
+// RecordEvent writes a notice for accountID, at the end of the stream to its devices, and announces it on
+// Postgres NOTIFY in the same statement/transaction so SSE clients wake up only after commit. It waits for its bot and
+// its run before it takes its place: a device goes on from the last place it has, so a notice that waited with a
+// place could be passed by a later one and never be sent. So take the locks you need before you call it, not after.
 func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev NotificationEvent) (int64, error) {
 	if accountID == 0 || q == nil {
 		return 0, nil
@@ -89,35 +97,88 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 	if actions == nil {
 		actions = []Action{}
 	}
+	conversation := strings.TrimSpace(ev.ConversationID)
+	switch {
+	case conversation != "":
+	case ev.BotID != "":
+		conversation = "bot-" + ev.BotID
+	case ev.RunID != "":
+		conversation = "workflow-" + ev.RunID
+	}
+	data := map[string]any{"conversation_title": strings.TrimSpace(ev.ConversationTitle)}
+	if tag := strings.TrimSpace(ev.Tag); tag != "" {
+		data["tag"] = tag
+	}
+	maps.Copy(data, ev.Data)
 	urgency, alertLevel := normalizeUrgencyAndLevel(ev.Urgency, ev.AlertLevel)
+	if alertLevel != "" {
+		urgency = alertLevel
+	}
 	var id int64
 	var ignored string
-	err := q.QueryRow(ctx, `WITH ins AS (
-		INSERT INTO notification_events
-			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions, turn_id, message_id, ask_event_id, ask_escalated)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, nullif($14, '')::uuid, $15, nullif($16::bigint, 0), $17)
+	err := q.QueryRow(ctx, `WITH bot AS MATERIALIZED (SELECT FROM bots WHERE id = nullif($10, '')::uuid FOR KEY SHARE),
+	run AS MATERIALIZED (SELECT FROM workflow_runs WHERE id = nullif($13, '')::uuid FOR KEY SHARE),
+	place AS (SELECT nextval('notices_id_seq') AS id WHERE (SELECT count(*) FROM bot) + (SELECT count(*) FROM run) >= 0), ins AS (
+		INSERT INTO notices (id, stream_id, account_id, kind, dedupe_key, status, urgency, conversation, title, body, url, actions,
+			bot_id, turn_id, message_id, run_id, created_at, sent_at, data)
+		SELECT id, id, $1, $2, nullif($3, ''), 'sent', $4, $5, $6, $7, $8, $9,
+			nullif($10, '')::uuid, nullif($11, '')::uuid, nullif($12::bigint, 0), nullif($13, '')::uuid, $14, $14, $15 FROM place
 		RETURNING id
 	)
-	SELECT ins.id, pg_notify('fleet', $12)::text FROM ins`,
+	SELECT ins.id, pg_notify('fleet', $16)::text FROM ins`,
 		accountID,
 		strings.TrimSpace(ev.Kind),
-		strings.TrimSpace(ev.ConversationID),
-		strings.TrimSpace(ev.ConversationTitle),
+		ev.DedupeKey,
+		urgency,
+		conversation,
 		strings.TrimSpace(ev.Title),
 		strings.TrimSpace(ev.Body),
 		strings.TrimSpace(ev.URL),
-		strings.TrimSpace(ev.Tag),
-		urgency,
-		alertLevel,
-		createdAt,
-		fleet.NotificationsTopic(accountID),
 		actions,
+		ev.BotID,
 		ev.TurnID,
 		ev.MessageID,
-		ev.AskEventID,
-		ev.AskEscalated,
+		ev.RunID,
+		createdAt,
+		data,
+		fleet.NotificationsTopic(accountID),
 	).Scan(&id, &ignored)
 	return id, err
+}
+
+// Execer is satisfied by both *pgxpool.Pool and pgx.Tx.
+type Execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// SettleReads writes read_at on the notices of the account's bots that the owner has read by now, on any device: the
+// notice's own message is read (bot_reads), or the bot was read after the notice, has nothing unread and is not
+// still writing. bot "" is all of them. Notices of runs have no read state. A notice that another transaction is
+// changing right now is waited for, or with wait false left to the next call. A stream waits: another stream may
+// have stored the read and not committed it yet, and its own device must hear of it too.
+func SettleReads(ctx context.Context, q Execer, account int64, bot string, now time.Time, wait bool) error {
+	lock := "FOR UPDATE OF e SKIP LOCKED"
+	if wait {
+		lock = "ORDER BY e.id FOR UPDATE OF e"
+	}
+	_, err := q.Exec(ctx, `UPDATE notices n SET read_at = $3 FROM (
+		SELECT e.id FROM bot_reads rd
+		JOIN notices e ON e.account_id = rd.account_id AND e.bot_id = rd.bot_id AND e.stream_id IS NOT NULL AND e.read_at IS NULL
+		WHERE rd.account_id = $1 AND ($2 = '' OR rd.bot_id = nullif($2, '')::uuid) AND (
+			EXISTS (SELECT 1 FROM bot_messages m
+				WHERE m.id = e.message_id AND m.bot_id = rd.bot_id AND m.role = 'bot' AND m.id <= rd.last_read_message_id)
+			OR EXISTS (SELECT 1 FROM bot_messages m
+				WHERE m.turn_id = e.turn_id AND m.bot_id = rd.bot_id AND m.role = 'bot' AND m.created_at >= e.created_at
+					AND m.id <= rd.last_read_message_id)
+			OR (rd.updated_at >= e.created_at
+				AND NOT EXISTS (SELECT 1 FROM bot_unread_messages x WHERE x.bot_id = rd.bot_id)
+				-- its message may still be on the way
+				AND NOT EXISTS (SELECT 1 FROM bot_turns t
+					WHERE t.bot_id = rd.bot_id AND t.status IN ('starting', 'running')
+						AND (t.id = e.turn_id OR (e.turn_id IS NULL AND t.created_at <= e.created_at)))))
+		`+lock+`) r
+		WHERE n.id = r.id`, account, bot, now)
+	return err
 }
 
 // UpsertStreamClient records a connected SSE notification client in notification_stream_clients.

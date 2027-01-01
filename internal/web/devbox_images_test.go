@@ -61,7 +61,7 @@ func imageBucket(t *testing.T, f *devboxMonitorFixture, publishers ...string) *h
 // the summary.
 func auditedImages(t *testing.T, d dbtest.DB, account int64) []string {
 	t.Helper()
-	rows, err := d.Owner.Query(t.Context(), `SELECT concat_ws(' ', action, object_type, object_id, actor_kind, actor_id, summary::text) FROM audit_events
+	rows, err := d.Owner.Query(t.Context(), `SELECT concat_ws(' ', action, object_kind, object_id, actor_kind, actor_id, data::text) FROM audit
 		WHERE account_id = $1 AND result = 'done' AND action IN ('devbox_image.register', 'devbox_image.activate', 'runtime_image.publish') ORDER BY id`, account)
 	if err != nil {
 		t.Fatal(err)

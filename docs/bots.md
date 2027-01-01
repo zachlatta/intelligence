@@ -141,13 +141,13 @@ with JSON `{"error":"...","code":"held_back"}` without storing a delivery or con
 rate-limit quota, so a caller can tell a held-back alert apart from auth errors. A device whose
 next step depends on acceptance must send `"urgency": "urgent"`, since quiet hours hold back
 `"normal"` alerts while never holding back `"urgent"` alerts. Accepted alerts write a
-`notification_events` row (`kind = 'bot_alert'`, `conversation_id = 'bot-<bot id>'`,
+row of `notices` (`kind = 'bot_alert'`, `conversation = 'bot-<bot id>'`,
 `url = '/bots/<slug>'`, device name in the title), notify SSE phone clients, and dispatch Web Push
 under a detached context without starting any turn or workflow run; repeating `id` (including
 concurrently) returns the first result without sending twice. A 2xx response promises durable
 Postgres storage, Postgres `NOTIFY` to live SSE clients (with `Last-Event-ID` catch-up), and
 detached best-effort Web Push dispatch (a server crash between commit and push dispatch can still
-miss Web Push while the stored row stays in `notification_events`). It does not promise phone
+miss Web Push while the stored row stays in `notices`). It does not promise phone
 connectivity, third-party push relay receipt, OS/DND override, an Android banner while that bot's
 chat is open on screen (device alerts are not written as chat messages and the app suppresses
 banners for the visible chat), or that unread earlier alerts for the same bot stay separate
@@ -378,7 +378,7 @@ behind a reply, marked "Next, after this reply", has **Send now**, **Edit** and 
 - *Edit* keeps the message's files and its place. *Remove* deletes the message, and its turn when that has no other;
   the notice offers to put its words back in the box.
 - *Other pages* hear of it by the stream's `edited` and `removed`; one that was away hears when it is back. These come from
-  `audit_events` (`bot_message.edit`, `bot_message.remove`: which message, never its words), which also keeps
+  `audit` (`bot_message.edit`, `bot_message.remove`: which message, never its words), which also keeps
   a removed message from coming back when a device that never heard it was sent sends it again.
 - *On a server from before this* the messages are as they were changed; a page that is open on it does not hear of changes.
 
@@ -1139,7 +1139,7 @@ turn settling asks for the next as soon as it is due:
   "Done" (other approvals it checks itself). These shared rules are no
   longer than they were before replies had details (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
   Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
-  their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
+  their phone or browser last reported when they sent a bot a message (`settings`, scope `owner`). When the home
   zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests, and an example shows how to write both
   to the owner (a message for someone else gives only the time where they or the place are; commands, schedules and files keep their format). With no
   zone known, neither is given. Both are in the turn, not in the rules that `prompt_rules_hash` covers, and
@@ -1324,7 +1324,7 @@ turn settling asks for the next as soon as it is due:
 - **Notices of failed turns and goal pauses.** `bot_turns.failure_notice_state`, and for a goal's pause
   `bot_goal_events.pause_notice_state`, distinguishes policy suppression from quiet-hours deferral and delivery.
   The first decision time (`failure_notice_recorded_at`, `pause_notice_recorded_at`) survives later delivery.
-  The notice sent is in `notification_events`, by `failure_event_id`, `start_event_id` (a failed or delayed
+  The notice sent is in `notices`, by `failure_event_id`, `start_event_id` (a failed or delayed
   start) or `pause_event_id`. A shared outage notice can precede a terminal failure. These times are of the
   record, not of delivery to a device.
 - **How fast bots start.** Each owner message names its turn, so the last 24 hours are one query. A message to
@@ -1378,9 +1378,9 @@ turn settling asks for the next as soon as it is due:
   settings or by approving a proposal — never by an agent or agent token alone). A bot without
   permission gets a 403 telling it to use `urgent`, and nothing is sent or lowered. Emergency
   notices are never held back by `notify_policy`, `quiet_hours`, prior ordinary/urgent notices in
-  the turn, or an open decision; platform alerts never use `emergency`. On the wire
-  (`notification_events`), emergency events keep `urgency = "urgent"` and set
-  `alert_level = "emergency"` (`alertLevel: "emergency"` in SSE JSON) so older app versions (v3)
+  the turn, or an open decision; platform alerts never use `emergency`. An emergency has
+  `urgency = 'emergency'` in `notices`. The stream sends it as `urgency: "urgent"` with
+  `alertLevel: "emergency"`, so older app versions (v3)
   still treat them as urgent rather than normal.
 - **A turn never pushes to GitHub** (`internal/hostclient/bot_push.go`): a Factory Task does. The shared prompt says so, and the env of the agent of a turn on a
   host has git refuse such a push in one sentence that names a Factory Task (`GIT_CONFIG_PARAMETERS`, a `pushInsteadOf` for each form of a GitHub
@@ -1787,7 +1787,7 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   so a grant for some runs never reaches a bot. Without `bot_edit`, a token cannot make a primary
   bot, and cannot change the files or add routines of the primary bot (403); what it writes is
   `external_untrusted`. Every use, allowed or refused, is in
-  `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`,
+  `audit` (`grant.use`, with `bot_id` and `permission` `bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`,
   `bot_file_put`, `bot_file_delete`, `bot_routine_create`, `bot_routine_update`, `bot_routine_delete`,
   `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`, `bot_reflect`,
   `bot_gate_test`, `bot_gate_test_command` or, with no `bot_id`, `bot_host_turns`);
@@ -1855,7 +1855,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/request` `{"id", "op", "why", "answer"?, "carrier"?, "old"?}` | the turn's host | 200 `{"id"}`: `done` or `drop` closes the request of message `id`, which the turn's bot carries (Still open, below); 404 when another bot carries it, 409 when it has closed, is busy or, for `done`, was sent again. Any bot may settle an old request whose end is `unknown` (Old requests, below): then `"already": true` says that the same had been done before. With `"old": true` no other request is touched, whoever carries it, and `drop` is refused |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/checks` `{"ask", "requests"?, "access"?, "queue"?: {"repo", "mode"}}` | the turn's host | 201 a live check of what the turn is about to ask the owner about (Check before asking, above): `{"id", "needsOwner", "items", "ownerSaid", "questions"?, "next"}`; 404 a request that is not the account's |
-| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?, "check"?}`, or `{"withdraw", "withdrawReason"?}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; `request` is the id of the proposal, permission request or run at its sign-off that a `decision` is about; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` row of `notices` (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary, 1 urgent and 1 emergency a turn (429); `emergency` needs `allow_emergency_notices` (403) |
 | `POST /api/bot-turns/{id}/sql` `{"query", "limit"?}` | the active container turn's host with its bound run token and container ID | same account-wide read-only query, limits and response as `POST /api/sql` |
 | `POST /api/bot-gates/{id}/sql` `{"query", "limit"?}` | the host running that gate, with its container's run token and container ID | the same, for a container bot's running gate |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
@@ -2506,7 +2506,7 @@ decision as summed up) and how many more turns bots may start in it.
   database default stays `false` for older servers. Existing bots keep their setting through
   updates, archiving, restoration and undo. With it off, even the owner cannot wake the bot in a
   topic. Its prompt omits Channels and its Channels routes return 403.
-- *Pause bot wakes* applies to the whole account (`bot_comms_settings.bot_comms_paused`, on
+- *Pause bot wakes* applies to the whole account (`settings`, scope `channels`, key `bot_wakes`, on
   initially and when there is no row). While paused, a bot's post is saved and wakes nobody.
   The owner can still wake bots that allow it. Only the signed-in owner can change either
   switch. Agent tokens and proposals that specify `commsWakesEnabled` on create or update
@@ -2680,7 +2680,7 @@ grants, across turns, with no token to keep:
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval
   and privileged-proposal guards, rate limits, `Idempotency-Key`). The server finds the bot from the turn and the session from the bot; the
   caller names neither. The run page and the orchestrator name the agent as `bot:<slug>`, each use
-  is in `agent_approval_token_uses` with `bot_turn_id`, and a launched run's
+  is in `audit` (`grant.use`) with `turn_id`, and a launched run's
   `workflow_runs.agent_token_id` is the session. Without a live session the routes answer 401.
   `intelligence bot session status` says what it allows and until when.
 - **Repository setup.** Ask a bot to set up `github.com/example/demo`. It launches

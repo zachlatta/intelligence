@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -123,13 +124,13 @@ func approvalWaits(ctx context.Context, tx pgx.Tx, r run) error {
 	}
 	if fix {
 		return conflict("Not approved: %s cannot be shown as the run has it (%s). Reply to send the run back to fix that: it is read again when the run comes back to this sign-off.",
-			runner.EnvironmentFile, reason)
+			audit.Words(runner.EnvironmentFile), reason)
 	}
 	if reason != "" {
 		reason = " (" + reason + ")"
 	}
 	return conflict("Not approved: Intelligence has not read yet whether this change changes %s%s. It reads it again by itself, at most %d more times, and says so when it could not: "+
-		"look again in a few minutes.", runner.EnvironmentFile, reason, moreReadings)
+		"look again in a few minutes.", audit.Words(runner.EnvironmentFile), reason, moreReadings)
 }
 
 const (

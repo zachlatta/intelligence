@@ -99,7 +99,7 @@ func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, account
 	if convTitle == "" {
 		convTitle = "Workflow run"
 	}
-	ev.ConversationID, ev.ConversationTitle = "workflow-"+runID, clipRunes(convTitle, 60)
+	ev.RunID, ev.ConversationTitle = runID, clipRunes(convTitle, 60)
 	ev.Title, ev.Body, ev.URL, ev.Tag, ev.Actions, ev.CreatedAt = msg.Title, msg.Body, msg.URL, msg.Tag, msg.Actions, e.Now()
 	event, err := webpush.RecordEvent(ctx, tx, accountID, ev)
 	if err != nil {

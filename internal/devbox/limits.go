@@ -1,6 +1,7 @@
 package devbox
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/settings"
 )
 
 // LimitName is one of an account's two devbox spend limits.
@@ -41,7 +43,7 @@ func (e *LargeRaiseError) Error() string {
 }
 
 // SpendLimits are an account's devbox limits: MonthlyUSD, BoxUSD and MaxActive (boxes at once) are in
-// force, each the one its owner saved (devbox_spend_limits) or else the server's.
+// force, each the one its owner saved (settings.DevboxLimits) or else the server's.
 type SpendLimits struct {
 	MonthlyUSD       float64  `json:"monthlyUsd"`
 	BoxUSD           float64  `json:"boxUsd"`
@@ -89,14 +91,19 @@ func (r *Reconciler) SpendLimits(ctx context.Context, accountID int64) (SpendLim
 func (r *Reconciler) spendLimits(ctx context.Context, q queryRunner, accountID int64) (SpendLimits, error) {
 	l := SpendLimits{ServerMonthlyUSD: orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD), ServerBoxUSD: orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD),
 		ServerMaxActive: orDefault(r.MaxActiveBoxes, DefaultMaxActiveBoxes)}
-	err := q.QueryRow(ctx, `SELECT monthly_usd, box_usd, max_active, auto_approve FROM devbox_spend_limits WHERE account_id = $1`, accountID).
-		Scan(&l.SavedMonthlyUSD, &l.SavedBoxUSD, &l.SavedMaxActive, &l.AutoApprove)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	var saved settings.DevboxLimits
+	if _, err := settings.Get(ctx, q, accountID, &saved); err != nil {
 		return SpendLimits{}, err
 	}
+	l.SavedMonthlyUSD, l.SavedBoxUSD, l.SavedMaxActive, l.AutoApprove = saved.MonthlyUSD, saved.BoxUSD, saved.MaxActive, saved.AutoApprove
 	l.MonthlyUSD, l.BoxUSD = orServer(l.SavedMonthlyUSD, l.ServerMonthlyUSD), orServer(l.SavedBoxUSD, l.ServerBoxUSD)
 	l.MaxActive = orServer(l.SavedMaxActive, l.ServerMaxActive)
 	return l, nil
+}
+
+// saved is what the owner saved of l, as it is stored.
+func (l SpendLimits) saved() settings.DevboxLimits {
+	return settings.DevboxLimits{MonthlyUSD: l.SavedMonthlyUSD, BoxUSD: l.SavedBoxUSD, MaxActive: l.SavedMaxActive, AutoApprove: l.AutoApprove}
 }
 
 func orServer[T int | float64](saved *T, server T) T {
@@ -120,7 +127,7 @@ func checkLimitUSD(usd float64) error {
 
 // SaveSpendLimit saves one of the account's limits, or with a nil usd clears it, so the server's
 // value applies. A large raise (LargeRaiseFactor, LargeRaiseUSD) not confirmed is a LargeRaiseError.
-// It records the change in devbox_spend_limit_changes; by names who made it. A running box keeps
+// It records the change in audit (settings.changed); by names who made it. A running box keeps
 // the cap it was ordered with, so lowering a limit never stops one.
 func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by string, name LimitName, usd *float64, confirmed bool) (SpendLimits, error) {
 	if name != LimitMonthly && name != LimitBox {
@@ -141,9 +148,9 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 		if err != nil {
 			return err
 		}
-		saved, inForce, server := &l.SavedMonthlyUSD, &l.MonthlyUSD, l.ServerMonthlyUSD
+		saved, inForce, server, field := &l.SavedMonthlyUSD, &l.MonthlyUSD, l.ServerMonthlyUSD, "monthly_usd"
 		if name == LimitBox {
-			saved, inForce, server = &l.SavedBoxUSD, &l.BoxUSD, l.ServerBoxUSD
+			saved, inForce, server, field = &l.SavedBoxUSD, &l.BoxUSD, l.ServerBoxUSD, "box_usd"
 		}
 		old, from, to := *saved, *inForce, orServer(usd, server)
 		*saved, *inForce = usd, to
@@ -155,14 +162,24 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 			return &LargeRaiseError{FromUSD: from, ToUSD: to}
 		}
 		now := r.now()
-		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limits (account_id, monthly_usd, box_usd, updated_at, updated_by)
-			VALUES ($1, $2, $3, $4, $5)
-			ON CONFLICT (account_id) DO UPDATE SET monthly_usd = $2, box_usd = $3, updated_at = $4, updated_by = $5`,
-			accountID, l.SavedMonthlyUSD, l.SavedBoxUSD, now, by); err != nil {
+		if err := settings.PutField(ctx, tx, accountID, l.saved(), field, by, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_changes (account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at, caller)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, accountID, string(name), old, usd, server, by, now, audit.Caller(ctx)); err != nil {
+		who := audit.Actor{Kind: audit.ActorBrowser, ID: by}
+		if a := audit.ActorFrom(ctx); audit.Caller(ctx) != nil {
+			who = audit.Actor{Kind: a.Kind, ID: cmp.Or(a.ID, by)}
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(accountID), Actor: who, Client: audit.Caller(ctx),
+			Action: "settings.changed", ObjectType: "spending_limit", ObjectID: "devbox_" + string(name),
+			Summary: map[string]any{
+				"limit":      string(name),
+				"changed_by": by,
+				"before":     map[string]any{"usd": old, "in_force_usd": from},
+				"after":      map[string]any{"usd": usd, "in_force_usd": to},
+				"server_usd": server,
+			},
+		}); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))
@@ -175,7 +192,7 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 }
 
 // SaveAutoApprove enables or disables guarded auto-approve for burst devbox proposals of
-// accountID. Default is off (false). Every change is recorded in audit_events.
+// accountID. Default is off (false). Every change is recorded in audit.
 func (r *Reconciler) SaveAutoApprove(ctx context.Context, accountID int64, by string, enabled bool) (SpendLimits, error) {
 	var after SpendLimits
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
@@ -193,10 +210,7 @@ func (r *Reconciler) SaveAutoApprove(ctx context.Context, accountID int64, by st
 			return nil
 		}
 		now := r.now()
-		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limits (account_id, auto_approve, updated_at, updated_by)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (account_id) DO UPDATE SET auto_approve = $2, updated_at = $3, updated_by = $4`,
-			accountID, enabled, now, by); err != nil {
+		if err := settings.PutField(ctx, tx, accountID, l.saved(), "auto_approve", by, now); err != nil {
 			return err
 		}
 		if err := audit.RecordTx(ctx, tx, audit.Entry{
@@ -223,11 +237,9 @@ func (r *Reconciler) SaveAutoApprove(ctx context.Context, accountID int64, by st
 }
 
 // publishServerLimitsTx writes the server's own limits where SQL can read them
-// (devbox_spend_limit_server), when they differ from what is there.
+// (settings.DevboxServerLimits), when they differ from what is there.
 func (r *Reconciler) publishServerLimitsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
-	_, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_server AS s (monthly_usd, box_usd, updated_at, max_active) VALUES ($1, $2, $3, $4)
-		ON CONFLICT (only_row) DO UPDATE SET monthly_usd = $1, box_usd = $2, updated_at = $3, max_active = $4
-		WHERE (s.monthly_usd, s.box_usd, s.max_active) IS DISTINCT FROM ($1, $2, $4)`,
-		orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD), orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD), now, orDefault(r.MaxActiveBoxes, DefaultMaxActiveBoxes))
-	return err
+	boxes := orDefault(r.MaxActiveBoxes, DefaultMaxActiveBoxes)
+	return settings.PutChanged(ctx, tx, settings.Server, settings.DevboxServerLimits{MonthlyUSD: orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD),
+		BoxUSD: orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD), MaxActive: &boxes}, "", now)
 }

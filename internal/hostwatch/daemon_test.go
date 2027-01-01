@@ -95,15 +95,14 @@ func TestDisconnectedDaemonWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	// not show it (the host was never silent)
 	reader := dbtest.Reader(t, f.d, "box-busy")
 	var kinds string
-	if err := reader.QueryRow(ctx, `SELECT string_agg(kind || ':' || (recovery_sent_at IS NOT NULL)::text, ',' ORDER BY id) FROM host_silence_alerts`).Scan(&kinds); err != nil {
+	if err := reader.QueryRow(ctx, `SELECT string_agg(kind || ':' || (data->>'recovery_sent_at' IS NOT NULL)::text, ',' ORDER BY id) FROM notices WHERE stream_id IS NULL`).Scan(&kinds); err != nil {
 		t.Fatal(err)
 	}
-	if kinds != "daemon:true" {
+	if kinds != "host_engine_down:true" {
 		t.Fatalf("alerts = %q, want one recovered daemon alert", kinds)
 	}
-	var banners int
-	if err := reader.QueryRow(ctx, `SELECT count(*) FROM host_silence_current`).Scan(&banners); err != nil || banners != 0 {
-		t.Fatalf("silent-host banner shows a daemon disconnect: %d %v", banners, err)
+	if banners := bannerOf(t, reader); len(banners) != 0 {
+		t.Fatalf("silent-host banner shows a daemon disconnect: %v", banners)
 	}
 	if err := db.CheckContract(ctx, f.d.Owner, f.d.Readonly); err != nil {
 		t.Fatal(err)

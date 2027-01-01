@@ -106,7 +106,7 @@ func (e *Engine) ResolveStuckTrain(ctx context.Context, a QueueActor, id, why st
 			text += ". Nobody watched the deployment: check it yourself"
 		}
 	}
-	return e.changeQueue(ctx, k, a, "merge_queue.resolve_stuck", "settings", "", text, func(tx pgx.Tx, _ queueSettings) error {
+	return e.changeQueue(ctx, k, a, "merge_queue.resolve_stuck", "settings", "", text, withoutWhy(text, why), func(tx pgx.Tx, _ queueSettings) error {
 		t, err := e.stuckTrain(ctx, tx, k, id, " FOR UPDATE OF t")
 		if err != nil {
 			return err

@@ -73,8 +73,8 @@ func TestQueuedSizeFailureAlertsTheRunOwner(t *testing.T) {
 		WHERE e.run_id = $1 AND e.kind = 'error' AND e.text = r.error`, run); n != 1 {
 		t.Error("missing size failure event")
 	}
-	if n := g.count(`SELECT count(*) FROM workflow_run_failure_alerts a JOIN workflow_runs r ON r.id = a.run_id
-		WHERE a.run_id = $1 AND a.error = r.error`, run); n != 1 {
+	if n := g.count(`SELECT count(*) FROM notices a JOIN workflow_runs r ON r.id = a.run_id
+		WHERE a.kind = 'run.failed' AND a.run_id = $1 AND a.data->>'error' = r.error`, run); n != 1 {
 		t.Error("missing failure alert for the answer-expected run")
 	}
 	if n := g.count(`SELECT count(*) FROM scheduler_decisions WHERE run_id = $1 AND outcome = 'failed'`, run); n != 1 {

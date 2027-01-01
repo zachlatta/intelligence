@@ -102,13 +102,13 @@ func TestHostsGoneOnPurposeDoNotAlert(t *testing.T) {
 				rec := &recorder{}
 				w := f.watcher(rec, &now)
 				f.check(w)
-				if n := f.count(`SELECT count(*) FROM host_silence_alerts`); n != 0 || len(rec.notices()) != 0 || len(f.feed()) != 0 {
+				if n := f.count(`SELECT count(*) FROM notices WHERE stream_id IS NULL`); n != 0 || len(rec.notices()) != 0 || len(f.feed()) != 0 {
 					t.Fatalf("%d alerts, sent %+v, feed %+v", n, rec.notices(), f.feed())
 				}
 				// the same hosts alert once they are ordinary ones
 				f.exec(`UPDATE hosts SET archived_at = NULL, intermittent = false, ephemeral = false, draining = false`)
 				f.check(w)
-				if n := f.count(`SELECT count(*) FROM host_silence_alerts`); n != 2 {
+				if n := f.count(`SELECT count(*) FROM notices WHERE stream_id IS NULL`); n != 2 {
 					t.Fatalf("%d alerts for two ordinary hosts", n)
 				}
 			})
