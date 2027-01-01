@@ -68,7 +68,7 @@ func TestShellOnDocker(t *testing.T) {
 		}))
 		c.GatewayURL = "http://" + at.String()
 		c.Policy = netfw.Policy{Gateway: []netfw.Endpoint{{Prefix: netip.PrefixFrom(at.Addr(), at.Addr().BitLen()), Ports: []uint16{at.Port()}}}}
-		c.Engine, c.Network, c.Binary = runner.Docker{}, fence, bin
+		c.Engine, c.Network, c.Binary, c.ShellPoll = runner.Docker{}, fence, bin, 200*time.Millisecond
 	}, nil)
 	acct := g.h.acct.ID
 	_, digest, _ := strings.Cut(image, "@")
@@ -80,22 +80,27 @@ func TestShellOnDocker(t *testing.T) {
 	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE runtime_images SET image_ref = $1`, image); err != nil {
 		t.Fatal(err)
 	}
-	if err := ch.broker.PutRoot(t.Context(), acct, secretbroker.PDWRootName, []byte("example-issuer")); err != nil {
-		t.Fatal(err)
+	issuer := func() {
+		t.Helper()
+		if err := ch.broker.PutRoot(t.Context(), acct, secretbroker.PDWRootName, []byte("example-issuer")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := ch.admin.CreateCatalog(t.Context(), acct, "owner", secretbroker.CatalogEntry{Name: "pdw", Engine: "pdw"}); err != nil {
 		t.Fatal(err)
 	}
-	go func() { // the owner, who says yes to PDW in the first shell once it has been refused there
+	owner := func(first func()) { // says yes to PDW in the next shell once it has been refused there
+		asked.Store(false)
 		for t.Context().Err() == nil {
 			var id string
 			if asked.Load() && g.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM shell_approval_status WHERE actionable`).Scan(&id) == nil {
+				first()
 				_ = ch.admin.DecideApproval(t.Context(), acct, "owner", id, true)
 				return
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-	}()
+	}
 	gone := func(t *testing.T, wantReason string, wantCode int) {
 		t.Helper()
 		var id, reason string
@@ -124,6 +129,37 @@ func TestShellOnDocker(t *testing.T) {
 			t.Errorf("left its directory (%v)", err)
 		}
 	}
+
+	// PDW in the catalog with no issuer behind it, from the start and from the owner's yes on: the shell
+	// works, and no agent is told to use PDW.
+	const callPDW = `pdw() { curl -s -H "Authorization: Bearer $INTELLIGENCE_RUN_TOKEN" "$INTELLIGENCE_GATEWAY_URL/pdw/api/tools"; }
+`
+	const noneTold = `
+sleep 3; find ~ -name CLAUDE.md -o -name AGENTS.md -o -name GEMINI.md; echo usable`
+	unconfigured := func(what, script, want, says string, approvals int) {
+		t.Helper()
+		var out, errb bytes.Buffer
+		code, err := g.m.Shell(t.Context(), runner.ShellSpec{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader(callPDW + script + noneTold)})
+		var asked int
+		if qerr := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM shell_approval_status`).Scan(&asked); qerr != nil {
+			t.Fatal(qerr)
+		}
+		if err != nil || code != 0 || out.String() != want || !strings.Contains(errb.String(), says) || asked != approvals {
+			t.Errorf("%s = %d %v, asked %d times\n%s\n%s", what, code, err, asked, out.String(), errb.String())
+		}
+		gone(t, runner.ShellExit, 0)
+	}
+	unconfigured("with no issuer", `pdw | grep -o intelligence_not_configured`, "intelligence_not_configured\nusable\n", "read-only PDW: not available", 0)
+	issuer()
+	go owner(func() {
+		if _, err := g.d.Owner.Exec(t.Context(), `DELETE FROM secret_broker_roots`); err != nil {
+			t.Error(err)
+		}
+	})
+	unconfigured("with the issuer gone at the yes", `for i in $(seq 100); do pdw | grep -q intelligence_not_configured && echo unconfigured && break; sleep 0.2; done`,
+		"unconfigured\nusable\n", " alone: read-only PDW", 1)
+	issuer()
+	go owner(func() {})
 
 	var out, errb bytes.Buffer
 	code, err := g.m.Shell(t.Context(), runner.ShellSpec{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader(`pwd

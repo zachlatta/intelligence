@@ -345,3 +345,69 @@ func TestShellPDW(t *testing.T) {
 		t.Errorf("with a grant of its repository: %+v %v", tok, err)
 	}
 }
+
+// PDW in the catalog with no engine or no issuer behind it is no question for the owner: a yes would open
+// nothing. A shell hears that it is not available, and may ask once it is configured.
+func TestShellPDWThatIsNotConfigured(t *testing.T) {
+	t.Parallel()
+	for name, unconfigure := range map[string]func(*testing.T, pdwFixture){
+		"no engine": func(_ *testing.T, f pdwFixture) { f.b.PDW = nil },
+		"no issuer": func(t *testing.T, f pdwFixture) {
+			if _, err := f.d.Owner.Exec(ctx, `DELETE FROM secret_broker_roots WHERE name = $1`, PDWRootName); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setupPDW(t, "")
+			engine := f.b.PDW
+			f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "github.com/acme/lib"})
+			asks, _, asksGW := f.shell(t, "github.com/acme/app")
+			granted, _, grantedGW := f.shell(t, "github.com/acme/lib")
+			opening := func(id string) string {
+				t.Helper()
+				ds, err := f.b.Evaluate(ctx, 1, Owner{ShellID: id}, []Requested{{Name: "pdw"}})
+				if err != nil || len(ds) != 1 {
+					t.Fatalf("%+v %v", ds, err)
+				}
+				return ds[0].Status
+			}
+			asked := func() (n int) {
+				t.Helper()
+				if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_approvals WHERE shell_id IS NOT NULL`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			unconfigure(t, f)
+			for id, gw := range map[string]string{asks: asksGW, granted: grantedGW} {
+				if got := opening(id); got != "unavailable" {
+					t.Errorf("as it opens: %q", got)
+				}
+				if _, err := f.b.PDWToken(ctx, toolCall(gw, "sql")); !errors.Is(err, ErrEngine) {
+					t.Errorf("a call: %v", err)
+				}
+			}
+			if n := asked(); n != 0 {
+				t.Errorf("asked the owner %d times for what does not work", n)
+			}
+
+			f.b.PDW = engine
+			if err := f.b.PutRoot(ctx, 1, PDWRootName, []byte(fakeIssuerToken)); err != nil {
+				t.Fatal(err)
+			}
+			if a, g := opening(asks), opening(granted); a != "awaiting_approval" || g != "granted" || asked() != 1 {
+				t.Errorf("configured: %q and %q, asked %d times", a, g, asked())
+			}
+			_, err := f.b.PDWToken(ctx, toolCall(asksGW, "sql"))
+			if err := f.admin.DecideApproval(ctx, 1, "owner", pendingOf(t, "configured", err), true); err != nil {
+				t.Fatal(err)
+			}
+			unconfigure(t, f) // after the yes
+			if _, err := f.b.PDWToken(ctx, toolCall(asksGW, "sql")); !errors.Is(err, ErrEngine) || opening(asks) != "unavailable" {
+				t.Errorf("approved, then not configured: %v", err)
+			}
+		})
+	}
+}

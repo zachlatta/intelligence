@@ -129,6 +129,9 @@ func (b *Broker) shellSecret(ctx context.Context, q querier, rt root, name strin
 // shellPDWPolicy is a shell's PDW reach: read, whatever the grant allows.
 func (b *Broker) shellPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwPolicy, error) {
 	r, err := b.shellAsk(ctx, b.DB, rt.AccountID, rt.Owner, pol.name)
+	if err == nil {
+		err = b.pdwConfigured(ctx, rt.AccountID)
+	}
 	if err == nil && r.approval != "none" {
 		err = b.shellApproved(ctx, b.DB, rt.AccountID, rt.Owner, r)
 	}
@@ -137,6 +140,19 @@ func (b *Broker) shellPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pd
 	}
 	pol.access = "read"
 	return pol, nil
+}
+
+// pdwConfigured is ErrEngine when there is no PDW engine, or no issuer of the account's behind it. The
+// owner is asked for nothing then: their yes would open nothing.
+func (b *Broker) pdwConfigured(ctx context.Context, account int64) error {
+	if b.PDW == nil {
+		return ErrEngine
+	}
+	_, err := b.Root(ctx, account, PDWRootName)
+	if errors.Is(err, ErrNotFound) {
+		return ErrEngine
+	}
+	return err
 }
 
 // evaluateShell is Evaluate for a shell that opens: what each secret it names comes to, asking the owner
@@ -152,11 +168,11 @@ func (b *Broker) evaluateShell(ctx context.Context, account int64, o Owner, reqs
 		}
 		d := Decision{Name: req.Name, Status: "granted"}
 		r, err := b.shellAsk(ctx, b.DB, account, o, req.Name)
+		if err == nil && r.Engine == "pdw" {
+			d.Access, err = "read", b.pdwConfigured(ctx, account)
+		}
 		if err == nil {
 			d.Delivery, d.Approval = r.delivery, r.approval
-			if r.Engine == "pdw" {
-				d.Access = "read"
-			}
 			switch r.approval {
 			case "per_run":
 				err = b.shellApproved(ctx, b.DB, account, o, r)
@@ -174,6 +190,8 @@ func (b *Broker) evaluateShell(ctx context.Context, account int64, o Owner, reqs
 			if r.ID == "" {
 				d.Status = "unknown"
 			}
+		case errors.Is(err, ErrEngine):
+			d.Status = "unavailable"
 		case err != nil:
 			return nil, err
 		}

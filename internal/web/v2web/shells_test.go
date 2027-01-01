@@ -39,7 +39,7 @@ func newShellRig(t *testing.T) shellRig {
 	g.h, g.d = app.DBServer(t, func(c *Config) {
 		c.GitHubAccess, c.SecretRequests, c.PublicURL = demoAccess{}, g.b, "https://intelligence.example.com"
 	})
-	g.b.DB = dbtest.SecretBroker(t, g.d)
+	webtest.ConfigurePDW(t, g.b, g.d, g.h.Account.ID)
 	return g
 }
 

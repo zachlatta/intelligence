@@ -55,7 +55,8 @@ type ShellSession struct {
 }
 
 // ShellAccess is what one secret, or PDW, comes to for a session: the secret broker's word (granted,
-// awaiting_approval, per_use, denied or unknown), or ShellUnavailable when it gave none.
+// awaiting_approval, per_use, denied or unknown), or ShellUnavailable when it gave none or PDW is not
+// configured.
 type ShellAccess struct {
 	Name   string `json:"name"`
 	PDW    bool   `json:"pdw,omitempty"`
@@ -68,8 +69,9 @@ const (
 	shellGranted     = "granted"
 )
 
-// shellPDWName is in a session's IODir once its PDW works: the runner then tells the agents to use it.
-const shellPDWName = "pdw-ready"
+// shellPDWName is in a session's IODir once its PDW is granted or approved: the runner then looks whether
+// it works, and tells the agents to use it when it does.
+const shellPDWName = "pdw-allowed"
 
 // ShellSpec is whose streams a shell gets, and where it starts.
 type ShellSpec struct {
@@ -241,7 +243,7 @@ func (m *Manager) Shell(ctx context.Context, spec ShellSpec) (code int, err erro
 		return -1, err
 	}
 	if pdw == shellGranted {
-		if err := m.readyShellPDW(r); err != nil {
+		if err := m.allowShellPDW(r); err != nil {
 			return -1, err
 		}
 	}
@@ -299,7 +301,7 @@ func (s ShellSession) accessLines(server string) []string {
 		case "unknown":
 			lines = append(lines, name+": not in the account's secret catalog")
 		default:
-			lines = append(lines, name+": not available, the server's secret broker gave no answer")
+			lines = append(lines, name+": not available, not configured on the server or its secret broker gave no answer")
 		}
 	}
 	if len(waits) > 0 {
@@ -308,8 +310,8 @@ func (s ShellSession) accessLines(server string) []string {
 	return lines
 }
 
-// readyShellPDW tells r's runner that its PDW works.
-func (m *Manager) readyShellPDW(r *run) error {
+// allowShellPDW tells r's runner that its PDW is granted or approved.
+func (m *Manager) allowShellPDW(r *run) error {
 	return writeFileAtomic(filepath.Join(r.dir, "io", shellPDWName), nil, 0o600)
 }
 
@@ -335,7 +337,7 @@ func (m *Manager) awaitShellPDW(r *run) (stop func()) {
 				r.st.RunID + "'"}, &out) != nil || len(out.Rows) == 0 || len(out.Rows[0]) == 0 || out.Rows[0][0] == "pending" {
 				continue // asked again: the server may only be restarting
 			}
-			if out.Rows[0][0] == "approved" && m.readyShellPDW(r) != nil {
+			if out.Rows[0][0] == "approved" && m.allowShellPDW(r) != nil {
 				continue
 			}
 			return
@@ -616,11 +618,6 @@ func (c *Config) runShell(ctx context.Context, getenv func(string) string, stdin
 			return 1, err
 		}
 	}
-	if stop, err := c.startupOncePDWWorks(); err != nil {
-		return 1, err
-	} else {
-		defer stop()
-	}
 	if err := skipOnboarding(c.home()); err != nil {
 		return 1, err
 	}
@@ -634,6 +631,7 @@ func (c *Config) runShell(ctx context.Context, getenv func(string) string, stdin
 	if err := c.originThroughGateway(ctx); err != nil {
 		return 1, fmt.Errorf("making origin the gateway: %w", err)
 	}
+	defer c.startupOncePDWWorks(ctx)()
 	argv := []string{"bash"}
 	if addr != "" {
 		argv = append([]string{c.RuntimeEnv}, argv...)
@@ -656,31 +654,60 @@ func (c *Config) runShell(ctx context.Context, getenv func(string) string, stdin
 	return 0, nil
 }
 
-// startupOncePDWWorks tells the agents to use PDW (PDWStartup) when the host says that it works: now, or
-// once the owner approves it. Until then they would only be refused. stop ends the wait.
-func (c *Config) startupOncePDWWorks() (stop func(), err error) {
-	if !c.PDW {
-		return func() {}, nil
+// startupOncePDWWorks tells the agents to use PDW (PDWStartup) once it works: the host says that it is
+// granted or approved (shellPDWName), and PDW itself answers through the relay. Until then they would only
+// be refused, as with no issuer configured behind a grant. PDW that is granted from the start is looked at before
+// it returns, so that the shell's first agent is told. stop ends the wait.
+func (c *Config) startupOncePDWWorks(ctx context.Context) (stop func()) {
+	if !c.PDW || c.relay == "" {
+		return func() {}
 	}
-	ready := func() bool { _, err := os.Lstat(filepath.Join(c.IO, shellPDWName)); return err == nil }
-	if ready() {
-		return func() {}, addStartup(c.home())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	tell := func() bool {
+		works := c.pdwWorks(ctx)
+		if works {
+			_ = addStartup(c.home()) // without them the shell goes on, and its pdw works all the same
+		}
+		return works
 	}
-	quit, done := make(chan struct{}), make(chan struct{})
+	allowed := func() bool { _, err := os.Lstat(filepath.Join(c.IO, shellPDWName)); return err == nil }
+	if allowed() && tell() {
+		cancel()
+		return func() {}
+	}
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t := time.NewTicker(500 * time.Millisecond)
-		defer t.Stop()
-		for !ready() {
-			select {
-			case <-quit:
+		for !allowed() {
+			if sleepFor(ctx, 500*time.Millisecond) != nil {
 				return
-			case <-t.C:
 			}
 		}
-		_ = addStartup(c.home()) // the shell goes on without: its pdw works all the same
+		for wait := time.Second; !tell(); wait = min(2*wait, time.Minute) {
+			if sleepFor(ctx, wait) != nil {
+				return
+			}
+		}
 	}()
-	return func() { close(quit); <-done }, nil
+	return func() { cancel(); <-done }
+}
+
+// pdwWorks is whether PDW answers this shell: its list of tools, which needs the approval, the engine and
+// the issuer that any call does.
+func (c *Config) pdwWorks(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+c.relay+"/pdw/api/tools", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+PDWClientName+":"+RelayPlaceholder)
+	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 // addStartup adds PDWStartup to each of StartupFiles, after what the person has written there.

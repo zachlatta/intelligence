@@ -330,7 +330,7 @@ type Decision struct {
 	Name string `json:"name"`
 	// Status: granted (delivered on fetch), awaiting_approval (per_run, not yet decided), per_use
 	// (each fetch asks), denied (Zach refused it for this run), ungranted (requested, not granted:
-	// an ask for Zach) or unknown (not in the catalog).
+	// an ask for Zach) or unknown (not in the catalog). A shell's PDW is unavailable when it is not configured.
 	Status     string `json:"status"`
 	Delivery   string `json:"delivery,omitempty"`
 	Approval   string `json:"approval,omitempty"`

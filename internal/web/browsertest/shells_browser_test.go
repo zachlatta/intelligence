@@ -28,7 +28,8 @@ func TestShellsPageBrowser(t *testing.T) {
 				HeaderName: "Authorization", HeaderScheme: "Bearer"}); err != nil {
 				t.Fatal(err)
 			}
-			broker := &secretbroker.Broker{DB: dbtest.SecretBroker(t, d)}
+			broker := &secretbroker.Broker{}
+			webtest.ConfigurePDW(t, broker, d, h.Account.ID)
 			shell := func(id, repo string, secrets ...string) []string {
 				t.Helper()
 				if _, err := d.Owner.Exec(t.Context(), `INSERT INTO shell_sessions (id, account_id, host, repo_url, image)

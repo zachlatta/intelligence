@@ -127,6 +127,9 @@ type shellRig struct {
 	access []ShellAccess
 	pdw    string
 	asked  any // the secrets it was asked for
+	// gateway is what the gateway answers a PDW call with (0: 200), and pdwCalls how many it had.
+	gateway  int
+	pdwCalls int
 
 	mu     sync.Mutex
 	opened int
@@ -183,6 +186,14 @@ func newShellRig(t *testing.T, mod ...func(*HostConfig)) *shellRig {
 			}
 			_ = json.NewEncoder(w).Encode(ShellSession{ID: id, Image: shellImage + strings.Repeat("1", 64), Repo: repo, Providers: []string{"claude", "codex"}, Access: g.access})
 			g.asked = in["secrets"]
+		case p == "/pdw/api/tools":
+			g.pdwCalls++
+			if !strings.Contains(r.Header.Get("Authorization"), "igt_shell") {
+				http.Error(w, "not the shell's token", http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(max(g.gateway, http.StatusOK))
+			_, _ = io.WriteString(w, `{}`)
 		case p == "/api/sql":
 			_ = json.NewEncoder(w).Encode(map[string]any{"rows": [][]any{{g.pdw}}})
 		case strings.HasSuffix(p, "/credentials"):
@@ -207,7 +218,7 @@ func newShellRig(t *testing.T, mod ...func(*HostConfig)) *shellRig {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	g.state = state
-	cfg := HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil }, GatewayURL: "http://gateway.invalid",
+	cfg := HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil }, GatewayURL: hs.URL,
 		Engine: g.eng, Network: g.net, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})), Logf: t.Logf}
 	for _, f := range mod {
 		f(&cfg)
@@ -358,7 +369,59 @@ func TestShellTellsAgentsOfPDWOnceItWorks(t *testing.T) {
 			if files != want || !strings.Contains(out, c.want) || (c.want == none) != strings.HasSuffix(out, "url:\n") || !strings.Contains(errb, c.says) {
 				t.Errorf("told %d agents, want %d: %q; said %q", files, want, out, errb)
 			}
+			g.mu.Lock()
+			calls := g.pdwCalls
+			g.mu.Unlock()
+			if want == 0 && calls != 0 {
+				t.Errorf("called PDW %d times before the owner's yes", calls)
+			}
 			g.gone(t, ShellExit, 0.0)
+		})
+	}
+}
+
+// A grant or a yes is no working PDW: with no engine or issuer behind it the shell goes on, and no agent is
+// told to use what would only fail. Once it works, they are told.
+func TestShellTellsNoAgentOfPDWThatDoesNotWork(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		status, decision string
+		gateway          int
+		works            bool
+	}{
+		"granted, not configured":    {"granted", "", http.StatusServiceUnavailable, false},
+		"approved, not configured":   {shellWaits, "approved", http.StatusServiceUnavailable, false},
+		"approved, refused":          {shellWaits, "approved", http.StatusForbidden, false},
+		"granted, configured later":  {"granted", "", http.StatusServiceUnavailable, true},
+		"approved, configured later": {shellWaits, "approved", http.StatusServiceUnavailable, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newShellRig(t, func(c *HostConfig) { c.ShellPoll = 20 * time.Millisecond })
+			g.access, g.pdw, g.gateway = []ShellAccess{{Name: "pdw", PDW: true, Status: c.status}}, c.decision, c.gateway
+			script := "sleep 1; find ~ -name CLAUDE.md -o -name AGENTS.md -o -name GEMINI.md; echo usable; exit 6"
+			if c.works {
+				g.eng.inside = func(string) {
+					time.AfterFunc(700*time.Millisecond, func() {
+						g.mu.Lock()
+						defer g.mu.Unlock()
+						g.gateway = 0
+					})
+				}
+				script = "test ! -e ~/.claude/CLAUDE.md && echo none; for i in $(seq 200); do test -s ~/.gemini/GEMINI.md && break; sleep 0.1; done; grep -c '^# Startup' ~/.claude/CLAUDE.md; echo usable; exit 6"
+			}
+			code, out, errb, err := g.shell(t.Context(), script, "")
+			want := map[bool]string{false: "usable\n", true: "none\n1\nusable\n"}[c.works]
+			if err != nil || code != 6 || out != want {
+				t.Errorf("shell = %d %v: %q, want %q; said %q", code, err, out, want, errb)
+			}
+			g.mu.Lock()
+			calls := g.pdwCalls
+			g.mu.Unlock()
+			if calls == 0 {
+				t.Error("nothing looked whether PDW works")
+			}
+			g.gone(t, ShellExit, 6.0)
 		})
 	}
 }

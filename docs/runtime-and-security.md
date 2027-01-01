@@ -2050,8 +2050,11 @@ directory and credential. The code is `internal/runner/shell.go`.
   - Standing PDW is no yes to a shell: the owner gave that to V2 workflows.
   - An entry that is delivered into a container (`exec_env`, `tmpfs_file`) is refused without asking.
 
-  The agents' startup instructions say to use PDW (Tools and PDW, above) only once it works: from the start
-  when it is granted, or within seconds of the yes, after whatever the person has written there. An agent that was open already
+  The agents' startup instructions say to use PDW (Tools and PDW, above) only once it works: it is granted or
+  approved, and then PDW itself has answered this shell (`GET /pdw/api/tools` through the relay). That is as the shell
+  opens when it is granted, or within seconds of the yes, after whatever the person has written there. With no PDW
+  engine, or no issuer, in the secret broker the owner is asked for nothing, the terminal says that PDW is not
+  available, and the shell goes on. When that comes after the yes, the agents are told nothing until PDW answers. An agent that was open already
   reads them when it next starts. A secret broker from before shells refuses all three; the agents work all the same.
 - **The terminal.** `docker exec` puts the terminal in raw mode, follows its size and passes the shell's exit
   status on. `TERM` and `COLORTERM` go in; a `TERM` that the image does not know becomes
