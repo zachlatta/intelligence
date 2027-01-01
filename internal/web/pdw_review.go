@@ -66,7 +66,7 @@ func strictMetaPolicy(cfg Config) string {
 		"default-src 'none'",
 		"script-src 'self'",
 		"style-src 'self' 'unsafe-inline'", // styles are written into the pages in many places, and run nothing
-		"img-src 'self' data: blob: https://" + sharedImageHost,
+		"img-src 'self' data: blob: https://" + strings.Join(sharedImageHosts, " https://"),
 		"media-src 'self' blob:",
 		"font-src 'self'",
 		"manifest-src 'self'",

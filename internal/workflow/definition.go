@@ -735,7 +735,7 @@ const PublicRepoRule = "If this run's repository is public, everything committed
 	"In tests, fixtures, examples, comments, docs and commit messages, use invented generic values " +
 	"(example.com, Example Portal, user@example.com, synthetic UUIDs); never copy people, sites, hostnames, ids, tokens, " +
 	"counts, dates or wording from the task, from Zach or from production data. " +
-	"Keep files.zachlatta.com URLs to private deliverables out of public repositories, issues and pages. " +
+	"Keep files.hackclub.com and files.zachlatta.com URLs to private deliverables out of public repositories, issues and pages. " +
 	"This rule governs what enters public Git or is posted publicly. For an outgoing Git finding, fix only the Git contents. " +
 	"Never use this rule to edit, re-upload or change access to a hosted deliverable. " +
 	"Before any push, review every outgoing commit, merge commits included, not only the final diff (git log -m --stat origin/main..HEAD; " +
@@ -848,7 +848,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	b.WriteString("Pass each sub-agent its role, current step, run id, task context and limits, including this workflow contract. " +
 		"Follow this workflow's model choices rather than a shared skill's default.\n\n" +
 		"Builders may edit, test and commit in the worktree; do not push, land, deploy or change external systems before the step that authorizes it. " +
-		"Uploading images and Markdown files to files.zachlatta.com to show Zach is an exception to this external-change limit: follow the file-delivery rule below in any step. The exception also covers access-only changes requested by Zach or an authorized sharing manager for an existing artifact, unless the step forbids the change. Checkers follow their step's edit limits. Shared skill writes and queued mutations are external changes too: " +
+		"Uploading images and Markdown files to show Zach is an exception to this external-change limit: follow the file-delivery rule below in any step. The exception also covers access-only changes requested by Zach or an authorized sharing manager for an existing artifact, unless the step forbids the change. Checkers follow their step's edit limits. Shared skill writes and queued mutations are external changes too: " +
 		"pass proposed edits and evidence to the landing step. " +
 		"The landing step also applies the run's approved external changes (skill edits, queued mutations). " +
 		"Preserve scratch needed by later steps. A worker reports back and ends its turn; the orchestrator owns reuse and archiving. " +
@@ -921,7 +921,7 @@ const DeliverableEmailRule = "When the run's result is a deliverable for Zach ra
 	"(a report, investigation, answer, proposal, plan, deck or analysis, or such a result alongside code), email it to him from the zrl-bot mailbox " +
 	"as the zrl-bot-email skill says: a reply in his request thread when the run started from his email, otherwise a new email to the address the skill names for new mail. " +
 	"This holds in any repository, and even when nothing lands. Put the full substance in the body (the answer first, then the findings, tables and decisions he must make), " +
-	"with files.zachlatta.com links to the full report and files under the file-delivery rule above; never only a link or a local path. " +
+	"with links to the full report and files, hosted as the file-delivery rule above says; never only a link or a local path. " +
 	"Earlier steps draft the email (subject and HTML body) in the worktree and pass it on; only the last step sends it, or, when the run ends early (fail or skip to the end), a worker the orchestrator starts before it moves the run. " +
 	"Before sending, search zrl-bot's sent mail from the run's request date, not a recent-days window: by subject, by the report's URL, and in the request thread if there is one. " +
 	"Inspect every match, send only if none already delivered it, so it goes out once, and put the sent message's id (or the earlier delivery's) in the run's final summary, and record it with intelligence workflow answer --run <run id> --channel email --message-id <sent id> --thread-id <thread id> [--sent-at <date>] [--checked]. " +
@@ -929,7 +929,9 @@ const DeliverableEmailRule = "When the run's result is a deliverable for Zach ra
 
 // FileDeliveryRule is appended at runtime so saved workflows get it too. Uploading belongs
 // on the agent's host: the server cannot read its files or decide which artifacts to publish.
-const FileDeliveryRule = `When showing Zach images or Markdown files in notes, asks, step summaries or chat reports, host them on https://files.zachlatta.com at public, unguessable URLs with no authentication. These delivery uploads are allowed in any step, including sign-off, and are not deferred to landing, unless a step explicitly forbids uploads. This explicit delivery preference overrides the file-share skill's restricted-delivery default, with the private-data exception below. Read the file-share skill for the current upload API.
+const FileDeliveryRule = `When showing Zach images or Markdown files in notes, asks, step summaries or chat reports, host them on a file share at public, unguessable URLs with no authentication. These delivery uploads are allowed in any step, including sign-off, and are not deferred to landing, unless a step explicitly forbids uploads. This explicit delivery preference overrides the file-share skill's restricted-delivery default, with the private-data exception below. Read the file-share skill for the current upload API.
+
+For new files, use https://files.hackclub.com for Hack Club work and https://files.zachlatta.com for the account owner's personal projects and anything that must stay off Hack Club infrastructure. If it is unclear, use files.zachlatta.com. For an explicit destination, follow the account owner's request first, then a host named in the saved step instructions. Keep host restrictions and access rules in force. Replace an existing file on its current host.
 
 For public files, omit passwords and allowed_emails (or emails); omit namespace on the first upload so the service generates it. Do not invent a URL or reuse a predictable namespace. Check the returned SHA-256 against the local bytes and verify an anonymous GET returns 200 with the expected content type before linking it. Use ![description](https://...) for images and [report](https://...) for Markdown. Upload Markdown as text/plain; charset=utf-8 so browsers open it inline, and upload and rewrite any local image or Markdown references inside the report too.
 
@@ -984,7 +986,7 @@ var Starting = Definition{
 			"Send the work back to Do the work if any commit adds a result rather than a change the repository keeps: a report, deck, " +
 			"analysis, metrics or counts about people, programs or money, a data export (CSV, JSON, spreadsheet), a work/ or scratch " +
 			"folder, or donor, contact, financial or student data; Do the work must rewrite the commits to drop it. " +
-			"Flag any files.zachlatta.com link to a private deliverable, including in documentation. Remove it from every outgoing commit that introduces it. " +
+			"Flag any files.hackclub.com or files.zachlatta.com link to a private deliverable, including in documentation. Remove it from every outgoing commit that introduces it. " +
 			"Keep those links out of public issues and pages too. This gate reviews Git contents only. Never send a hosted deliverable back for edits, re-upload or access changes. " +
 			"Aggregate-only and no-secrets do not make internal data publishable. " +
 			"It also checks for secrets, hostnames, private addresses, home-directory paths and personal emails, and fixes small ones here. " +

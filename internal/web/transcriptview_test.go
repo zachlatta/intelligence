@@ -202,21 +202,28 @@ func TestMarkdownImagesBecomePlaceholders(t *testing.T) {
 
 func TestSharedImagesRenderInlineWithoutAllowingOtherOrigins(t *testing.T) {
 	t.Parallel()
-	url := "https://files.zachlatta.com/unknown-namespace/screenshot.png"
-	html := string(markdown(`![Grid & chart](` + url + `)`))
-	for _, want := range []string{`<img`, `src="` + url + `"`, `alt="Grid &amp; chart"`, `loading="lazy"`, `referrerpolicy="no-referrer"`} {
-		if !strings.Contains(html, want) {
-			t.Errorf("shared image misses %q: %s", want, html)
+	bad := []string{"/home/someone/shot.png", "file:///shot.png", "javascript:alert(1)", "https://hackclub.com/shot.png", "https://example.com/shot.png"}
+	for _, host := range []string{"files.hackclub.com", "files.zachlatta.com"} {
+		url := "https://" + host + "/unknown-namespace/screenshot.png"
+		html := string(markdown(`![Grid & chart](` + url + `)`))
+		for _, want := range []string{`<img`, `src="` + url + `"`, `href="` + url + `"`, `alt="Grid &amp; chart"`, `loading="lazy"`, `referrerpolicy="no-referrer"`} {
+			if !strings.Contains(html, want) {
+				t.Errorf("shared image misses %q: %s", want, html)
+			}
 		}
+		if got := string(markdown(`![a" onerror="x](` + url + `?a=1&b="onload="x)`)); !strings.Contains(got, `<img`) || strings.Contains(got, `" onerror="`) || strings.Contains(got, `"onload="`) {
+			t.Errorf("shared image is not escaped: %s", got)
+		}
+		bad = append(bad,
+			"https://"+host+".evil.example/shot.png", "https://evil"+host+"/shot.png",
+			"https://sub."+host+"/shot.png", "https://"+host+"./shot.png", "https://"+host+":8443/shot.png",
+			"https://"+host+"@example.com/shot.png", "https://someone@"+host+"/shot.png", "https://someone:word@"+host+"/shot.png", "https://@"+host+"/shot.png",
+			"http://"+host+"/shot.png", "//"+host+"/shot.png", "https:/"+host+"/shot.png", "https:"+host+"/shot.png",
+		)
 	}
-	for _, dest := range []string{
-		"/home/someone/shot.png", "file:///shot.png", "javascript:alert(1)",
-		"https://files.zachlatta.com.evil.example/shot.png",
-		"https://files.zachlatta.com@example.com/shot.png",
-		"http://files.zachlatta.com/shot.png", "//files.zachlatta.com/shot.png",
-	} {
-		if got := string(markdown("![shot](" + dest + ")")); strings.Contains(got, "<img") {
-			t.Errorf("untrusted image loaded: %s", got)
+	for _, dest := range bad {
+		if got := string(markdown("![shot](" + dest + ")")); strings.Contains(got, "<img") || !strings.Contains(got, `class="img"`) {
+			t.Errorf("want %s as a placeholder, got %s", dest, got)
 		}
 	}
 }

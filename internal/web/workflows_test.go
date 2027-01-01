@@ -604,9 +604,15 @@ func TestWorkflowPages(t *testing.T) {
 
 func TestWorkflowNotesAndStepReportsShowHostedFiles(t *testing.T) {
 	t.Parallel()
-	image := "https://files.zachlatta.com/random-namespace/shot.png"
-	report := "https://files.zachlatta.com/random-namespace/report.md"
-	text := "![Screenshot](" + image + ") [Report](" + report + ")\n\n<script>unsafe()</script>"
+	var text string
+	var wants []string
+	for _, host := range []string{"files.hackclub.com", "files.zachlatta.com"} {
+		image := "https://" + host + "/random-namespace/shot.png"
+		report := "https://" + host + "/random-namespace/report.md"
+		text += "![Screenshot](" + image + ") [Report](" + report + ")\n\n"
+		wants = append(wants, `src="`+image+`"`, `href="`+report+`"`)
+	}
+	text += "<script>unsafe()</script>"
 	event := runEvent{Kind: "next", Text: text}
 	w := httptest.NewRecorder()
 	err := workflowsTmpl.ExecuteTemplate(w, "run", map[string]any{
@@ -620,7 +626,7 @@ func TestWorkflowNotesAndStepReportsShowHostedFiles(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatal(w.Body.String())
 	}
-	for _, want := range []string{`src="` + image + `"`, `href="` + report + `"`} {
+	for _, want := range wants {
 		if n := strings.Count(w.Body.String(), want); n != 3 {
 			t.Errorf("want %q in note, step report and history, got %d", want, n)
 		}

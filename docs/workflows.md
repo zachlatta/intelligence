@@ -3284,7 +3284,7 @@ dropped the earlier one's slide, and a map rebuilt under its old name kept showi
   in `workflow_run_claims`.
 - **Publishing guard.** Every step carries the shared-deliverable rule
   (`workflow.SharedDeliverableRule`): claim before changing anything another run may touch,
-  replace files.zachlatta.com files with `expected_version` and stop on a stale-version refusal
+  replace files on files.hackclub.com and files.zachlatta.com with `expected_version` and stop on a stale-version refusal
   instead of overwriting, and give rebuilt assets whose content changed new file names (a content
   hash or version suffix) so caches cannot show the old one.
 

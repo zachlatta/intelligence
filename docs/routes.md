@@ -816,8 +816,11 @@ origin (another site's request is refused with 403), and those with a body must 
 Pages read through SQL and write through the API (see `AGENTS.md`).
 
 Workflow prompts (including saved workflows) tell agents to publish images and Markdown reports
-to `https://files.zachlatta.com` with public, unguessable links, using the `file-share` skill on
-the agent's host. This overrides the skill's restricted-delivery default. Agents verify the hash
+with public, unguessable links, using the `file-share` skill on the agent's host. New files go to
+`https://files.hackclub.com` for Hack Club work, and to `https://files.zachlatta.com` for the account
+owner's personal projects, for what must stay off Hack Club infrastructure and when it is unclear. The
+account owner's request comes first, then a host that the saved step names. An existing file is replaced
+on its current host. This overrides the skill's restricted-delivery default. Agents verify the hash
 and anonymous access, embed images with Markdown image syntax, and link Markdown reports uploaded
 as `text/plain; charset=utf-8` so they open in the browser. They also rewrite local file references
 inside those reports. File delivery is allowed in any step, including sign-off, unless that step
@@ -847,6 +850,6 @@ first it searches zrl-bot's sent mail from the run's request date (by subject, b
 and in the request thread) and inspects every match. The run's final summary names the sent
 message, or the earlier one that already delivered it. The app never sends mail itself: its only
 mail credential is the read-only token of an email trigger's mailbox (above).
-Notes, step reports and transcripts render file-share images inline; other image origins and local
+Notes, step reports and transcripts render images from both file shares inline; other image origins and local
 paths remain placeholders. Existing local-path notes must be republished by an agent on the host
 that still holds the files; the server cannot recover them from a path alone.
