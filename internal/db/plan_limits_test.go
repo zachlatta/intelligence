@@ -66,3 +66,33 @@ func TestPlanLimits(t *testing.T) {
 	exec("UPDATE plan_fees SET limit_pct=NULL WHERE account_id=1 AND provider='claude'")
 	want(freshReason)
 }
+
+func TestPlanLimitHeaderWindow(t *testing.T) {
+	t.Parallel()
+	tx, exec := frozen(t)
+	exec(`INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES('claude','one',now(),now());
+ INSERT INTO broker_provider_logins(account_id,provider,login,sealed,status,enabled,access_expires_at,enrolled_at,updated_at)
+ VALUES(1,'claude','one','\x00','active',true,now()+interval '1 hour',now(),now());
+ INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
+ SELECT 1,id,1,'claude','claude-opus-5-5','','one','7d' FROM model_groups;
+ INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES(1,'claude','one','USD',30);
+ INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+ VALUES ('claude','one','7d',604800,10,now()+interval '3 days',now(),now());
+ INSERT INTO gateway_login_state(login_id,account_id,last_headers,last_seen_at)
+ SELECT id,account_id,jsonb_build_object('anthropic-ratelimit-unified-5h-utilization','0.30',
+ 'anthropic-ratelimit-unified-5h-reset',extract(epoch from now()+interval '1 hour')::bigint::text),now() FROM broker_provider_logins`)
+	check := func(want bool) {
+		t.Helper()
+		if got := candidateRows(t, tx); len(got) != 1 || got[0].Eligible != want {
+			t.Errorf("want eligible %v, got %+v", want, got)
+		}
+	}
+	check(false)
+	exec("UPDATE plan_fees SET limit_pct=31")
+	check(true)
+	exec("UPDATE plan_fees SET limit_pct=NULL")
+	check(true)
+	exec("UPDATE plan_fees SET limit_pct=30")
+	exec("UPDATE gateway_login_state SET last_headers=last_headers || jsonb_build_object('anthropic-ratelimit-unified-5h-reset','1')")
+	check(true)
+}

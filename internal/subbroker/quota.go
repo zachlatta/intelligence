@@ -33,6 +33,7 @@ const ReservePct = 5
 type Quota struct {
 	Left, Pace float64
 	LimitPct   *int
+	RetryAt    time.Time // last reset among windows at the explicit limit
 }
 
 // Spent puts the default reserve last. Callers exclude an explicit limit
@@ -61,10 +62,11 @@ func (q Quota) Compare(o Quota) int {
 // QuotaHeaders are a login's newest quota headers (gateway_login_state.last_headers) and when they
 // were seen.
 type QuotaHeaders struct {
-	Headers  map[string]string
-	SeenAt   time.Time
-	LimitPct *int
-	Group    string // model-specific window prefix, if any
+	Headers   map[string]string
+	SeenAt    time.Time
+	LimitPct  *int
+	Group     string // model-specific window prefix, if any
+	AllGroups bool   // an implicit default or an unclassified generation
 }
 
 // quotaWindow is what is known of one window. paced: it has a pace. passed: its reset has passed.
@@ -185,13 +187,16 @@ func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[s
 			continue
 		}
 		login := logins[r.login]
-		if group, _, scoped := strings.Cut(r.window, "/"); scoped && group != login.Group {
+		if group, _, scoped := strings.Cut(r.window, "/"); scoped && !login.AllGroups && group != login.Group {
 			continue
 		}
 		h, ok := ws[r.window]
 		switch {
 		case !ok || h.passed || r.seen.After(logins[r.login].SeenAt):
 			w := quotaWindow{left: r.left}
+			if r.reset != nil {
+				w.resetsAt = *r.reset
+			}
 			if r.toRun != nil {
 				w.pace, w.paced = r.left-*r.toRun, true
 			}
@@ -199,13 +204,24 @@ func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[s
 		case r.toRun == nil:
 			continue
 		case !h.paced || *r.toRun == 0: // 0: the reset keeps moving, so the view compares what is left to nothing
-			ws[r.window] = quotaWindow{left: h.left, pace: h.left - *r.toRun, paced: true}
+			h.pace, h.paced = h.left-*r.toRun, true
+			if h.resetsAt.IsZero() && r.reset != nil {
+				h.resetsAt = *r.reset
+			}
+			ws[r.window] = h
 		}
 	}
 	out := make(map[string]Quota, len(logins))
 	for name, ws := range windows {
 		q := quotaOf(ws)
 		q.LimitPct = logins[name].LimitPct
+		if q.LimitPct != nil && *q.LimitPct > 0 {
+			for _, w := range ws {
+				if w.left <= float64(100-*q.LimitPct) && w.resetsAt.After(q.RetryAt) {
+					q.RetryAt = w.resetsAt
+				}
+			}
+		}
 		out[name] = q
 	}
 	return out, err
@@ -217,6 +233,7 @@ type paceReading struct {
 	left          float64
 	toRun         *float64
 	seen          time.Time
+	reset         *time.Time
 }
 
 // usagePace reads the logins' 5h and 7d rows of usage_pace: all of them within wait, or none.
@@ -225,7 +242,7 @@ func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins, l
 	defer cancel()
 	// A configured ceiling still applies when a reading is too old to
 	// establish pace, up to its reset. Keep unconfigured routing unchanged.
-	rows, err := db.Query(ctx, `SELECT c.account,c.window_id,c.remaining_pct,p.window_left_pct::double precision,c.last_observed
+	rows, err := db.Query(ctx, `SELECT c.account,c.window_id,c.remaining_pct,p.window_left_pct::double precision,c.last_observed,c.resets_at
  FROM usage_current c LEFT JOIN usage_pace p USING(provider,account,window_id)
  WHERE c.provider=$1 AND c.account=ANY($2) AND c.remaining_pct IS NOT NULL
  AND (c.account=ANY($3) OR (c.window_id IN ('5h','7d') AND p.remaining_pct IS NOT NULL))`, provider, logins, limited)
@@ -234,6 +251,6 @@ func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins, l
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (paceReading, error) {
 		var r paceReading
-		return r, row.Scan(&r.login, &r.window, &r.left, &r.toRun, &r.seen)
+		return r, row.Scan(&r.login, &r.window, &r.left, &r.toRun, &r.seen, &r.reset)
 	})
 }

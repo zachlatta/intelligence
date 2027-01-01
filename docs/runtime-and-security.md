@@ -1034,8 +1034,14 @@ each CLI behaves behind it.
   left in either window (the reserve; a window that has reset is full) comes after every other, but
   still serves when no other can. An explicit usage limit on Plans overrides this fallback.
   Once any applicable window reaches that limit, even a bound session must move, and
-  a request with no eligible login gets 429. A failed meter query excludes logins with
-  custom limits. The broker also skips capped logins for its starting choice on a devbox.
+  a request blocked by plan limits gets 429 with the earliest retry time across logins.
+  Each login waits for all its limiting windows to reset. A paused plan or an unknown
+  reset gets a one-minute retry. A failed meter query excludes logins with custom limits.
+  A generation whose model cannot be identified checks all pools with a custom limit.
+  Identifiable models check only their own and shared pools.
+  The broker also checks all pools when choosing a devbox default. On sync, a lease
+  marked `noDefault` remains available by login for metering and other pools, but
+  the devbox leaves it out of the top-level credential files.
   A bound session does not move because another login ranks higher,
   only when its own is no longer eligible, or is at the reserve while another eligible one is not.
   Eligible: enabled, not `needs_enroll`, a live access token, and not cooling. A rate-limit or
@@ -1105,8 +1111,9 @@ each CLI behaves behind it.
   5 minutes (`ClaudeMeter`), and writes its `7d` and model-scoped weeks (`fable/7d`) the same way:
   a login the router sends nothing to, or one every run waits on, keeps a current week. A login
   whose token ended or was refused is refreshed by the broker and read once more. Claude's 5-hour
-  window is not written: hosts keep none for Claude, and one only the gateway wrote would go stale
-  between responses and hold the login back. Rows are written
+  window stays in the headers. The `plan_windows` function includes it for explicitly
+  limited logins. The gateway records `headers_at` separately from `last_seen_at` so
+  a response without quota headers cannot make older usage look fresh. Rows are written
   in batches every second; while the database is unreachable they wait in a spool file on local
   disk (`-spool-dir`, bounded by `-spool-max-bytes`; past it, new records are dropped and logged)
   and are replayed once it is back, by this process or the next. A row the database refuses on

@@ -127,7 +127,7 @@ func groupOnHost(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (grou
 		}
 		why := ""
 		if !n.InContainer { // a V2 run's container has a Paseo daemon of its own
-			if why, err = hostModelReason(ctx, tx, host, modelNeed{Provider: candidateString(c, "provider"), Model: candidateString(c, "model"), Who: n.Who}); err != nil {
+			if why, err = hostModelReason(ctx, tx, host, modelNeed{Group: n.Group, Provider: candidateString(c, "provider"), Model: candidateString(c, "model"), Who: n.Who}); err != nil {
 				return g, err
 			}
 		}

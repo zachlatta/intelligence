@@ -336,9 +336,7 @@ func (f *paceFixture) headers(t *testing.T, name string, ws ...window) {
 		h[pre+"reset"] = reset
 	}
 	b, _ := json.Marshal(h)
-	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO gateway_login_state (login_id, account_id, last_headers, last_seen_at)
-		VALUES ($1, $4, $2, $3) ON CONFLICT (login_id) DO UPDATE SET last_headers = EXCLUDED.last_headers, last_seen_at = EXCLUDED.last_seen_at`,
-		f.id[name], b, f.clk.now(), f.acct); err != nil {
+	if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, f.id[name], f.acct, 200, b, f.clk.now()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1171,4 +1169,24 @@ func TestPlanLimitRouting(t *testing.T) {
 		set("a", nil)
 		f.wantPick(t, "session", "", "a", "reset")
 	}
+}
+
+func TestPlanLimitHeaderAge(t *testing.T) {
+	t.Parallel()
+	f := newPaceFixture(t, "claude")
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES ($1,'claude',$2,'USD',30)`, f.acct, f.login("a")); err != nil {
+		t.Fatal(err)
+	}
+	f.headers(t, "a", window{"7d", 20, time.Hour * 24})
+	f.clk.add(time.Minute)
+	f.reading(t, "a", window{"7d", 30, time.Hour * 24}, f.clk.now())
+	f.wantPick(t, "one", "", "b", "newer meter")
+	f.clk.add(time.Minute)
+	if _, err := f.d.Owner.Exec(t.Context(), upsertLoginState, f.id["a"], f.acct, 200, "{}", f.clk.now()); err != nil {
+		t.Fatal(err)
+	}
+	f.wantPick(t, "two", "", "b", "response without quota headers should not undo 30% meter")
+	f.clk.add(time.Minute)
+	f.headers(t, "a", window{"7d", 20, time.Hour * 24})
+	f.wantPick(t, "three", "", "a", "a newer header supersedes the meter")
 }

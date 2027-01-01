@@ -128,8 +128,10 @@ func hostModelReason(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (
 	if !listed {
 		return fmt.Sprintf("%s does not report %s, which this run's %s uses: waiting for a host that has it", host, what, who), nil
 	}
-	if limitedAccount != 0 {
-		return loginRefusal(ctx, tx, limitedAccount, host, n.Provider, n.Model, false, true)
+	// Group candidates already check each login's windows. A capped
+	// active login must not rule out the same model on a standby slot.
+	if limitedAccount != 0 && n.Group == "" {
+		return FixedModelLimitReason(ctx, tx, limitedAccount, host, n.Provider, n.Model)
 	}
 	return "", nil
 }

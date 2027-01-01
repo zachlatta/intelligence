@@ -316,3 +316,63 @@ func TestLeasesAreIssuedWithoutUsagePace(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanLimitInitialLease(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct)
+ SELECT account_id,provider,login,'USD',30 FROM broker_provider_logins WHERE provider='antigravity';
+ INSERT INTO usage_accounts(provider,account,first_seen,last_seen) SELECT provider,login,now(),now() FROM broker_provider_logins WHERE provider='antigravity';
+ INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+ SELECT provider,login,'claude-gpt/5h',18000,30,now()+interval '1 hour',now(),now() FROM broker_provider_logins WHERE provider='antigravity'`); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		leases, err := f.broker.Issue(t.Context(), f.acct, "devbox-1", f.clock.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := false
+		for _, l := range leases {
+			if l.Provider == Antigravity {
+				got = true
+			}
+		}
+		if got != want {
+			t.Errorf("implicit lease present=%v, want %v", got, want)
+		}
+	}
+	check(false)
+	if _, err := f.d.Owner.Exec(t.Context(), "UPDATE plan_fees SET limit_pct=31"); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	// Reissuing after a limit change must not leave the capped login first.
+	if _, err := f.d.Owner.Exec(t.Context(), "UPDATE plan_fees SET limit_pct=30"); err != nil {
+		t.Fatal(err)
+	}
+	syncs, err := f.broker.Sync(t.Context(), f.acct, "devbox-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range syncs {
+		if l.Provider == Antigravity && (!l.NoDefault || l.Active) {
+			t.Error("sync promoted a capped lease")
+		}
+	}
+	f.enrollFirst(t, "next@example.com", "z@example.com")
+	leases, err := f.broker.Issue(t.Context(), f.acct, "devbox-1", f.clock.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range leases {
+		if l.Provider == Antigravity {
+			if l.Login != "z@example.com" {
+				t.Errorf("default is %s", l.Login)
+			}
+			return
+		}
+	}
+	t.Fatal("no alternative lease")
+}

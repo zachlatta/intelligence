@@ -45,6 +45,12 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 	return loginRefusal(ctx, tx, account, host, provider, model, ofGroup, false)
 }
 
+// FixedModelLimitReason checks only explicit plan limits. Pinned bots can
+// start without a reported catalog, but still need this check.
+func FixedModelLimitReason(ctx context.Context, tx pgx.Tx, account int64, host, provider, model string) (string, error) {
+	return loginRefusal(ctx, tx, account, host, provider, model, false, true)
+}
+
 // Fixed models normally have no reserve. A limit entered on Plans also
 // applies to them, while unconfigured logins retain their existing rules.
 func loginRefusal(ctx context.Context, tx pgx.Tx, account int64, host, provider, model string, ofGroup, customOnly bool) (string, error) {
@@ -52,13 +58,23 @@ func loginRefusal(ctx context.Context, tx pgx.Tx, account int64, host, provider,
 	// through the gateway the account's enabled broker logins. A signed-out one is listed to be counted.
 	rows, err := tx.Query(ctx, `SELECT coalesce(p.broken, false) OR coalesce(b.broken, false),
             coalesce(f.limit_pct=0,false),
-			coalesce((SELECT array_agg(c.window_id) FROM usage_current c
+			coalesce((SELECT array_agg(c.window_id) FROM plan_windows($1) c
 				WHERE c.provider = $3 AND c.account = coalesce(p.account, b.login) AND CASE
                   WHEN f.limit_pct IS NOT NULL THEN c.remaining_pct <= 100 - f.limit_pct
                   ELSE NOT $6 AND (c.remaining_pct < $4 OR $5 AND c.remaining_pct <= model_group_reserve_pct())
                     AND (c.resets_at IS NOT NULL OR NOT c.stale) END), '{}') -- what is used up stays so until its reset
-		FROM (SELECT account, status = 'broken' AS broken FROM plan_host_auth
-			WHERE host = $2 AND provider = $3 AND (active OR status = 'broken')) p
+		FROM (
+            SELECT account, status = 'broken' AS broken FROM plan_host_auth
+            WHERE host = $2 AND provider = $3 AND (active OR status = 'broken')
+            UNION
+            -- A late report is not evidence of a login change. Keep the
+            -- latest local identity for explicit limits until a switch.
+            SELECT a.account, false
+            FROM (SELECT account FROM usage_active WHERE host=$2 AND provider=$3 ORDER BY since DESC LIMIT 1) a
+            JOIN plan_fees f ON f.account_id=$1 AND f.provider=$3 AND f.login=a.account AND f.limit_pct IS NOT NULL
+            WHERE NOT EXISTS (SELECT FROM plan_host_auth h WHERE h.host=$2 AND h.provider=$3
+                              AND (h.active OR (h.account=a.account AND h.status='broken')))
+        ) p
 		FULL JOIN (SELECT login, status = 'needs_enroll' OR status = 'refresh_failing' AND access_expires_at <= now()
 				OR coalesce(login_expires_at <= now(), false) AS broken
 			FROM broker_provider_logins WHERE account_id = $1 AND provider = $3 AND enabled
@@ -88,7 +104,7 @@ func loginRefusal(ctx context.Context, tx pgx.Tx, account int64, host, provider,
 	for _, l := range logins {
 		blocked := l.paused
 		for _, w := range l.usedUp {
-			blocked = blocked || plans.WindowCovers(w, model)
+			blocked = blocked || (customOnly && model == "") || plans.WindowCovers(w, model)
 		}
 		limited = limited || blocked
 		if !blocked && !l.broken {

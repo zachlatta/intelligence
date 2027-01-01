@@ -191,6 +191,15 @@ func TestBrokerLogin(t *testing.T) {
 	if _, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude", ""); err == nil {
 		t.Fatal("would fall back to a capped default lease")
 	}
+	if _, err := d.Owner.Exec(ctx, "UPDATE usage_readings SET window_id='fable/7d' WHERE account='roomy@example.com'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude", ""); err == nil {
+		t.Error("unknown model selected a capped lease")
+	}
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude", "claude-opus-5-5"); err != nil || got != "roomy@example.com" {
+		t.Fatalf("unrelated pool: %q %v", got, err)
+	}
 	// A host whose provider is routed through Intelligence's gateway (usage_sources.gateway) must
 	// not be pinned to a local broker lease directory even while it still holds leases for
 	// metering: binding INTELLIGENCE_CREDENTIALS_DIR bypasses the gateway.

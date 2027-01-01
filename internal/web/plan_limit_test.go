@@ -131,3 +131,29 @@ func TestPlanUsageLimitMeter(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanLimitGatewayDisplay(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	seedUsage(t, d)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES(1,'claude','ada@example.com','USD',31);
+ INSERT INTO broker_provider_logins(account_id,provider,login,sealed,access_expires_at,enrolled_at,updated_at)
+ VALUES (1,'claude','ada@example.com','\x00',now(),now(),now());
+ INSERT INTO gateway_login_state(login_id,account_id,last_headers,last_seen_at)
+ SELECT id,account_id,jsonb_build_object('anthropic-ratelimit-unified-5h-utilization','0.31',
+ 'anthropic-ratelimit-unified-5h-reset',extract(epoch from now()+interval '1 hour')::bigint::text),now() FROM broker_provider_logins`); err != nil {
+		t.Fatal(err)
+	}
+	check := func(used string) {
+		t.Helper()
+		body := get(t, h, "/api/usage", nil).Body.String()
+		if !strings.Contains(body, `"usedPct":`+used) || strings.Count(body, `"id":"5h"`) != 1 {
+			t.Errorf("expected one 5h window at %s: %s", used, body)
+		}
+	}
+	check("31")
+	if _, err := d.Owner.Exec(t.Context(), "UPDATE gateway_login_state SET last_seen_at=now()-interval '1 hour'"); err != nil {
+		t.Fatal(err)
+	}
+	check("12")
+}

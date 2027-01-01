@@ -1223,7 +1223,10 @@ or null keeps the existing defaults. A limit can be saved before the first readi
 and survives later readings, fee edits and re-enrollment with the same identity.
 Zero pauses selection even without a reading. For positive limits the latest known
 usage blocks selection at or above the limit until reset or a lower reading.
-Model groups still require a qualifying reading. The bars show actual provider quota
+Model groups still require a qualifying reading. `plan_windows(current_account_id())`
+returns the windows used by Plans and suggestions. It includes the gateway’s Claude
+five-hour reading on a limited login when it is the newest observation and has
+yet to reset. The bars show actual provider quota
 left, with the reserved portion striped for a custom limit. This controls selection
 and routing. In-flight work and use between readings can take a plan past the limit.
 It does not cancel existing work or control use outside Intelligence.

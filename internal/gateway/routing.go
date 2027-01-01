@@ -61,6 +61,7 @@ type RouteKey struct {
 	// (Provider.generationOf), so a pick skips the logins either is held on. Both are "" for any other
 	// request, and Group for a model the gateway cannot place.
 	Model, Group string
+	Unclassified bool // generation whose model cannot be read
 }
 
 // scope is the run, or for a host-scoped token the host, that the concurrency cap and the token
@@ -227,6 +228,7 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 			continue
 		}
 		c.headers.Group = key.Group
+		c.headers.AllGroups = key.Model == unknownModel || key.Unclassified
 		eligible = append(eligible, c)
 	}
 	if split {
@@ -250,7 +252,25 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 	// An explicit limit applies even to an existing binding. A failed
 	// meter read must not silently bypass it through the header fallback.
 	eligible = slices.DeleteFunc(eligible, func(c *candidate) bool {
-		return c.headers.LimitPct != nil && (quotaErr != nil || c.quota.Spent())
+		if c.headers.LimitPct == nil {
+			return false
+		}
+		if quotaErr != nil {
+			return true
+		}
+		if !c.quota.Spent() {
+			return false
+		}
+		by := hold{until: c.quota.RetryAt}
+		if !by.until.After(now) {
+			by.until = now.Add(time.Minute)
+			by.source = holdByDefault
+		}
+		if key.Group != "" {
+			by.scope = holdGroup
+		}
+		none.add(key, by)
+		return true
 	})
 	if len(eligible) == 0 {
 		return Upstream{}, none
@@ -342,7 +362,7 @@ func (r *Router) open(key RouteKey, c *candidate) (Upstream, error) {
 // new sign-in, with an access token that does not end within loginMargin. Cooling ones are
 // included, to say when the soonest comes back.
 func (r *Router) candidates(ctx context.Context, account int64, provider string, now time.Time) ([]*candidate, error) {
-	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at,f.limit_pct
+	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), coalesce(st.headers_at, st.last_seen_at),f.limit_pct
 		FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
         LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
 		WHERE l.account_id = $1 AND l.provider = $2 AND l.enabled AND l.status <> 'needs_enroll' AND l.access_expires_at > $3
@@ -413,7 +433,7 @@ func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string
 		return false, err
 	}
 	var was *time.Time
-	err = r.DB.QueryRow(ctx, `UPDATE gateway_login_state st SET cooling_until = NULL, cooling_reason = '', last_headers = '{}'::jsonb, updated_at = now()
+	err = r.DB.QueryRow(ctx, `UPDATE gateway_login_state st SET cooling_until = NULL, cooling_reason = '', last_headers = '{}'::jsonb, headers_at = NULL, updated_at = now()
 		FROM gateway_login_state old WHERE old.login_id = st.login_id AND st.login_id = $1::uuid AND st.account_id = $2
 		RETURNING old.cooling_until`, loginID, account).Scan(&was)
 	if errors.Is(err, pgx.ErrNoRows) {

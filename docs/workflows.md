@@ -4333,7 +4333,12 @@ reserve by default, including in shorter windows of the selected pool. A custom 
 Plans changes the reserve to 100 minus the limit for that login alone. The login must
 stay strictly above its reserve in every window of the selected pool. For a custom
 limit, every window also counts the charges since its own last reading, even when fresh.
-Fixed models and manual overrides respect custom limits on the host’s active logins. Fable must clear both its own weekly
+Fixed models and manual overrides respect the last known local login’s custom limit
+even if the host’s report is late. A standby slot becomes active only after a switch.
+The active login’s limit leaves eligible standby slots available to the switch process.
+When the gateway refuses an orchestrator for lack of quota, a fresh reading at its
+custom limit counts as exhaustion for the existing recovery checks.
+Fable must clear both its own weekly
 cap and the shared Claude cap, and its ranking uses the lower of the two remaining percentages.
 Claude's recent suggestions count toward the shared weekly reserve. A login a host is not using
 is not suggested. For Claude, a login cswap holds on the host (listed in its last usage read, with

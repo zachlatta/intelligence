@@ -108,10 +108,22 @@ type StartSpec struct {
 
 // pickModel runs s.PickModel for host, if any.
 func (s StartSpec) pickModel(ctx context.Context, tx pgx.Tx, host string, fallback bool) error {
-	if s.PickModel == nil {
+	if s.PickModel != nil {
+		if err := s.PickModel(ctx, tx, host, fallback); err != nil {
+			return err
+		}
+	}
+	if s.Args == nil || s.Args.Provider == "" {
 		return nil
 	}
-	return s.PickModel(ctx, tx, host, fallback)
+	why, err := workflow.FixedModelLimitReason(ctx, tx, s.Account, host, s.Args.Provider, s.Args.Model)
+	if err != nil {
+		return err
+	}
+	if why != "" {
+		return &Error{Status: 409, Msg: why}
+	}
+	return nil
 }
 
 // firstModel fills s.Args with the first of s.FirstModels that one of hosts can run, and returns that

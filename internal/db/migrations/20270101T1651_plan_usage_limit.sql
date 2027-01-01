@@ -1,13 +1,49 @@
--- schema-growth: columns +1 (plan_fees already stores owner settings for a provider login, independently of readings and enrollment)
+-- schema-growth: columns +2, functions +1 (per-login ceiling and quota observation time are independent of fees and response timestamps; share the effective windows across readers)
 ALTER TABLE plan_fees ADD COLUMN limit_pct smallint CHECK (limit_pct BETWEEN 0 AND 100);
 COMMENT ON COLUMN plan_fees.limit_pct IS
     'Maximum percent used in each applicable quota window. NULL keeps the default reserve. Zero pauses selection.';
 
--- Keep the current-meter materialization shared across accounts. Resolve the
--- reserve beside the member, including for the stale fallback safety margin.
+ALTER TABLE gateway_login_state ADD COLUMN headers_at timestamptz;
+COMMENT ON COLUMN gateway_login_state.headers_at IS
+    'Observation time of last_headers. A response without headers advances only last_seen_at.';
+
+-- Claude's five-hour meter is only in gateway headers. Fold it into
+-- explicitly limited plans without making default suggestions depend on
+-- gateway traffic. Ignore malformed headers, expired windows and older
+-- observations. SQL callers keep their own row-level permissions.
+CREATE FUNCTION plan_windows(owner_id bigint) RETURNS SETOF usage_current LANGUAGE sql STABLE AS $$
+ WITH headers AS (
+    SELECT l.provider, l.login,
+           coalesce(s.headers_at,s.last_seen_at) AS seen,
+           btrim(s.last_headers->>'anthropic-ratelimit-unified-5h-utilization') AS fraction,
+           btrim(s.last_headers->>'anthropic-ratelimit-unified-5h-reset') AS epoch
+    FROM plan_fees f
+    JOIN broker_provider_logins l USING (account_id,provider,login)
+    JOIN gateway_login_state s ON s.login_id=l.id AND s.account_id=l.account_id
+    WHERE f.account_id=owner_id AND f.limit_pct IS NOT NULL AND f.provider='claude'
+ ), short AS (
+    SELECT provider,login,seen,
+           CASE WHEN fraction ~ '^[0-9]{1,4}([.][0-9]{1,16})?$'
+                THEN round(fraction::numeric*100,2)::double precision END AS used,
+           CASE WHEN epoch ~ '^[0-9]{1,11}$' AND epoch <> '0' THEN to_timestamp(epoch::double precision) END AS reset_at
+    FROM headers
+ )
+ SELECT DISTINCT ON (provider,account,window_id) w.*
+ FROM (
+    SELECT * FROM usage_current
+    UNION ALL
+    SELECT a.provider,a.account,a.label,a.plan,a.slot,'5h',18000,s.used,100-s.used,
+           s.reset_at,false,s.seen,s.seen < now()-interval '15 minutes'
+    FROM short s JOIN usage_accounts a ON a.provider=s.provider AND a.account=s.login
+    WHERE s.used IS NOT NULL AND s.seen IS NOT NULL AND (s.reset_at IS NULL OR s.reset_at>now())
+ ) w ORDER BY provider,account,window_id,last_observed DESC,used_pct DESC
+$$;
+
+-- Resolve the reserve beside the member, including for the stale fallback safety margin.
 CREATE OR REPLACE VIEW model_group_candidates WITH (security_invoker = true) AS
 WITH cur AS MATERIALIZED (
- SELECT u.* FROM usage_current u
+ SELECT o.account_id,u.* FROM (SELECT DISTINCT account_id FROM model_group_members) o
+ CROSS JOIN LATERAL plan_windows(o.account_id) u
 ), pooled AS (
  SELECT m.*, (SELECT count(*) FROM workflow_model_suggestions s
                   WHERE s.account_id=m.account_id AND s.provider=m.provider
@@ -20,7 +56,7 @@ WITH cur AS MATERIALIZED (
                     AND s.created_at > now() - interval '2 hours'
                     -- A later reading shows much of the spend of earlier suggestions.
                     AND s.created_at > coalesce((SELECT min(u.last_observed) FROM cur u
-                        WHERE u.provider=m.provider AND u.account=m.login
+                        WHERE u.account_id=m.account_id AND u.provider=m.provider AND u.account=m.login
                           AND (u.window_id=m.long_window OR
                                (m.provider='claude' AND m.model LIKE 'claude-fable-%'
                                 AND u.window_id IN ('7d','fable/7d')))), '-infinity'))
@@ -28,7 +64,7 @@ WITH cur AS MATERIALIZED (
         -- longer one, but at least half a point: a weekly Claude meter moved about 0.15
         -- points per suggestion under a busy fleet.
         * coalesce((SELECT greatest(0.5, 36000.0 / u.window_seconds) FROM cur u
-                    WHERE u.provider=m.provider AND u.account=m.login AND u.window_id=m.long_window
+                    WHERE u.account_id=m.account_id AND u.provider=m.provider AND u.account=m.login AND u.window_id=m.long_window
                       AND u.window_seconds > 0), 2) AS penalty
  FROM model_group_members m
 ), inputs AS (
@@ -83,7 +119,7 @@ WITH cur AS MATERIALIZED (
    -- The gateway, not the host, calls with the broker's login, so a connected host's late usage
    -- read says nothing about one that works.
    AND (gw.received_at > now() - interval '15 minutes' OR bpl.status='active')
- LEFT JOIN cur c ON c.provider=m.provider AND c.account=m.login AND c.window_id=m.long_window
+ LEFT JOIN cur c ON c.account_id=m.account_id AND c.provider=m.provider AND c.account=m.login AND c.window_id=m.long_window
  LEFT JOIN LATERAL (
    SELECT r.resets_at, r.last_observed, r.used_pct
    FROM usage_readings r
@@ -108,8 +144,8 @@ WITH cur AS MATERIALIZED (
    END AS window_left_pct
  ) up
  CROSS JOIN LATERAL (SELECT m.provider='claude' AND m.model LIKE 'claude-fable-%' AS fable) limits
- LEFT JOIN cur shared ON limits.fable AND shared.provider=m.provider AND shared.account=m.login AND shared.window_id='7d'
- LEFT JOIN cur scoped ON limits.fable AND scoped.provider=m.provider AND scoped.account=m.login AND scoped.window_id='fable/7d'
+ LEFT JOIN cur shared ON shared.account_id=m.account_id AND limits.fable AND shared.provider=m.provider AND shared.account=m.login AND shared.window_id='7d'
+ LEFT JOIN cur scoped ON scoped.account_id=m.account_id AND limits.fable AND scoped.provider=m.provider AND scoped.account=m.login AND scoped.window_id='fable/7d'
  CROSS JOIN LATERAL (SELECT least(c.remaining_pct, shared.remaining_pct, scoped.remaining_pct) AS remaining_pct) headroom
  CROSS JOIN LATERAL (
    SELECT CASE
@@ -147,7 +183,7 @@ WITH cur AS MATERIALIZED (
                   AND ((regexp_replace(gate.window_id,'[^/]+$','')=regexp_replace(m.long_window,'[^/]+$','')
                         AND (f.limit_pct IS NOT NULL OR gate.window_seconds<c.window_seconds OR gate.window_seconds IS NULL))
                        OR (limits.fable AND gate.window_id='5h')), false) AS short
-         FROM cur gate WHERE gate.provider=m.provider AND gate.account=m.login) w
+         FROM cur gate WHERE gate.account_id=m.account_id AND gate.provider=m.provider AND gate.account=m.login) w
    WHERE w.short OR w.window_id=m.long_window OR (limits.fable AND w.window_id IN ('7d','fable/7d'))
  ) windows
  -- A login in use whose meter went quiet keeps serving on its last reading for up to 2 hours, when
@@ -176,7 +212,7 @@ WITH cur AS MATERIALIZED (
               AND (w.window_id NOT LIKE '%/%'
                    OR regexp_replace(s.long_window,'[^/]+$','')=regexp_replace(w.window_id,'[^/]+$','')
                    OR (m.provider='claude' AND w.window_id LIKE 'fable/%' AND s.long_window NOT LIKE '%/%'))))
-   FROM cur w WHERE w.provider=m.provider AND w.account=m.login AND w.window_id=ANY(windows.ids)
+   FROM cur w WHERE w.account_id=m.account_id AND w.provider=m.provider AND w.account=m.login AND w.window_id=ANY(windows.ids)
  ) END AS least_left) charged
 )
 SELECT *, reason IN ('', 'Stale meter fallback') AS eligible, reason='Needs login switch' AS needs_switch

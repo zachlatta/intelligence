@@ -99,6 +99,7 @@ type Lease struct {
 	Plan            string    `json:"plan,omitempty"`
 	Slot            int       `json:"slot,omitempty"`
 	Active          bool      `json:"active,omitempty"`
+	NoDefault       bool      `json:"noDefault,omitempty"` // keep the per-login file for metering and other pools
 	ExpiresAt       time.Time `json:"expiresAt,omitzero"`
 	AccessExpiresAt time.Time `json:"accessExpiresAt,omitzero"`
 	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
@@ -376,14 +377,14 @@ func (d Dir) ApplyBundle(leases []Lease, git *GitCredentials, pdw *PDWCredential
 		info := LeaseInfo{Provider: l.Provider, Login: l.Login, Plan: l.Plan, Slot: l.Slot, LoginDir: loginDir,
 			AccessExpiresAt: l.AccessExpiresAt, LoginExpiresAt: l.LoginExpiresAt}
 		// the legacy top-level file: every Claude slot's, and the first Codex and Antigravity login's
-		if _, dup := want[name]; !dup {
+		if _, dup := want[name]; !dup && (!l.NoDefault || l.Provider == "claude") {
 			want[name] = l.File
 			info.File = name
 		} else if l.Provider == "claude" {
 			return false, fmt.Errorf("two leases for %s", name)
 		}
 		state.Leases = append(state.Leases, info)
-		if l.Provider == "claude" {
+		if l.Provider == "claude" && !l.NoDefault {
 			claude = append(claude, l)
 		}
 	}

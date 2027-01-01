@@ -715,3 +715,63 @@ func TestPlanLimitKeptAndManualModels(t *testing.T) {
 		t.Fatalf("unrelated pool blocked override: %v", err)
 	}
 }
+
+func TestPlanLimitStaleLocal(t *testing.T) {
+	t.Parallel()
+	f := newModelsFixture(t)
+	f.exec(`UPDATE usage_sources SET auth_source='claude_cli',received_at=now()-interval '16 minutes' WHERE provider='claude'`)
+	f.exec(`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-1','claude','one',now()-interval '16 minutes',now()-interval '16 minutes')`)
+	f.exec(`INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES($1,'claude','one','USD',0)`, f.ann)
+	check := func(allowed bool) {
+		t.Helper()
+		tx, err := f.d.Owner.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(f.ctx) }()
+		_, err = workflow.NewEngine(f.d.Owner, time.Now).ValidateManualModelOverride(f.ctx, tx, f.ann, "host-1", "claude", "claude-haiku-5-5")
+		if (err == nil) != allowed {
+			t.Errorf("manual override allowed=%v, got %v", allowed, err)
+		}
+	}
+	check(false)
+	f.login("host-1", "claude", "two", 90)
+	f.exec(`UPDATE usage_sources SET auth_source='claude_cli' WHERE provider='claude'`)
+	check(false) // A standby is not a switch.
+	f.exec(`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-1','claude','two',now(),now())`)
+	check(true)
+}
+
+func TestPlanLimitPinnedBot(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"fixed", "warm", "fallback", "no suggester"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newModelsFixture(t)
+			sp := Spec{Slug: "chief", Name: "Chief", Host: "host-1", Provider: "claude", Model: "claude-haiku-5-5"}
+			if mode == "fallback" || mode == "no suggester" {
+				sp.ModelGroup = f.group
+				f.models.hosts["host-1"] = workflow.ModelChoice{Message: "No eligible model"}
+				if mode == "no suggester" {
+					f.e.Models = nil
+				}
+			}
+			f.create(sp)
+			f.exec(`UPDATE usage_sources SET auth_source='claude_cli' WHERE provider='claude'`)
+			f.exec(`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-1','claude','one',now(),now())`)
+			f.exec(`INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES($1,'claude','one','USD',41)`, f.ann)
+			if mode != "fixed" {
+				if got := f.chat("chief", ""); got.route != haiku {
+					t.Fatal(got)
+				}
+				f.ended()
+			}
+			f.exec("UPDATE plan_fees SET limit_pct=30")
+			id := f.say("chief", "", "Hello")
+			f.pass()
+			tu, _ := f.turn(id)
+			if tu.Status == TurnStarting {
+				t.Error("started on a capped login")
+			}
+		})
+	}
+}

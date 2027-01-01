@@ -398,12 +398,16 @@ func attempts(recs []Record) []Record {
 
 // upsertLoginState keeps the newest state: a replayed older record never overwrites it, and a
 // response with no quota headers keeps the last ones.
-const upsertLoginState = `INSERT INTO gateway_login_state (login_id, account_id, last_status, last_headers, last_seen_at, updated_at)
-	VALUES ($1::uuid, $2, $3, $4, $5, now())
-	ON CONFLICT (login_id) DO UPDATE SET last_status = EXCLUDED.last_status,
-		last_headers = CASE WHEN EXCLUDED.last_headers = '{}'::jsonb THEN gateway_login_state.last_headers ELSE EXCLUDED.last_headers END,
-		last_seen_at = EXCLUDED.last_seen_at, updated_at = now()
-	WHERE gateway_login_state.last_seen_at IS NULL OR gateway_login_state.last_seen_at <= EXCLUDED.last_seen_at`
+const upsertLoginState = `INSERT INTO gateway_login_state AS old (login_id, account_id, last_status, last_headers, last_seen_at, headers_at, updated_at)
+ VALUES ($1::uuid,$2,$3,$4,$5,CASE WHEN $4::jsonb <> '{}' THEN $5::timestamptz END,now())
+ ON CONFLICT (login_id) DO UPDATE SET
+ last_status = CASE WHEN old.last_seen_at > EXCLUDED.last_seen_at THEN old.last_status ELSE EXCLUDED.last_status END,
+ last_seen_at = greatest(old.last_seen_at,EXCLUDED.last_seen_at),
+ last_headers = CASE WHEN EXCLUDED.headers_at IS NULL OR
+    (old.last_headers <> '{}' AND coalesce(old.headers_at,old.last_seen_at) > EXCLUDED.headers_at) THEN old.last_headers ELSE EXCLUDED.last_headers END,
+ headers_at = greatest(EXCLUDED.headers_at,old.headers_at,
+    CASE WHEN old.last_headers <> '{}' AND old.headers_at IS NULL THEN old.last_seen_at END),
+ updated_at = now()`
 
 // ensureUsageAccount makes the plan login a reading needs (usage_readings' foreign key), named as
 // hosts name it (the broker login is the email usage names it by). A login hosts already read is
@@ -443,7 +447,8 @@ type statement struct {
 func loginStatements(rec Record) []statement {
 	out := []statement{{upsertLoginState, loginStateArgs(rec)}}
 	windows := quotaWindows(rec.Provider, rec.Quota)
-	if len(windows) == 0 {
+	// A five-hour header alone also needs a plan identity for plan_windows.
+	if len(windows) == 0 && (rec.Provider != "claude" || rec.Quota["anthropic-ratelimit-unified-5h-utilization"] == "") {
 		return out
 	}
 	seen := observedAt(rec)
@@ -521,19 +526,27 @@ func sessionID(rec Record) string {
 	return ""
 }
 
-// latestPerLogin is each login's newest answered record in recs.
+// Keep the newest headers even if the last response in a batch had none.
+// Order by observation, just as the database does on replay.
 func latestPerLogin(recs []Record) []Record {
 	latest := map[string]Record{}
+	headers := map[string]Record{}
 	for _, rec := range recs {
 		if rec.LoginID == "" || rec.Status == 0 {
 			continue
 		}
-		if cur, ok := latest[rec.LoginID]; !ok || !rec.StartedAt.Before(cur.StartedAt) {
+		if cur, ok := headers[rec.LoginID]; len(rec.Quota) > 0 && (!ok || !observedAt(rec).Before(observedAt(cur))) {
+			headers[rec.LoginID] = rec
+		}
+		if cur, ok := latest[rec.LoginID]; !ok || !observedAt(rec).Before(observedAt(cur)) {
 			latest[rec.LoginID] = rec
 		}
 	}
 	out := make([]Record, 0, len(latest))
-	for _, rec := range latest {
+	for id, rec := range latest {
+		if h, ok := headers[id]; ok && len(rec.Quota) == 0 {
+			out = append(out, h)
+		}
 		out = append(out, rec)
 	}
 	return out

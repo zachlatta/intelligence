@@ -173,7 +173,8 @@ func List(ctx context.Context, q Querier) (View, error) {
 
 	rows, err = q.Query(ctx, `SELECT c.provider, c.account, c.window_id, coalesce(c.window_seconds, 0), c.used_pct, c.remaining_pct,
 		c.resets_at, c.elapsed, c.stale, c.last_observed, p.window_left_pct, p.pace
-		FROM usage_current c LEFT JOIN usage_pace p USING (provider, account, window_id)`)
+		FROM plan_windows((SELECT current_account_id())) c
+        LEFT JOIN usage_pace p USING (provider, account, window_id, last_observed)`)
 	if err != nil {
 		return v, err
 	}
@@ -323,7 +324,7 @@ func WindowCovers(id, model string) bool {
 // file).
 func BrokerLogin(ctx context.Context, q Querier, host, provider, model string) (string, error) {
 	rows, err := q.Query(ctx, `SELECT a.account, coalesce(f.limit_pct=0,false),
-  ARRAY(SELECT u.window_id FROM usage_current u WHERE f.limit_pct IS NOT NULL
+  ARRAY(SELECT u.window_id FROM plan_windows(k.account_id) u WHERE f.limit_pct IS NOT NULL
    AND u.provider=a.provider AND u.account=a.account AND u.remaining_pct<=100-f.limit_pct)
   FROM plan_host_auth a
   LEFT JOIN host_keys k ON k.host=a.host
@@ -345,7 +346,7 @@ func BrokerLogin(ctx context.Context, q Querier, host, provider, model string) (
 			return "", err
 		}
 		for _, w := range windows {
-			blocked = blocked || WindowCovers(w, model)
+			blocked = blocked || model == "" || WindowCovers(w, model)
 		}
 		if !blocked {
 			return login, nil
