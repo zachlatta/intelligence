@@ -230,8 +230,8 @@ thread nor a routine holds up the main chat. The rules:
   `threads/<lane id>` under it (On the host, below), and what they change is merged (Settling,
   below). Two turns never have one folder.
 - *One at a time all the same* for a bot with a `repo` or `repo_url` on the `paseo` runtime, whose
-  turns would edit one checkout, and on a host whose client is older than lanes (`hosts.bot_lanes`
-  false), where every turn has the main folder.
+  turns would edit one checkout, and on a host whose client is older than lanes (no `bot_lanes`
+  in `hosts.features`), where every turn has the main folder.
 - *A routine on another computer* is counted apart (below).
 
 **A routine on another computer than its bot** (`internal/bot/routine_host.go`, `bot_routines.host`), so that a
@@ -1073,7 +1073,7 @@ turn settling asks for the next as soon as it is due:
   loading `AGENTS.md`); it writes the turn's id to `.turn`, and to `.turns/<agent id>` for the agent
   that serves it. A start (and a gate's refresh) carries at most 2,000 files and 12 MiB, attachments included:
   companion files are left out first, and named (`keepFiles`) so the host keeps its copies
-  (`hosts.bot_keep_files`). Once one is finished, its row in `commands` keeps all its `args` but the `files`: the
+  (with `bot_keep_files` in `hosts.features`). Once one is finished, its row in `commands` keeps all its `args` but the `files`: the
   server drops those after it has followed the result, and looks once after it starts for rows that still have them
   (`internal/bot/sent_files.go`).
   A folder syncs at most 1,000 companion files; the rest stay on the host.
@@ -1583,7 +1583,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   - *On record.* `bot_turns.session_id`, `context_tokens`, `session_kept_at`, `session_not_kept` (why) and
     `session_dropped_at`. For example, how container turns began: `SELECT session_break_reason, count(*) FROM bot_turns
     WHERE runtime = 'container' GROUP BY 1`.
-  - *Mixed versions.* The server asks only hosts whose client keeps sessions (`hosts.bot_sessions`); with an older host, or
+  - *Mixed versions.* The server asks only hosts whose client keeps sessions (`bot_sessions` in `hosts.features`); with an older host, or
     an older server, each turn starts anew as before.
 - **In the container.** The host starts the container (its network fence, gateway relay and run
   credential as any V2 run's), writes the bot's files into `/work/bot` (`runner.BotWorkDir`, mode

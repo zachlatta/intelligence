@@ -304,7 +304,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `PUT /api/hosts/{host}/admission` with optional `{"maxConcurrentRuns", "cpuPct", "memPct",
   "memPeakPct", "loadPerCpu", "reservedMemoryBytes", "reservedCpus", "note"}`: sets per-host workflow
   queue admission overrides without a redeploy (204; 400 on invalid bounds; 404 outside the
-  account; accepts browser session or host key bearer). `DELETE /api/hosts/{host}/admission` clears
+  account or for a host that has not reported yet; accepts browser session or host key bearer). `DELETE /api/hosts/{host}/admission` clears
   the overrides so the host inherits global defaults again (204). Both re-check the queue immediately.
 - `POST /api/accounts` with `{"username", "password"}`: makes an account and signs the browser in
   (201); 409 for a taken username, 400 for one that cannot be used or a password under 12 characters.

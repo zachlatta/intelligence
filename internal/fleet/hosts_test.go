@@ -1,12 +1,15 @@
 package fleet
 
 import (
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/probe"
 	"github.com/zachlatta/intelligence/internal/resources"
 )
@@ -173,7 +176,8 @@ func TestRecordHostStoresDiskIOLoadAndFilesystems(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := res["host-1"]
-	if len(h.Filesystems) != 1 || h.Filesystems[0].Mount != "/" || h.Filesystems[0].Available != 30<<30 || h.Filesystems[0].Type != "ext4" {
+	if len(h.Filesystems) != 1 || h.Filesystems[0].Mount != "/" || h.Filesystems[0].Available != 30<<30 || h.Filesystems[0].Type != "ext4" ||
+		h.Filesystems[0].UsedFrac != 0.7 || !h.Filesystems[0].Minute.Equal(now.Add(-time.Minute)) {
 		t.Errorf("filesystems = %+v", h.Filesystems)
 	}
 	hist, err := r.HostHistory(ctx, "host-1", now.Add(-time.Hour))
@@ -191,15 +195,123 @@ func TestRecordHostStoresDiskIOLoadAndFilesystems(t *testing.T) {
 	if hist[1].DiskReadBps != nil || hist[1].DiskBusyMaxPct != nil {
 		t.Errorf("a minute without disk I/O has some: %+v", hist[1])
 	}
-	// SQL reads it all: load per CPU now, the day's busiest disk and bytes moved, each filesystem's use
-	var loadPerCPU, busyMax, readBytes, usedFrac float64
+	// SQL reads it all: load per CPU now, and what each filesystem has left
+	var loadPerCPU, available float64
 	if err := r.p.QueryRow(ctx, `SELECT (SELECT load1_per_cpu FROM host_current WHERE host = 'host-1'),
-		(SELECT disk_busy_max_pct FROM host_days WHERE host = 'host-1'), (SELECT disk_read_bytes FROM host_days WHERE host = 'host-1'),
-		(SELECT used_frac FROM host_filesystems WHERE host = 'host-1' AND mount = '/')`).Scan(&loadPerCPU, &busyMax, &readBytes, &usedFrac); err != nil {
+		(SELECT f->>'available' FROM hosts, jsonb_array_elements(filesystems) f WHERE name = 'host-1' AND f->>'mount' = '/')::float8`).Scan(&loadPerCPU, &available); err != nil {
 		t.Fatal(err)
 	}
-	if loadPerCPU != 0.125 || busyMax != 90 || readBytes != 60*(10<<20) || usedFrac != 0.7 {
-		t.Errorf("sql: load per CPU %v, busiest %v, read %v, used %v", loadPerCPU, busyMax, readBytes, usedFrac)
+	if loadPerCPU != 0.125 || available != 30<<30 {
+		t.Errorf("sql: load per CPU %v, available %v", loadPerCPU, available)
+	}
+}
+
+// A host's report says the same mount once, and no size that SQL could not read.
+func TestRecordHostKeepsEachFilesystemOnce(t *testing.T) {
+	t.Parallel()
+	r := New(dbtestOwner(t))
+	now := time.Now().UTC().Truncate(time.Minute)
+	if err := r.Attach(ctx, "host-1", streamA, now); err != nil {
+		t.Fatal(err)
+	}
+	rep := hostReport(now)
+	rep.Minutes[0].Filesystems = []resources.Filesystem{{Mount: "/z", Total: math.MaxUint64, Available: math.MaxUint64}, {Mount: "/", Total: 10, Available: 4}, {Mount: "/", Total: 20, Available: 5}}
+	if err := r.RecordHost(ctx, "host-1", rep, now); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.HostResources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(res["host-1"].Filesystems), fmt.Sprintf("[{/   10 4 0.6 %[1]v} {/z   %[2]d %[2]d 0 %[1]v}]", now, int64(math.MaxInt64)); got != want {
+		t.Errorf("filesystems = %s\nwant %s", got, want)
+	}
+}
+
+// The queue and a host's availability read its minutes, so they come in while a long report of its agents holds the
+// host's row. What goes on that row waits for it.
+func TestRecordHostStoresMinutesWhileAReportHoldsTheRow(t *testing.T) {
+	t.Parallel()
+	r := New(dbtestOwner(t))
+	now := time.Now().UTC().Truncate(time.Minute)
+	if err := r.Attach(ctx, "host-1", streamA, now); err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = report.Rollback(ctx) }()
+	if _, err := report.Exec(ctx, `SELECT 1 FROM hosts WHERE name = 'host-1' FOR NO KEY UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.RecordHost(ctx, "host-1", hostReport(now), now) }()
+	stored := func() (minutes, probes int) {
+		t.Helper()
+		if err := r.p.QueryRow(ctx, `SELECT (SELECT count(*) FROM host_minutes), (SELECT count(*) FROM hosts WHERE state ? 'probe')`).Scan(&minutes, &probes); err != nil {
+			t.Fatal(err)
+		}
+		return minutes, probes
+	}
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if minutes, _ := stored(); minutes == 1 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the minute waits for the report")
+		}
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the probe did not wait for the report: %v", err)
+	default:
+	}
+	if err := report.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, probes := stored(); probes != 1 {
+		t.Error("the probe is not stored after the report")
+	}
+}
+
+// Retries of a start and the removal of one container count only while the stream that reported them is the host's. What
+// else its client can do stays known while it is away.
+func TestFeaturesOfAStreamGoWithIt(t *testing.T) {
+	t.Parallel()
+	r := New(dbtestOwner(t))
+	features := func() (s string) {
+		t.Helper()
+		if err := r.p.QueryRow(ctx, `SELECT array_to_string(features, ' ') FROM hosts WHERE name = 'host-1'`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	report := func(stream string) {
+		t.Helper()
+		if err := r.Attach(ctx, "host-1", stream, t1); err != nil {
+			t.Fatal(err)
+		}
+		if got := features(); got != "" && got != "bot_lanes bot_keep_files run_handovers" {
+			t.Errorf("a new stream has %q before its first report", got)
+		}
+		if err := r.RecordStream(ctx, hostclient.Report{Name: "host-1", CollectedAt: t1, StartRetryKeys: true, ScopedRemove: true, BotLanes: true, BotKeepFiles: true, RunHandovers: true}, t1, stream); err != nil {
+			t.Fatal(err)
+		}
+		if got := features(); got != "start_retry_keys scoped_remove bot_lanes bot_keep_files run_handovers" {
+			t.Errorf("features = %q", got)
+		}
+	}
+	report(streamA)
+	report(streamB)
+	if err := r.Detach(ctx, "host-1", streamB); err != nil {
+		t.Fatal(err)
+	}
+	if got := features(); got != "bot_lanes bot_keep_files run_handovers" {
+		t.Errorf("features of a host that is away = %q", got)
 	}
 }
 

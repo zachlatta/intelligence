@@ -86,11 +86,10 @@ func (d *Detector) machinesNow(ctx context.Context, q queryRunner, accountID int
 	}
 	rows, err := q.Query(ctx, `SELECT k.host, m.minute, m.cpu_avg_pct,
 			100 * (1 - m.mem_available_min::double precision / nullif(m.mem_total, 0)), m.load1::double precision / nullif(m.cpus, 0),
-			coalesce(o.cpu_pct, $2), coalesce(o.mem_pct, $3), coalesce(o.load_per_cpu, $4),
+			coalesce((h.limits->>'cpuPct')::float8, $2), coalesce((h.limits->>'memPct')::float8, $3), coalesce((h.limits->>'loadPerCpu')::float8, $4),
 			m.minute IS NULL AND EXISTS (SELECT 1 FROM host_minutes WHERE host = k.host)
 		FROM host_keys k
 		LEFT JOIN hosts h ON h.name = k.host
-		LEFT JOIN host_admission_overrides o ON o.host = k.host
 		LEFT JOIN LATERAL (SELECT * FROM host_minutes WHERE host = k.host AND `+fleet.CompleteMinute+` ORDER BY minute DESC LIMIT 1) m ON true
 		WHERE k.account_id = $1 AND NOT coalesce(h.ephemeral, false) AND h.archived_at IS NULL
 		ORDER BY k.host`, accountID, l.CPUPct, l.MemPct, l.LoadPerCPU)

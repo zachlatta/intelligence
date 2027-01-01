@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/capacity"
 )
 
 // TestModelPlacementInvariants drives the scheduler through random runs, finishes, waits, host
@@ -37,8 +39,7 @@ func modelRun(t *testing.T, seed uint64, steps int) {
 	f.host("h2", hostSpec{mem: 24 * gib, cpus: 8, slots: 3})
 	f.host("h3", hostSpec{mem: 12 * gib, cpus: 4, ephemeral: true})
 	f.host("h4", hostSpec{mem: 32 * gib, cpus: 16, runtimes: "{runc,nvidia}"})
-	f.exec(`INSERT INTO host_gpus (host, uuid, idx, model, vram_bytes, seen_at) VALUES
-		('h4', 'G0', 0, 'L4', $1, $2), ('h4', 'G1', 1, 'L4', $1, $2)`, 24*gib, f.now)
+	f.gpus("h4", capacity.GPU{UUID: "G0", Model: "L4", VRAMBytes: 24 << 30}, capacity.GPU{UUID: "G1", Index: 1, Model: "L4", VRAMBytes: 24 << 30})
 	var runs []string
 	for step := range steps {
 		switch op := rng.IntN(10); {

@@ -93,7 +93,7 @@ func TestACommandThatMayStillBeSentKeepsTheBotsFiles(t *testing.T) {
 			f.pass()
 			id := f.commands(kind)[0].ID
 			const stream = "0f4b5c6d-0000-4000-8000-000000000001"
-			f.exec(`UPDATE hosts SET stream_id = $1, start_retry_keys = true WHERE name = 'host-1'`, stream)
+			f.exec(`UPDATE hosts SET stream_id = $1, features = array_append(features, 'start_retry_keys') WHERE name = 'host-1'`, stream)
 			claim := func(at time.Time) map[string]any {
 				t.Helper()
 				got, err := fleet.New(f.d.Owner).Claim(f.ctx, "host-1", fleet.ClaimOptions{StreamID: stream, Replay: true, RetryReady: true, ReplayRetries: true}, at)

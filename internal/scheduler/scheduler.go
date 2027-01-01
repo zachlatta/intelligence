@@ -144,7 +144,7 @@ type Placement struct {
 	Host      string
 	CPUs      float64
 	Mem, Disk int64
-	GPUs      []string // host_gpus.uuid
+	GPUs      []string // the uuid of hosts.gpus
 	// LostHost is the host the run was on before it was lost; "" for a first placement. The run
 	// goes on from its current step.
 	LostHost string

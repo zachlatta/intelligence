@@ -52,10 +52,10 @@ type Limits struct {
 	// (fleet.CompleteMinute) measures nothing: the newest complete one counts, while it is fresh. A
 	// host with a floor of its own (overrideFlags.floor) always waits for one.
 	Fresh, Unmonitored time.Duration
-	// MemCeilingWindow is how far back in host_minutes to look for the observed maximum mem_total
-	// when a host has no explicit hosts.mem_ceiling_bytes configured. On a KVM guest whose balloon
-	// idles below its maximum RAM, peak admission gates against this ceiling while steady-state
-	// MemPct still gates against current mem_total (real free memory safety check).
+	// MemCeilingWindow is how far back in host_minutes to look for the observed maximum mem_total.
+	// On a KVM guest whose balloon idles below its maximum RAM, peak admission gates against this
+	// ceiling while steady-state MemPct still gates against current mem_total (real free memory
+	// safety check).
 	MemCeilingWindow time.Duration
 	// LightRunMaxBytes, LightRunMinFreeBytes and LightRunMaxUsedPct admit light runs (such as
 	// project finders, <= 1.5 GiB) despite an active run's unconsumed peak estimate when real free
@@ -183,11 +183,7 @@ func applyHostOverride(base Limits, ov *HostAdmissionOverride) (Limits, override
 
 func loadHostOverride(ctx context.Context, tx pgx.Tx, host string) (*HostAdmissionOverride, error) {
 	var ov HostAdmissionOverride
-	err := tx.QueryRow(ctx, `SELECT max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
-		reserved_memory_bytes, reserved_cpus, min_disk_free_bytes, note
-		FROM host_admission_overrides WHERE host = $1`, host).Scan(
-		&ov.MaxConcurrentRuns, &ov.CPUPct, &ov.MemPct, &ov.MemPeakPct, &ov.LoadPerCPU,
-		&ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.MinDiskFreeBytes, &ov.Note)
+	err := tx.QueryRow(ctx, `SELECT limits FROM hosts WHERE name = $1 AND limits <> '{}'`, host).Scan(&ov)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -255,7 +251,8 @@ const lockQueueSQL = "SELECT pg_advisory_xact_lock(hashtextextended('workflow-qu
 // quick whatever Postgres's statistics say (QueueLockWatch logs one that does not).
 //
 // Lock order: first the rows that runs or their records refer to (an account, an agent token, a
-// schedule, a workflow), then queue locks, several in host name order (lockQueues), then runs. So:
+// schedule, a workflow, a host that refused a provider), then queue locks, several in host name
+// order (lockQueues), then runs. So:
 //   - A transaction that holds a queue lock must not go on to lock such a row, FOR SHARE included:
 //     whoever has the row may be waiting for the queue. One that is done with the queue but not
 //     with its work gives the lock up first, by rolling back to a savepoint (ContinueEmailTx).
@@ -304,13 +301,11 @@ func (m minute) unread() string {
 func loadMinute(ctx context.Context, tx pgx.Tx, host string, l Limits, now, since time.Time, complete bool) (m minute, err error) {
 	err = tx.QueryRow(ctx, `SELECT m.minute, m.cpus, m.cpu_avg_pct, m.cpu_steal_avg_pct, m.load1, m.mem_total, m.mem_available_min,
 			CASE
-				WHEN coalesce(h.mem_ceiling_bytes, 0) > 0 THEN GREATEST(h.mem_ceiling_bytes, m.mem_total)
 				WHEN $2::boolean THEN GREATEST(coalesce((SELECT max(hm.mem_total) FROM host_minutes hm WHERE hm.host = $1 AND hm.minute >= $3), 0), m.mem_total)
 				ELSE m.mem_total
 			END, m.complete
 		FROM (SELECT *, `+fleet.CompleteMinute+` AS complete FROM host_minutes
-			WHERE host = $1 AND minute >= $4 AND (NOT $5 OR `+fleet.CompleteMinute+`) ORDER BY minute DESC LIMIT 1) m
-		LEFT JOIN hosts h ON h.name = m.host`,
+			WHERE host = $1 AND minute >= $4 AND (NOT $5 OR `+fleet.CompleteMinute+`) ORDER BY minute DESC LIMIT 1) m`,
 		host, l.MemCeilingWindow > 0, now.Add(-l.MemCeilingWindow), since, complete).
 		Scan(&m.At, &m.CPUs, &m.CPU, &m.CPUSteal, &m.Load1, &m.MemTotal, &m.MemMin, &m.MemCeiling, &m.Complete)
 	return m, err
@@ -1197,8 +1192,8 @@ func loadHostDiskFree(ctx context.Context, tx pgx.Tx, host string) (*int64, erro
 	var rootAvail, capFree *int64
 	var rootAt, capAt *time.Time
 	err := tx.QueryRow(ctx, `SELECT
-			(SELECT available FROM host_filesystems WHERE host = $1 AND mount = '/' AND total > 0),
-			(SELECT minute FROM host_filesystems WHERE host = $1 AND mount = '/' AND total > 0),
+			(SELECT (f->>'available')::bigint FROM hosts, jsonb_array_elements(filesystems) f WHERE name = $1 AND f->>'mount' = '/' AND (f->>'total')::bigint > 0),
+			(SELECT filesystems_at FROM hosts, jsonb_array_elements(filesystems) f WHERE name = $1 AND f->>'mount' = '/' AND (f->>'total')::bigint > 0),
 			(SELECT CASE WHEN coalesce(disk_total, 0) > 0 AND capacity_at IS NOT NULL THEN disk_free END FROM hosts WHERE name = $1),
 			(SELECT CASE WHEN coalesce(disk_total, 0) > 0 THEN capacity_at END FROM hosts WHERE name = $1)`,
 		host).Scan(&rootAvail, &rootAt, &capFree, &capAt)

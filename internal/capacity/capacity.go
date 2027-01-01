@@ -1,7 +1,7 @@
 // Package capacity is what a host has to give: its CPUs, memory, disk and GPUs, its container
 // engine, the pool and labels it is placed by, and how many runs it takes at once. The host sends
 // it up its stream in a capacity frame when the stream comes up and whenever it changes (Loop);
-// the server keeps it on the host's row and in host_gpus, and host_capacity reads what is free.
+// the server keeps it on the host's row, and host_capacity reads what is free.
 //
 // It is the input of V2's pool scheduler and changes nothing V1 does: the queue still
 // admits by host minutes.
@@ -73,8 +73,8 @@ const (
 	maxText       = 64
 	maxModel      = 255
 	maxGPUError   = 1024
-	// maxBytes is bigint's largest: hosts and host_gpus keep bytes as bigint, and host_capacity
-	// casts system_reserved's to it, so one larger would break the view for the host's account.
+	// maxBytes is bigint's largest: hosts keeps bytes as bigint, and host_capacity
+	// casts system_reserved's and the GPUs' to it, so one larger would break the view for the host's account.
 	maxBytes = math.MaxInt64
 )
 

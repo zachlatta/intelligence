@@ -118,3 +118,9 @@ func (r *Reconciler) askForClones(ctx context.Context, host string, want []RepoS
 		return nil
 	})
 }
+
+// drainHost has host take no new work from now on (hosts.draining).
+func drainHost(ctx context.Context, tx pgx.Tx, host string) error {
+	_, err := tx.Exec(ctx, `UPDATE hosts SET lifecycle = 'draining' WHERE name = $1 AND NOT draining`, host)
+	return err
+}

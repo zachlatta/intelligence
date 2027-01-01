@@ -1809,6 +1809,13 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	ctx, flushPushes := e.CollectPushes(ctx)
 	ctx, flushEnded := e.collectEndedRuns(ctx)
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		// A refused provider goes on the host's row (recordProviderRefusal). A report holds that row while it
+		// locks the host's open runs, so it comes before the run.
+		if c.Status != hostclient.CommandSucceeded && missingProvider(c.Error) != "" {
+			if _, err := tx.Exec(ctx, "SELECT 1 FROM hosts WHERE name = $1 FOR NO KEY UPDATE", c.Host); err != nil {
+				return err
+			}
+		}
 		// Queue admission and retry eligibility share this lock. Take it
 		// before the run row, in the same order as startNext.
 		if err := lockQueue(ctx, tx, c.Host); err != nil {

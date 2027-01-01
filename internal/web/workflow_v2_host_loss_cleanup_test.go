@@ -1218,7 +1218,7 @@ func TestV2HostLossDrainingArchivedAndRetiredHosts(t *testing.T) {
 		wantStatus string
 		wantUp     bool
 	}{
-		{"draining_online", `UPDATE hosts SET draining = true WHERE name = 'host-a'`, "succeeded", false},
+		{"draining_online", `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-a'`, "succeeded", false},
 		{"archived_online", `UPDATE hosts SET archived_at = now() WHERE name = 'host-a'`, "succeeded", false},
 		{"retired", `UPDATE hosts SET lifecycle = 'retired' WHERE name = 'host-a'`, "failed", true},
 	} {
@@ -1399,7 +1399,7 @@ func TestV2HostLossScopedRemoveCapabilityAndBackoffPreservedAcrossReports(t *tes
 		}
 
 		// Host updates and reports ScopedRemove=true -> revives cleanup and stops the abandoned guest!
-		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1, scoped_remove = false WHERE name = 'host-a'`, now); err != nil {
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1, features = array_remove(features, 'scoped_remove') WHERE name = 'host-a'`, now); err != nil {
 			t.Fatal(err)
 		}
 		reportHost(t, g, now, true)

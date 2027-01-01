@@ -60,8 +60,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 			c.labels, c.runtimes, c.capacity_at, c.gpu_error <> '', coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
 			coalesce(c.allocatable_disk, 0), coalesce(c.disk_free, 0), m.mem_available_min IS NOT NULL,
 			coalesce(least(c.allocatable_mem, m.mem_available_min - (c.mem_total - c.allocatable_mem)), 0), c.slots, c.active_runs,
-			coalesce(greatest(m.psi_cpu_some, m.psi_mem_some), 0), coalesce(NOT m.complete, EXISTS (
-				SELECT 1 FROM host_admission_overrides o WHERE o.host = h.name AND (o.reserved_memory_bytes > 0 OR o.reserved_cpus > 0))), m.minute
+			coalesce(greatest(m.psi_cpu_some, m.psi_mem_some), 0), coalesce(NOT m.complete, (h.limits->>'reservedMemoryBytes')::bigint > 0 OR (h.limits->>'reservedCpus')::float8 > 0, false), m.minute
 		FROM host_capacity c JOIN hosts h ON h.name = c.host
 		LEFT JOIN LATERAL (
 			SELECT hm.minute, hm.mem_available_min, hm.psi_cpu_some, hm.psi_mem_some, `+fleet.CompleteMinute+` AS complete FROM host_minutes hm
@@ -157,10 +156,10 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 			return nil, err
 		}
 	}
-	gpus, err := tx.Query(ctx, `SELECT g.host, g.uuid, g.idx, g.model, g.vram_bytes,
+	gpus, err := tx.Query(ctx, `SELECT h.name, g->>'uuid', (g->>'index')::int AS idx, g->>'model', (g->>'vramBytes')::bigint,
 			EXISTS (SELECT 1 FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
-			        WHERE p.host = g.host AND g.uuid = ANY(p.gpu_uuids) AND `+holdsRoom+`)
-		FROM host_gpus g WHERE g.host = ANY($1) ORDER BY g.host, g.idx`, names)
+			        WHERE p.host = h.name AND g->>'uuid' = ANY(p.gpu_uuids) AND `+holdsRoom+`)
+		FROM hosts h, jsonb_array_elements(h.gpus) g WHERE h.name = ANY($1) ORDER BY h.name, idx`, names)
 	if err != nil {
 		return nil, err
 	}

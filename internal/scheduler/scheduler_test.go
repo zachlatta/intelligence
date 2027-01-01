@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
@@ -78,6 +79,16 @@ type hostSpec struct {
 	slots     int
 	runtimes  string
 	noDocker  bool
+}
+
+// gpus gives host these GPUs and no others, as its capacity report does.
+func (f *fixture) gpus(host string, gpus ...capacity.GPU) {
+	f.t.Helper()
+	b, err := json.Marshal(append([]capacity.GPU{}, gpus...))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.exec(`UPDATE hosts SET gpus = $2 WHERE name = $1`, host, b)
 }
 
 func (f *fixture) host(name string, h hostSpec) {
@@ -289,10 +300,9 @@ func TestFiltersOnLabelsArchRuntimeGPUsAndAffinity(t *testing.T) {
 	f.host("arm", hostSpec{arch: "arm64", labels: `{"zone": "home"}`})
 	f.host("gvisor", hostSpec{runtimes: "{runc,runsc}"})
 	f.host("gpubox", hostSpec{runtimes: "{runc,nvidia}"})
-	f.exec(`INSERT INTO host_gpus (host, uuid, idx, model, vram_bytes, seen_at) VALUES
-		('gpubox', 'GPU-a', 0, 'NVIDIA GeForce RTX 4090', $1, $3),
-		('gpubox', 'GPU-b', 1, 'NVIDIA GeForce RTX 4090', $1, $3),
-		('gpubox', 'GPU-c', 2, 'NVIDIA T4', $2, $3)`, 24*gib, 16*gib, f.now)
+	f.gpus("gpubox", capacity.GPU{UUID: "GPU-a", Index: 0, Model: "NVIDIA GeForce RTX 4090", VRAMBytes: 24 << 30},
+		capacity.GPU{UUID: "GPU-b", Index: 1, Model: "NVIDIA GeForce RTX 4090", VRAMBytes: 24 << 30},
+		capacity.GPU{UUID: "GPU-c", Index: 2, Model: "NVIDIA T4", VRAMBytes: 16 << 30})
 
 	label := f.enqueue("label", Request{CPUs: 1, Mem: gib, Labels: map[string]string{"zone": "home"}}, 9*time.Minute)
 	arch := f.enqueue("arch", Request{CPUs: 1, Mem: gib, Arch: "arm64"}, 8*time.Minute)
@@ -519,12 +529,12 @@ func TestTheReadOnlyRoleReadsOnlyItsAccountsPlacements(t *testing.T) {
 // run by its book alone; one without a floor does.
 func TestAContainerHostWithAFloorNeedsAMinute(t *testing.T) {
 	t.Parallel()
-	for floor, want := range map[string]string{"reserved_memory_bytes": "", "reserved_cpus": "", "max_concurrent_runs": "only"} {
+	for floor, want := range map[string]string{"reservedMemoryBytes": "", "reservedCpus": "", "maxConcurrentRuns": "only"} {
 		t.Run(floor, func(t *testing.T) {
 			t.Parallel()
 			f := setup(t)
 			f.host("only", hostSpec{})
-			f.exec(`INSERT INTO host_admission_overrides (host, ` + floor + `) VALUES ('only', 2)`)
+			f.exec(`UPDATE hosts SET limits = '{"` + floor + `": 2}' WHERE name = 'only'`)
 			run := f.enqueue("a", Request{CPUs: 1, Mem: gib}, time.Minute)
 			f.pass()
 			if got := f.placedOn(run); got != want {
@@ -544,12 +554,12 @@ func TestAContainerHostWithAFloorNeedsAMinute(t *testing.T) {
 // real, so the roomier minute before it does not count, nor when the CPU use has no reading.
 func TestAContainerHostOutOfMemoryTakesNoRun(t *testing.T) {
 	t.Parallel()
-	for name, floor := range map[string]string{"no floor": "NULL", "a CPU floor": "2"} {
+	for name, floor := range map[string]string{"no floor": `{"note": "x"}`, "a CPU floor": `{"reservedCpus": 2}`} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := setup(t)
 			f.host("only", hostSpec{})
-			f.exec(`INSERT INTO host_admission_overrides (host, reserved_cpus) VALUES ('only', ` + floor + `)`)
+			f.exec(`UPDATE hosts SET limits = $1::jsonb WHERE name = 'only'`, floor)
 			f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min, psi_mem_some)
 				VALUES ('only', $1, 12, 16, 10, 1, $3, $3, 0), ('only', $2, 1, 16, NULL, 1, $3, 0, 97)`, f.now.Add(-90*time.Second), f.now.Add(-30*time.Second), 64*gib)
 			run := f.enqueue("a", Request{CPUs: 1, Mem: gib}, time.Minute)

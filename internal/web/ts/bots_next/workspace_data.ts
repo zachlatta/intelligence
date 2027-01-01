@@ -274,7 +274,7 @@ export function alertKeyRow(r: unknown[]): AlertKeyRow {
 export const GROUPS_QUERY = `SELECT id::text, name FROM model_groups WHERE deleted_at IS NULL ORDER BY 'frontier_models_model' = ANY(token || token_aliases) DESC, lower(name), token`;
 export const HOSTS_QUERY = `SELECT name FROM host_status WHERE NOT archived ORDER BY name`;
 /** ROUTINE_HOSTS_QUERY is the hosts that a routine may be given for its own (internal/bot checkRoutineHost): always on, with a folder for each lane. */
-export const ROUTINE_HOSTS_QUERY = `SELECT s.name FROM host_status s JOIN hosts h ON h.name = s.name WHERE NOT s.archived AND NOT h.ephemeral AND NOT h.intermittent AND h.bot_lanes ORDER BY s.name`;
+export const ROUTINE_HOSTS_QUERY = `SELECT s.name FROM host_status s JOIN hosts h ON h.name = s.name WHERE NOT s.archived AND NOT h.ephemeral AND NOT h.intermittent AND 'bot_lanes' = ANY (h.features) ORDER BY s.name`;
 export const MODELS_QUERY = `SELECT DISTINCT ON (p.provider, p.id) p.provider || '/' || p.id, p.provider || ' · ' || coalesce(nullif(p.label, ''), p.id)
 FROM provider_models p WHERE NOT EXISTS (SELECT 1 FROM settings ps WHERE ps.account_id IS NULL AND ps.scope = 'provider' AND ps.key = p.provider AND ps.value->>'enabled' = 'false')
 ORDER BY p.provider, p.id, p.position`;

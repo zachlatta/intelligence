@@ -114,10 +114,10 @@ func keptSessionTx(ctx context.Context, tx pgx.Tx, b Bot, lane, prev string, t T
 	return &s, "", nil
 }
 
-// hostKeepsSessions reports whether host gives a container turn its lane's session (hosts.bot_sessions).
+// hostKeepsSessions reports whether host gives a container turn its lane's session (bot_sessions of hosts.features).
 func hostKeepsSessions(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
 	var ok bool
-	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT bot_sessions FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT 'bot_sessions' = ANY (features) FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
 	return ok, err
 }
 
@@ -170,7 +170,7 @@ func sessionToKeepTx(ctx context.Context, tx pgx.Tx, t Turn) (*hostclient.BotSes
 	var k hostclient.BotSessionKeep
 	var isolated, known, archived, able bool
 	if err := tx.QueryRow(ctx, `SELECT t.lane_id::text, t.provider, t.model, t.session_id, t.isolated_session, t.context_tokens IS NOT NULL,
-			b.deleted_at IS NOT NULL, coalesce((SELECT h.bot_sessions FROM hosts h WHERE h.name = t.host), false)
+			b.deleted_at IS NOT NULL, coalesce((SELECT 'bot_sessions' = ANY (h.features) FROM hosts h WHERE h.name = t.host), false)
 		FROM bot_turns t JOIN bots b ON b.id = t.bot_id WHERE t.id = $1`, t.ID).
 		Scan(&k.LaneID, &k.Provider, &k.Model, &k.SessionID, &isolated, &known, &archived, &able); err != nil {
 		return nil, err

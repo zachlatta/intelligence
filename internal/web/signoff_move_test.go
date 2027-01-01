@@ -468,7 +468,7 @@ func TestAMovedRunKeepsItsMessagesItsApprovalAndItsHold(t *testing.T) {
 			g.exec(`INSERT INTO workspaces (host, id) VALUES ('box-1', 'ws-box')`)
 			g.exec(`INSERT INTO agents (host, id, workspace_id, provider, status) VALUES ('box-1', $1, 'ws-box', 'claude', 'idle')`, r.orch)
 			if over {
-				g.exec(`UPDATE hosts SET draining = true WHERE name = 'box-1'`) // being torn down, it has room for nothing
+				g.exec(`UPDATE hosts SET lifecycle = 'draining' WHERE name = 'box-1'`) // being torn down, it has room for nothing
 				other.lands()
 				g.reconcileHolds()
 				if n := countRows(t, g.d, `SELECT count(*) FROM workflow_runs WHERE id = $1 AND status = 'queued' AND resume_queued_at IS NOT NULL`, r.id); n != 1 || r.hold() != "released" {

@@ -37,7 +37,7 @@ func (b Bot) workThread() string {
 }
 
 // ownFolder reports whether a turn of b in lane works in a folder of its own rather than in the bot's
-// main one, on a host that keeps them (hosts.bot_lanes).
+// main one, on a host that keeps them (bot_lanes of hosts.features).
 func (b Bot) ownFolder(lane string) bool {
 	switch {
 	case b.Runtime != RuntimePaseo || b.sharesCheckout():

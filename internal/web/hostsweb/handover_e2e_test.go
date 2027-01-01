@@ -341,9 +341,9 @@ func TestARunWaitsForItsBoxToUpdateAndLosesNothing(t *testing.T) {
 			t.Parallel()
 			r := newMoveRig(t)
 			// The client's reports say that it can: an older one's do not.
-			r.exec(`CREATE FUNCTION older_client() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.run_handovers := false; RETURN NEW; END $$`)
+			r.exec(`CREATE FUNCTION older_client() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.features := array_remove(NEW.features, 'run_handovers'); RETURN NEW; END $$`)
 			r.exec(`CREATE TRIGGER older_client BEFORE UPDATE ON hosts FOR EACH ROW WHEN (NEW.name = '` + moveBox + `') EXECUTE FUNCTION older_client()`)
-			r.exec(`UPDATE hosts SET run_handovers = false WHERE name = $1`, moveBox)
+			r.exec(`UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE name = $1`, moveBox)
 			leave(r)
 			for range 9 {
 				r.ahead(10 * time.Minute)
@@ -356,7 +356,7 @@ func TestARunWaitsForItsBoxToUpdateAndLosesNothing(t *testing.T) {
 				t.Errorf("the box is %s, want ready", s)
 			}
 			r.exec(`DROP TRIGGER older_client ON hosts`)
-			r.exec(`UPDATE hosts SET run_handovers = true WHERE name = $1`, moveBox) // as its next report would
+			r.exec(`UPDATE hosts SET features = array_append(features, 'run_handovers') WHERE name = $1`, moveBox) // as its next report would
 			r.settle()
 			r.noPushes()
 			r.movedHome()

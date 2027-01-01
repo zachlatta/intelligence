@@ -273,12 +273,14 @@ The hierarchy is hosts > workspaces > agents:
 - `hosts.engine_schedules`: the schedules each host's own Paseo daemon has
   ([Schedules on a host](workflows.md#schedules-on-a-host)). `hosts.schedules_at` and `schedules_error` say
   when the host last listed them, and why it could not.
-- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes`, `host_filesystems` and
-  `host_admission_overrides` (optional per-host workflow queue admission limits and reserved memory/CPU
-  floors, readable by the host's account via RLS): each host's resources over time, its filesystems
-  now (below), and any per-host admission overrides, with the views `host_current` and `host_days`.
-- `host_gpus` and the capacity columns of `hosts` (`runtime`, `lifecycle`, `pool`, `labels`, `arch`,
-  `cpus`, `mem_total`, `disk_*`, `docker_version`, `runtimes`, `gpu_error`, `run_slots`,
+- `host_minutes`, `agent_minutes` and `oom_kills`: each host's resources over time (below), with the
+  view `host_current`. `hosts.filesystems` is its filesystems now, and `probe` in `hosts.state` its eBPF
+  probe.
+- `hosts.limits`: optional per-host workflow queue admission limits and reserved memory/CPU floors, `{}`
+  for none (Per-host admission overrides, `docs/workflows.md`).
+- `hosts.features`: what the host's client can do, as it last reported, such as `bot_lanes`.
+- The capacity columns of `hosts` (`runtime`, `lifecycle`, `pool`, `labels`, `arch`,
+  `cpus`, `mem_total`, `disk_*`, `docker_version`, `runtimes`, `gpus`, `gpu_error`, `run_slots`,
   `system_reserved`, `capacity_at`): what each host has to give, from its `capacity` frame, with the
   view `host_capacity` (what of it is free now). Host capacity, below.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
@@ -734,7 +736,7 @@ The hierarchy is hosts > workspaces > agents:
   Retries of that update and later resumes keep the original placement time, so they cannot
   clear a newer pause. For older orders without a placement time, only a box created after
   the refusal can clear it.
-- `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
+- `provider_refusals` in `hosts.state`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
   refusal stands (Host auto, below).
 - `schema_migrations`.
@@ -955,7 +957,7 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   run's orchestrator (labels `intelligence.run` and `intelligence.role=orchestrator`) starts from
   origin's freshly fetched default branch; if that fetch fails, Paseo uses its usual base and the
   result says `worktreeBaseFallback: true`. With `handover` (`id`, `runId`, `branch`, `head`, `bytes`,
-  `sha256`; only the workflow engine sends it, to a host with `hosts.run_handovers`) in place of
+  `sha256`; only the workflow engine sends it, to a host with `run_handovers` in `hosts.features`) in place of
   `base`, the worktree starts from a run's work saved off a burst devbox: see
   [Moving a run off a burst devbox](#moving-a-run-off-a-burst-devbox). The result then confirms the commit the worktree has (`handoverHead`).
 - `create_agent`: `provider` (`claude`, `codex`, ...), `workspaceId` (it runs in that workspace's
@@ -1093,7 +1095,7 @@ half-done work would lose it, and the commit goes nowhere public. The agent that
 told to undo that commit (`git reset --soft`) and commit again through the hooks before it pushes
 anything. The checks of a landing (preflight, the gates, the hooks at home) are unchanged.
 
-A host whose client is older than this (`hosts.run_handovers` false) gets neither command. A run
+A host whose client is older than this (no `run_handovers` in `hosts.features`) gets neither command. A run
 that leaves such a devbox for a missing login or to land waits on it, running, until the client has
 updated, and then has its 10 minutes. Its work is only there meanwhile, so it never fails for the
 wait: the teardown at the devbox's lifetime or spend cap is the last limit, with the wipe budget as
@@ -1120,7 +1122,7 @@ FROM (SELECT
       AND r.burst_barred IN ('returned', 'landing', 'scheduled_landing')) AS leaving_runs,
   (SELECT count(*) FROM run_handovers WHERE collected_at IS NULL AND dropped_at IS NULL) AS open_handovers,
   (SELECT count(*) FROM devbox_instances d JOIN hosts h ON h.name = d.host_name
-    WHERE h.run_handovers AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
+    WHERE 'run_handovers' = ANY (h.features) AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
       AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.host = d.host_name AND r.runtime <> 'container'
         AND r.status NOT IN ('succeeded', 'failed', 'canceled'))
       AND (d.state = 'draining' OR h.draining
@@ -1134,7 +1136,7 @@ FROM (SELECT
 - `ending_devboxes`: devboxes with V1 runs that are draining, or whose teardown is at most an hour away:
   80 minutes before the hard end is that hour and the longest wipe budget, and the next hour's price
   reaches the spend cap. One stops counting once its client reports the older version again
-  (`hosts.run_handovers` false).
+  (no `run_handovers` in `hosts.features`).
 
 Run it as the database's owner (`/api/sql` answers for one account only), right before going back: the
 answer holds only for that moment. Until each devbox's client has followed the server back, a run that

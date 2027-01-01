@@ -16,7 +16,7 @@ import (
 // side: a thread's chat and goal turns are one lane, each routine's turns another, and the bot's
 // reflections one more (bot_turns.lane_id).
 // The main chat works in the bot's main folder on its host; every other lane has a folder of its
-// own, on a host that keeps them (hosts.bot_lanes). On an older host every turn works in the main
+// own, on a host that keeps them (bot_lanes of hosts.features). On an older host every turn works in the main
 // folder, so there they still run one at a time.
 
 // DefaultMaxTurns is how many turns of a bot with bots.max_turns IS NULL run at once: kept at 1 so
@@ -302,10 +302,10 @@ func (e *Engine) mustWait(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane st
 	return laneBusy || anyBusy && b.oneAtATime() || active >= places, mainBusy, nil
 }
 
-// hostKeepsLanes reports whether host gives each lane a folder of its own (hosts.bot_lanes).
+// hostKeepsLanes reports whether host gives each lane a folder of its own (bot_lanes of hosts.features).
 func hostKeepsLanes(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
 	var ok bool
-	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT bot_lanes FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT 'bot_lanes' = ANY (features) FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
 	return ok, err
 }
 

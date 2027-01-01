@@ -179,18 +179,17 @@ func TestQueuedMeasuredLightRunStartsPastRunsCPUHolds(t *testing.T) {
 // load overrides included.
 func TestMeasuredLightRunObeysTheHostsOtherLimits(t *testing.T) {
 	t.Parallel()
-	override := func(col, value string) string {
-		return `INSERT INTO host_admission_overrides (host, ` + col + `) VALUES ('host-1', ` + value + `)`
+	override := func(limit, value string) string {
+		return `UPDATE hosts SET limits = '{"` + limit + `": ` + value + `}' WHERE name = 'host-1'`
 	}
 	for _, tc := range []struct{ name, sql, want string }{
-		{"cpu override", override("cpu_pct", "85"), "queues at 85%, host override"},
-		{"load override", override("load_per_cpu", "1.5"), "queues at 1.50, host override"},
-		{"reserved CPUs", override("reserved_cpus", "2"), "host override reserves 2.0 CPUs"},
-		{"reserved memory", override("reserved_memory_bytes", "85899345920"), "host override reserves 80.0 GiB"},
-		{"concurrency", override("max_concurrent_runs", "1"), "concurrency 1 of 1 active runs (host override)"},
+		{"cpu override", override("cpuPct", "85"), "queues at 85%, host override"},
+		{"load override", override("loadPerCpu", "1.5"), "queues at 1.50, host override"},
+		{"reserved CPUs", override("reservedCpus", "2"), "host override reserves 2.0 CPUs"},
+		{"reserved memory", override("reservedMemoryBytes", "85899345920"), "host override reserves 80.0 GiB"},
+		{"concurrency", override("maxConcurrentRuns", "1"), "concurrency 1 of 1 active runs (host override)"},
 		{"memory", `UPDATE host_minutes SET mem_available_min = mem_total / 10`, "memory 90% used now"},
-		{"disk", `INSERT INTO host_filesystems (host, mount, total, available, minute)
-			VALUES ('host-1', '/', 107374182400, 1073741824, now())`, "host-1 is low on disk: 1 GiB free"},
+		{"disk", `UPDATE hosts SET filesystems_at = now(), filesystems = '[{"mount": "/", "total": 107374182400, "available": 1073741824}]' WHERE name = 'host-1'`, "host-1 is low on disk: 1 GiB free"},
 		{"stale", `UPDATE host_minutes SET minute = minute - interval '10 minutes'`, "waiting for a fresh measurement"},
 		{"draining", `UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-1'`, "takes no new work"},
 	} {

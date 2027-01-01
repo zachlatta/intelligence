@@ -868,7 +868,7 @@ func TestABotAnswersOneTopicAtATime(t *testing.T) {
 func TestATopicNeverTakesTheMainFolder(t *testing.T) {
 	t.Parallel()
 	f := commsFixture(t)
-	f.exec(`UPDATE hosts SET bot_lanes = false`)
+	f.exec(`UPDATE hosts SET features = array_remove(features, 'bot_lanes')`)
 	p := f.asks("Plan", "@alpha-bot")
 	f.pass()
 	turn, _ := f.turn(p.Wakes[0].TurnID)
@@ -890,7 +890,7 @@ func TestATopicTurnThatCannotStartAlertsOnTime(t *testing.T) {
 	for name, c := range map[string]func(f *engineFixture){
 		"its start fails":      nil,
 		"no host will have it": func(f *engineFixture) { f.exec(`UPDATE hosts SET connected = false`) },
-		"its host is too old":  func(f *engineFixture) { f.exec(`UPDATE hosts SET bot_lanes = false`) },
+		"its host is too old":  func(f *engineFixture) { f.exec(`UPDATE hosts SET features = array_remove(features, 'bot_lanes')`) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

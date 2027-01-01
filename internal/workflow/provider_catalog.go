@@ -64,7 +64,7 @@ func (r run) startingNeed() (modelNeed, bool) {
 }
 
 // catalogReason says why host cannot start an agent of needs ("" when it can): its daemon refused
-// the provider (host_provider_refusals, until the daemon restarts or reports that provider
+// the provider (provider_refusals of hosts.state, until the daemon restarts or reports that provider
 // differently), its reported provider catalog (provider_models) lacks the model, or it has
 // reported no catalog yet (a fresh host, before its daemon lists its providers). A need for a model
 // group is a host with an eligible model of it.
@@ -105,8 +105,8 @@ func hostModelReason(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (
 	var refusal *string
 	var listed, catalog bool
 	err = tx.QueryRow(ctx, `SELECT
-		(SELECT f.error FROM host_provider_refusals f JOIN hosts h ON h.name = f.host
-			WHERE f.host = $1 AND f.provider = $2 AND `+refusalStands+`),
+		(SELECT f->>'error' FROM hosts h, LATERAL (SELECT h.state->'provider_refusals'->$2::text) r(f)
+			WHERE h.name = $1 AND f IS NOT NULL AND `+refusalStands+`),
 		EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1 AND p.provider = $2 AND ($3 = '' OR p.id = $3)),
 		EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1)`, host, n.Provider, n.Model).Scan(&refusal, &listed, &catalog)
 	if err != nil {
@@ -134,11 +134,10 @@ func HostsWithModel(ctx context.Context, tx pgx.Tx, hosts []string, provider, mo
 	return capableHosts(ctx, tx, hosts, []modelNeed{{Provider: provider, Model: model}})
 }
 
-// refusalStands is the SQL condition (over f, a host_provider_refusals row, and h, its host) that
-// the refusal still holds: the host's Paseo daemon has not restarted and reports f's provider as
-// it did when it refused it.
-const refusalStands = `f.daemon_started_at IS NOT DISTINCT FROM h.started_at
-	AND f.catalog_entry IS NOT DISTINCT FROM (SELECT p FROM jsonb_array_elements(coalesce(h.providers, '[]'::jsonb)) p WHERE p ->> 'name' = f.provider LIMIT 1)`
+// refusalStands is the SQL condition that f, a refusal of provider $2 in the state of host h, still
+// holds: the host's Paseo daemon has not restarted and reports the provider as it did when it refused it.
+const refusalStands = `(f->>'daemon_started_at')::timestamptz IS NOT DISTINCT FROM h.started_at
+	AND nullif(f->'catalog_entry', 'null') IS NOT DISTINCT FROM (SELECT p FROM jsonb_array_elements(h.providers) p WHERE p ->> 'name' = $2 LIMIT 1)`
 
 // capableHosts are those of hosts (in order) that can start an agent of needs (catalogReason).
 func capableHosts(ctx context.Context, tx pgx.Tx, hosts []string, needs []modelNeed) ([]string, error) {
@@ -169,15 +168,14 @@ func missingProvider(msg string) string {
 }
 
 // recordProviderRefusal remembers that host's daemon refused provider with msg, as it reports that
-// provider now, so placement and admission pass the host over for it (catalogReason).
+// provider now, so placement and admission pass the host over for it (catalogReason). The caller
+// locked the host's row before any run's: a report of the host takes them in that order.
 func recordProviderRefusal(ctx context.Context, tx pgx.Tx, host, provider, msg string, at time.Time) error {
-	_, err := tx.Exec(ctx, `INSERT INTO host_provider_refusals (host, provider, error, at, daemon_started_at, catalog_entry)
-		SELECT h.name, $2, $3, $4, h.started_at,
-			(SELECT p FROM jsonb_array_elements(coalesce(h.providers, '[]'::jsonb)) p WHERE p ->> 'name' = $2 LIMIT 1)
-		FROM hosts h WHERE h.name = $1
-		ON CONFLICT (host, provider) DO UPDATE SET error = EXCLUDED.error, at = EXCLUDED.at,
-			daemon_started_at = EXCLUDED.daemon_started_at, catalog_entry = EXCLUDED.catalog_entry`,
-		host, provider, oneLine(msg), at)
+	_, err := tx.Exec(ctx, `UPDATE hosts h SET state = h.state || jsonb_build_object('provider_refusals',
+			coalesce(h.state->'provider_refusals', '{}') || jsonb_build_object($2::text, jsonb_build_object(
+				'error', $3::text, 'at', $4::timestamptz, 'daemon_started_at', h.started_at,
+				'catalog_entry', (SELECT p FROM jsonb_array_elements(h.providers) p WHERE p ->> 'name' = $2 LIMIT 1))))
+		WHERE h.name = $1`, host, provider, oneLine(msg), at)
 	return err
 }
 
@@ -187,7 +185,7 @@ func recordProviderRefusal(ctx context.Context, tx pgx.Tx, host, provider, msg s
 // another host that can run its models (replaceQueued, even when it was started by hand); with no such host, or on a named host,
 // handled is false and msg is the one-line reason the caller fails the run with (empty when the
 // agent's model group has another model for that host: the caller retries). The caller holds
-// the host's queue lock and r's row.
+// the host's row, its queue lock and r's row.
 func (e *Engine) providerRefused(ctx context.Context, tx pgx.Tx, r run, provider, what, startErr, workspaceID string, at time.Time) (handled bool, msg string, _ error) {
 	if err := recordProviderRefusal(ctx, tx, r.Host, provider, startErr, at); err != nil {
 		return true, "", err

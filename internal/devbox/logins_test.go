@@ -46,8 +46,8 @@ func newLogins(t *testing.T) *loginsFixture {
 	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1, projects = $2::jsonb, providers = $3::jsonb
 		WHERE name = 'seed-host'`, f.now, loginsRepos, finderProviders)
 	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow, fmt.Sprintf(loginsDef, "seed-host"))
-	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers, run_handovers)
-		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb, true)`, loginsBox, f.now, loginsRepos, finderProviders)
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers, features)
+		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb, '{run_handovers}')`, loginsBox, f.now, loginsRepos, finderProviders)
 	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'hash-l-1', $3)`, loginsBox, f.accountID, f.now)
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
 		VALUES ($1, $2, 'hetzner_auction', 'ready', 0.18, $3, $3, $4)`, f.accountID, loginsBox, f.now, f.now.Add(8*time.Hour))
@@ -387,7 +387,7 @@ func TestAnAwayRetryGoesToABoxOnlyWithAllowedWork(t *testing.T) {
 			if tc.name == "allowed" {
 				f.allow("example/app")
 			}
-			f.exec(`UPDATE hosts SET start_retry_keys = true`)
+			f.exec(`UPDATE hosts SET features = array_append(features, 'start_retry_keys')`)
 			run := f.queued("seed-host", tc.dir)
 			f.failStart(run, "seed-host", "workspace.create.request: paseo connection closed")
 			f.exec(`UPDATE hosts SET connected = false WHERE name = 'seed-host'`)

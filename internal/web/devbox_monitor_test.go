@@ -266,7 +266,7 @@ func TestHostsPageShowsDevboxesAndEphemeralBadges(t *testing.T) {
 	if !strings.Contains(tree, `class="badge ephemeral"`) || strings.Contains(tree, `class="badge orange draining"`) {
 		t.Errorf("summary of an ephemeral host: %s", tree)
 	}
-	f.exec(t, `UPDATE hosts SET draining = true WHERE name = $1`, host)
+	f.exec(t, `UPDATE hosts SET lifecycle = 'draining' WHERE name = $1`, host)
 	body = get(t, f.h, "/hosts", nil).Body.String()
 	tree = body[strings.Index(body, `id="host-`+host+`"`):]
 	tree = tree[:strings.Index(tree, "</summary>")]

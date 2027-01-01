@@ -20,8 +20,8 @@ func TestCapacityFrameIsStoredAndReadableBySQL(t *testing.T) {
 	if ack := b.Call(hostclient.Frame{Type: hostclient.CapacityFrame, Capacity: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	code, r := sqlPost(t, h, q(`SELECT c.pool, c.runtime, c.lifecycle, c.cpus, c.gpus, c.slots, c.slots_free, g.model
-		FROM host_capacity c JOIN host_gpus g ON g.host = c.host WHERE c.host = 'host-1'`))
+	code, r := sqlPost(t, h, q(`SELECT c.pool, c.runtime, c.lifecycle, c.cpus, c.gpus, c.slots, c.slots_free, h.gpus->0->>'model'
+		FROM host_capacity c JOIN hosts h ON h.name = c.host WHERE c.host = 'host-1'`))
 	if code != http.StatusOK || len(r.Rows) != 1 {
 		t.Fatalf("host_capacity SQL = %d %+v", code, r)
 	}

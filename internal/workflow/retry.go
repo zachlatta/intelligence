@@ -233,7 +233,7 @@ func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg
 // not connected, while not draining, archived or lacking retry keys. An unknown host is not.
 func hostReconnecting(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
 	var reconnecting bool
-	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND h.start_retry_keys AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false))
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND 'start_retry_keys' = ANY (h.features) AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false))
 		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, host).Scan(&reconnecting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -366,7 +366,7 @@ func retryHostReady(ctx context.Context, tx pgx.Tx, host string, at time.Time) (
 	var ready bool
 	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND host_availability(h, $2) <> 'provisioning'
 			AND CASE WHEN h.intermittent THEN host_availability(h, $2) = 'available' ELSE s.online END
-			AND s.connected AND h.start_retry_keys
+			AND s.connected AND 'start_retry_keys' = ANY (h.features)
 		FROM host_status s JOIN hosts h USING (name) WHERE name=$1`, host, at).Scan(&ready)
 	return ready, err
 }
@@ -376,7 +376,7 @@ func retryHostReady(ctx context.Context, tx pgx.Tx, host string, at time.Time) (
 // did not support retry keys".
 func retryHostNotReady(ctx context.Context, tx pgx.Tx, host string) (string, error) {
 	var archived, draining, online, connected, keys bool
-	err := tx.QueryRow(ctx, `SELECT h.archived_at IS NOT NULL, coalesce(h.draining, false), coalesce(s.online, false), coalesce(s.connected, false), coalesce(h.start_retry_keys, false)
+	err := tx.QueryRow(ctx, `SELECT h.archived_at IS NOT NULL, h.draining, coalesce(s.online, false), coalesce(s.connected, false), 'start_retry_keys' = ANY (h.features)
 		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, host).Scan(&archived, &draining, &online, &connected, &keys)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return host + " was still unknown", nil

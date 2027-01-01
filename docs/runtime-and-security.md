@@ -1326,7 +1326,7 @@ each CLI behaves behind it.
   | --- | --- | --- |
   | A bot's warm session on a Paseo host (chat, goal, a routine that shares it) | `1h` | the host's launch (`hostclient.botAgentEnv`) |
   | A container bot's turn whose session its host may keep for the next one | `1h` | the same, and the container's Paseo daemon for a session gone on with |
-  | A bot's isolated turn (`isolated_session`), and any container turn on a host that keeps no sessions (`hosts.bot_sessions`) | `5m` | the same |
+  | A bot's isolated turn (`isolated_session`), and any container turn on a host that keeps no sessions (`bot_sessions` in `hosts.features`) | `5m` | the same |
   | The orchestrator of a one-step workflow started automatically by a schedule (V1 or V2) | `5m` | the host's launch (`hostclient.createAgent`) |
   | All other run orchestrators, including a schedule's **Run now** | `1h` | the same |
   | A run's project finder, an answer to a proposal question | `5m` | the same |

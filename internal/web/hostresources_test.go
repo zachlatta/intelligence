@@ -166,7 +166,7 @@ func TestResourcesPageHidesEBPFBannerWhenProbeUnsupported(t *testing.T) {
 	reg := fleet.New(d.Owner)
 
 	// Seed a stale "probe not configured" row first (as older macOS clients sent), then send
-	// an Unsupported report to verify RecordHost clears host_probes and /resources hides the banner.
+	// an Unsupported report to verify RecordHost clears the probe and /resources hides the banner.
 	stale := resources.Report{
 		Minutes: []resources.Minute{{Minute: now.Add(-time.Minute), Samples: 12, CPUs: 10, CPUAvgPct: f(15), MemTotal: 32 << 30, MemAvailableMin: 16 << 30}},
 		Probe:   &resources.ProbeStatus{Running: false, Error: "probe not configured"},
@@ -184,11 +184,11 @@ func TestResourcesPageHidesEBPFBannerWhenProbeUnsupported(t *testing.T) {
 	}
 
 	var probeRows int
-	if err := d.Owner.QueryRow(t.Context(), "SELECT count(*) FROM host_probes WHERE host = 'host-1'").Scan(&probeRows); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), "SELECT count(*) FROM hosts WHERE name = 'host-1' AND state ? 'probe'").Scan(&probeRows); err != nil {
 		t.Fatal(err)
 	}
 	if probeRows != 0 {
-		t.Fatalf("host_probes rows = %d, want 0 after Unsupported report", probeRows)
+		t.Fatalf("%d hosts have a probe after an Unsupported report, want 0", probeRows)
 	}
 
 	body := get(t, h, "/resources", nil).Body.String()
@@ -339,7 +339,7 @@ func TestHostMonitoringShowsExecutingVsSteal(t *testing.T) {
 		}
 	}
 
-	// SQL views expose steal and executing CPU.
+	// SQL has steal and executing CPU.
 	var curSteal, curStealMax, curExec float64
 	if err := d.Owner.QueryRow(t.Context(),
 		`SELECT cpu_steal_avg_pct, cpu_steal_max_pct, cpu_exec_avg_pct FROM host_current WHERE host = 'host-1'`).
@@ -348,15 +348,6 @@ func TestHostMonitoringShowsExecutingVsSteal(t *testing.T) {
 	}
 	if curSteal != 32 || curStealMax != 44 || curExec != 43 {
 		t.Errorf("host_current steal/max/exec = %v/%v/%v, want 32/44/43", curSteal, curStealMax, curExec)
-	}
-	var daySteal, dayStealMax, dayExec float64
-	if err := d.Owner.QueryRow(t.Context(),
-		`SELECT cpu_steal_avg_pct, cpu_steal_max_pct, cpu_exec_avg_pct FROM host_days WHERE host = 'host-1' ORDER BY day DESC LIMIT 1`).
-		Scan(&daySteal, &dayStealMax, &dayExec); err != nil {
-		t.Fatalf("host_days: %v", err)
-	}
-	if daySteal != 32 || dayStealMax != 44 || dayExec != 43 {
-		t.Errorf("host_days steal/max/exec = %v/%v/%v, want 32/44/43", daySteal, dayStealMax, dayExec)
 	}
 
 	// API includes steal and executing fields.

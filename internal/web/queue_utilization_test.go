@@ -301,8 +301,7 @@ func TestAHeldStartRetryDoesNotHoldTheRunsBehindIt(t *testing.T) {
 }
 
 // TestBalloonCeilingAndLightRunEndToEnd verifies observed balloon ceilings from host_minutes,
-// configured hosts.mem_ceiling_bytes overrides, light-run admission, and SQL-readable
-// admission_reason persistence.
+// light-run admission, and SQL-readable admission_reason persistence.
 func TestBalloonCeilingAndLightRunEndToEnd(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -374,18 +373,6 @@ func TestBalloonCeilingAndLightRunEndToEnd(t *testing.T) {
 	if reason := runField(t, h, f1, "admission_reason").(string); !strings.Contains(reason, "light run") {
 		t.Fatalf("f1 admission_reason = %q, want light run", reason)
 	}
-
-	// Explicit hosts.mem_ceiling_bytes overrides the non-ballooning host_minutes max.
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET mem_ceiling_bytes = $1 WHERE name = 'host-1'`, int64(32082<<20)); err != nil {
-		t.Fatal(err)
-	}
-	r4 := startRun(t, h, heavy, "heavy run admitted by configured ceiling")
-	if got := runField(t, h, r4, "status"); got != "starting" {
-		t.Fatalf("r4 status = %v, want starting (queue_reason=%v)", got, runField(t, h, r4, "queue_reason"))
-	}
-	if reason := runField(t, h, r4, "admission_reason").(string); !strings.Contains(reason, "balloon ceiling") {
-		t.Fatalf("r4 admission_reason = %q, want balloon ceiling", reason)
-	}
 }
 
 // TestRetryAdmissionRecordsReasonAndLogs verifies that both immediate-priority retries
@@ -397,7 +384,7 @@ func TestRetryAdmissionRecordsReasonAndLogs(t *testing.T) {
 	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 	b := sendReport(t, h, wfReport())
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET start_retry_keys = true, last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET features = array_append(features, 'start_retry_keys'), last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	rawMinute(t, d, clock.Now(), 10, 16*gib, 16*gib)

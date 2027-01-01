@@ -585,7 +585,7 @@ func TestTheWatchdogWakesNobodyOnABoxBeingTornDown(t *testing.T) {
 			} else {
 				failCommand(t, p.b, p.wake, "not connected to the Paseo daemon")
 			}
-			p.exec(t, `UPDATE hosts SET ephemeral=true, draining=true WHERE name='host-1'`)
+			p.exec(t, `UPDATE hosts SET ephemeral=true, lifecycle='draining' WHERE name='host-1'`)
 			for range 15 {
 				p.tick(t, time.Minute)
 			}

@@ -55,7 +55,7 @@ one for a wrong table the names most like it: correct the query from it.
 | Schedules that a host's own Paseo daemon has (recurring work runs as workflow schedules) | `hosts.engine_schedules` (a JSON array: id, name, status, provider and next_run_at of each) |
 | Workflow schedules, their firings, V2 end requests, and which wait for approval | `workflow_schedules`, `workflow_schedule_status`, `workflow_schedule_firings`, `workflow_schedule_end_requests` |
 | Whether each workflow schedule slot of the last 30 days ran on time, and why not | `workflow_schedule_slots` (`outcome`, `cause`, `reason`), `workflow_schedule_periods` |
-| Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_minutes`, `usage_current`, `workspace_diffs` (`files`, a JSON array) |
+| Resources, usage, diffs | `host_current`, `host_minutes`, `hosts` (`filesystems`, `gpus`), `agent_minutes`, `usage_current`, `workspace_diffs` (`files`, a JSON array) |
 | What a succeeded V2 run costs by workflow, provider, model and agent role, last 7 days, and which pair costs over twice the others | `succeeded_run_costs` (`outlier`; NULL: nothing to compare with) |
 | Where ended runs' tokens and cost went (succeeded, canceled, failed) | `run_llm_usage` joined to `workflow_runs`; query below |
 | What the owner was told: bot replies and alerts, asks, failures, hosts, limits (`stream_id` is set on what devices got) | `notices` |

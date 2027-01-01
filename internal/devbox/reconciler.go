@@ -398,9 +398,10 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		}
 		hardExpires = ComputeHardExpiresAt(now, hardLife, spendCap, spec.HourlyUSD)
 
-		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, ephemeral, draining, runtime, pool)
-			VALUES ($1, $2, true, false, $3, $4)
-			ON CONFLICT (name) DO UPDATE SET ephemeral = true, draining = false, runtime = $3, pool = $4`,
+		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, ephemeral, runtime, pool)
+			VALUES ($1, $2, true, $3, $4)
+			ON CONFLICT (name) DO UPDATE SET ephemeral = true, runtime = $3, pool = $4,
+				lifecycle = CASE WHEN hosts.draining THEN 'ready' ELSE hosts.lifecycle END`,
 			hostName, now, runtime, hostPool); err != nil {
 			return err
 		}
@@ -1015,7 +1016,7 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET last_active_at = $2, idle_since = NULL, state = 'ready' WHERE id = $1`, inst.id, now); err != nil {
 				return nil, nil, nil, err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = false WHERE name = $1`, inst.hostName); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE hosts SET lifecycle = 'ready' WHERE name = $1 AND draining`, inst.hostName); err != nil {
 				return nil, nil, nil, err
 			}
 			continue
@@ -1047,7 +1048,7 @@ func (r *Reconciler) reconcileAccountTx(ctx context.Context, tx pgx.Tx, accountI
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET state = 'draining' WHERE id = $1`, inst.id); err != nil {
 				return nil, nil, nil, err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, inst.hostName); err != nil {
+			if err := drainHost(ctx, tx, inst.hostName); err != nil {
 				return nil, nil, nil, err
 			}
 		}
@@ -1077,7 +1078,7 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 // bounded by the wipe budget. Once every branch is saved (or its time is up), it returns the runs
 // to evacuate or cancel and signals that teardown (lease revocation + wiping) may proceed.
 func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, accountID int64, id, hostName, reason string, hardExpiresAt time.Time, budget time.Duration, now time.Time) ([]runToEnd, *teardownStart, error) {
-	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+	if err := drainHost(ctx, tx, hostName); err != nil {
 		return nil, nil, err
 	}
 	type startedRun struct {
@@ -1195,7 +1196,7 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes 
 }
 
 func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, now time.Time) error {
-	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+	if err := drainHost(ctx, tx, hostName); err != nil {
 		return err
 	}
 	// its gateway tokens and broker leases end as the teardown starts
@@ -1346,7 +1347,7 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 		var account int64
 		var archives bool
 		err = tx.QueryRow(ctx, `WITH old AS (SELECT name, archived_at FROM hosts WHERE name = $1 FOR UPDATE)
-			UPDATE hosts h SET draining = true, archived_at = coalesce(h.archived_at, $2) FROM old WHERE h.name = old.name
+			UPDATE hosts h SET lifecycle = CASE WHEN h.draining THEN h.lifecycle ELSE 'draining' END, archived_at = coalesce(h.archived_at, $2) FROM old WHERE h.name = old.name
 			RETURNING old.archived_at IS NULL, (SELECT account_id FROM devbox_instances WHERE id = $3)`, hostName, now, id).Scan(&archives, &account)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err

@@ -100,7 +100,7 @@ func TestProposeByHandWithAFullMachineNeedsNoReason(t *testing.T) {
 		"CPU":    {mem: 20, cpu: 85, load: 1, want: "full at 20% memory and 85% CPU"},
 		"load":   {mem: 20, cpu: 10, load: 12, want: "full at 20% memory, 10% CPU and load 1.5 per CPU"},
 		"the machine's own limit": {mem: 60, cpu: 10, load: 1, want: "full at 60% memory and 10% CPU",
-			override: `INSERT INTO host_admission_overrides (host, mem_pct) VALUES ('seed-host', 50)`},
+			override: `UPDATE hosts SET limits = '{"memPct": 50}' WHERE name = 'seed-host'`},
 		"the server's limit": {mem: 60, cpu: 10, load: 1, want: "full at 60% memory and 10% CPU",
 			limits: &workflow.Limits{MemPct: 55, Fresh: 3 * time.Minute}},
 	} {

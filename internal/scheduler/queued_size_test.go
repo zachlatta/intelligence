@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/capacity"
 )
 
 func TestQueuedSizeWaitsForDocker(t *testing.T) {
@@ -30,20 +32,20 @@ func TestQueuedSizeWaitsForGPUReading(t *testing.T) {
 	f := setup(t)
 	f.host("small", hostSpec{mem: 8 * gib})
 	f.host("large", hostSpec{mem: 32 * gib})
-	const addGPU = `INSERT INTO host_gpus (host, uuid, idx, vram_bytes, seen_at) VALUES ($1, 'GPU-a', 0, $2, $3)`
-	f.exec(addGPU, "small", 8*gib, f.now)
-	f.exec(addGPU, "large", 8*gib, f.now)
+	gpu := capacity.GPU{UUID: "GPU-a", VRAMBytes: 8 << 30}
+	f.gpus("small", gpu)
+	f.gpus("large", gpu)
 	run := f.enqueue("run", Request{Mem: 16 * gib, GPUs: 1}, 0)
 
 	// A failed reading replaces the host's previous GPU list with an empty one.
 	f.exec(`UPDATE hosts SET gpu_error = 'reading failed' WHERE name = 'large'`)
-	f.exec(`DELETE FROM host_gpus WHERE host = 'large'`)
+	f.gpus("large")
 	f.pass()
 	if got := f.runRow(run); got != "queued||default" {
 		t.Fatalf("while the GPU reading is missing: %s", got)
 	}
 	f.exec(`UPDATE hosts SET gpu_error = '' WHERE name = 'large'`)
-	f.exec(addGPU, "large", 8*gib, f.now)
+	f.gpus("large", gpu)
 	f.pass()
 	if got := f.runRow(run); got != "starting|large|default" {
 		t.Fatalf("after the GPU reading returns: %s", got)

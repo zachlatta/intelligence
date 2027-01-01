@@ -10,11 +10,11 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// laneHosts says every host gives each thread and routine its own folder (hosts.bot_lanes), as a
+// laneHosts says every host gives each thread and routine its own folder (bot_lanes of hosts.features), as a
 // current host client reports. A fixture's hosts are older ones until then.
 func (f *engineFixture) laneHosts() {
 	f.t.Helper()
-	f.exec(`UPDATE hosts SET bot_lanes = true`)
+	f.exec(`UPDATE hosts SET features = array_append(features, 'bot_lanes')`)
 }
 
 // busyBot is a bot of account that runs three turns at once: a goal, a routine and a chat. A bot runs

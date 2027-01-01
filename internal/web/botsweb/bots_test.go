@@ -3,8 +3,10 @@ package botsweb
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -266,11 +268,21 @@ func TestBotRoutineHostAPI(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	keyOf(t, h, "attic-box")
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, connected, bot_lanes) VALUES ('attic-box', now() - interval '1 hour', true, true)
-		ON CONFLICT (name) DO UPDATE SET last_seen = excluded.last_seen, bot_lanes = true`); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, connected, features) VALUES ('attic-box', now() - interval '1 hour', true, '{bot_lanes}')
+		ON CONFLICT (name) DO UPDATE SET last_seen = excluded.last_seen, features = excluded.features`); err != nil {
 		t.Fatal(err)
 	}
 	allowBotTurns(t, d, "attic-box")
+	// The form offers it, by the query that its page sends.
+	src, err := os.ReadFile("../ts/bots_next/workspace_data.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, offered, _ := strings.Cut(string(src), "ROUTINE_HOSTS_QUERY = `")
+	offered, _, _ = strings.Cut(offered, "`")
+	if code, res := sqlPost(t, h, q(offered)); code != http.StatusOK || fmt.Sprint(res.Rows) != "[[attic-box]]" {
+		t.Errorf("the form offers %d %+v, want attic-box", code, res)
+	}
 	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"test-bot","name":"Test Bot","ownerMain":false,"provider":"claude","model":"claude-opus-5-5"}`, sameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("create = %d %s", rec.Code, rec.Body)
 	}

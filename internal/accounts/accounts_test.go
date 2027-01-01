@@ -186,7 +186,7 @@ func TestAHostJoinsAnAccountWithACode(t *testing.T) {
 	if stored == key2 {
 		t.Errorf("the key itself is stored")
 	}
-	if _, err := d.Owner.Exec(ctx, "INSERT INTO hosts (name, last_seen) VALUES ('host-1', now()); INSERT INTO host_probes (host, running, received_at) VALUES ('host-1', true, now())"); err != nil {
+	if _, err := d.Owner.Exec(ctx, "INSERT INTO hosts (name, last_seen) VALUES ('host-1', now()); INSERT INTO host_minutes (host, minute, samples, cpus, mem_total, mem_available_min) VALUES ('host-1', now(), 1, 1, 1, 1)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RemoveHost(ctx, ann.ID, "host-1"); err != nil {
@@ -196,7 +196,7 @@ func TestAHostJoinsAnAccountWithACode(t *testing.T) {
 		t.Errorf("a removed host's key works")
 	}
 	var left int
-	d.Owner.QueryRow(ctx, "SELECT (SELECT count(*) FROM hosts) + (SELECT count(*) FROM host_probes)").Scan(&left)
+	d.Owner.QueryRow(ctx, "SELECT (SELECT count(*) FROM hosts) + (SELECT count(*) FROM host_minutes)").Scan(&left)
 	if left != 0 {
 		t.Errorf("a removed host's reports are kept: %d rows", left)
 	}

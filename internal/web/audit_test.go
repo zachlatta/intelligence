@@ -1095,6 +1095,10 @@ func TestAuditUpdatesSayWhatChanged(t *testing.T) {
 	check("host.admission_update", "host-1", `["maxConcurrentRuns", "note"]`, `{"max_concurrent_runs": 3}`, `{"max_concurrent_runs": 5}`)
 	do("DELETE", limits, "")
 	check("host.admission_clear", "host-1", `["maxConcurrentRuns", "note"]`, `{"max_concurrent_runs": 5}`, `{}`)
+	do("DELETE", limits, "") // with none left, which records nothing
+	if n := countRows(t, d, `SELECT count(*) FROM audit WHERE action = 'host.admission_clear' AND data->'deleted_counts' = '{"host_admission_overrides": 1}'`); n != 1 {
+		t.Errorf("%d clearings are recorded with what they cleared, want 1", n)
+	}
 
 	group := do("POST", "/api/model-groups", `{"name":"Frontier","members":[]}`)
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO usage_accounts (provider, account, first_seen, last_seen) VALUES ('claude', 'me@example.com', now(), now())`); err != nil {

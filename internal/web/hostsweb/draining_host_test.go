@@ -21,7 +21,7 @@ func TestDrainingHostRefusesNewRunsAndRetries(t *testing.T) {
 	hostMinute(t, b, time.Now().UTC().Truncate(time.Minute).Add(-time.Minute), 10, 0.2)
 
 	// Mark host-1 as ephemeral and draining while keeping intermittent = false.
-	ownerExec(t, d, `UPDATE hosts SET intermittent = false, ephemeral = true, draining = true, start_retry_keys = true WHERE name = 'host-1'`)
+	ownerExec(t, d, `UPDATE hosts SET intermittent = false, ephemeral = true, lifecycle = 'draining', features = array_append(features, 'start_retry_keys') WHERE name = 'host-1'`)
 
 	avail, available := hostAvailability(t, h, "host-1")
 	if avail != "draining" || available {
@@ -54,7 +54,7 @@ func TestDrainingHostRefusesNewRunsAndRetries(t *testing.T) {
 	}
 
 	// Clearing draining allows queued runs to start.
-	ownerExec(t, d, `UPDATE hosts SET draining = false WHERE name = 'host-1'`)
+	ownerExec(t, d, `UPDATE hosts SET lifecycle = 'ready' WHERE name = 'host-1'`)
 	hostMinute(t, b, time.Now().UTC().Truncate(time.Minute), 10, 0.2)
 	for _, id := range []string{urgent, run} {
 		if s := runField(t, h, id, "status"); s == "queued" {

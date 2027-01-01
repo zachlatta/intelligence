@@ -94,7 +94,8 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 				VALUES (1, $1, 1, 'worker-a', 'active', 'work', 'running', 'paseo', $2, $2, $3)`, g.wf, g.now.Add(-time.Hour), tc.peak<<30)
 			switch tc.name {
 			case "balloon":
-				g.exec(`UPDATE hosts SET mem_ceiling_bytes = $1 WHERE name = 'worker-a'`, 32<<30)
+				// It had 32 GiB an hour ago.
+				g.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, mem_total, mem_available_min) VALUES ('worker-a', $1, 1, 8, $2, $2)`, g.now.Add(-time.Hour), 32<<30)
 			case "dynamic", "dynamic history":
 				g.e.Limits.DynamicAdmission = true
 				// The previous minute also crossed the stop threshold with the build.
@@ -119,7 +120,7 @@ func TestFinderAndSetupAdmissionPolicy(t *testing.T) {
 
 func dueImmediateFinderRetry(g *containerTrainRig) {
 	g.t.Helper()
-	g.exec(`UPDATE hosts SET start_retry_keys = true WHERE name = 'worker-a'`)
+	g.exec(`UPDATE hosts SET features = array_append(features, 'start_retry_keys') WHERE name = 'worker-a'`)
 	cmd := g.one(`INSERT INTO commands (host, kind, args, status, error, created_at, expires_at)
 		VALUES ('worker-a', $1, '{}', 'failed', 'try again', $2, $3) RETURNING id::text`,
 		hostclient.CreateAgentKind, g.now, g.now.Add(time.Minute))
@@ -178,7 +179,7 @@ func TestImmediateRetryClaimsSetupBelowReserve(t *testing.T) {
 	g := queuedFinderBesideSetup(t, 1, 4)
 	dueImmediateFinderRetry(g)
 	// Even with the build reclaimed, 5 GiB cannot cover this floor.
-	g.exec(`INSERT INTO host_admission_overrides (host, reserved_memory_bytes) VALUES ('worker-a', $1)`, 6<<30)
+	g.exec(`UPDATE hosts SET limits = jsonb_build_object('reservedMemoryBytes', $1::bigint) WHERE name = 'worker-a'`, 6<<30)
 	if err := g.e.RetryStarts(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +251,7 @@ func TestResidentResumeClaimsSetupMemoryForReserve(t *testing.T) {
 		project_selected = true, started_by_hand = true RETURNING id::text`, Waiting)
 	g.exec(`INSERT INTO agent_minutes (host, agent_id, minute, mem_max)
 		SELECT host, orchestrator_id, $1, estimated_memory_bytes FROM workflow_runs`, g.now.Truncate(time.Minute))
-	g.exec(`INSERT INTO host_admission_overrides (host, reserved_memory_bytes) VALUES ('worker-a', $1)`, 2<<30)
+	g.exec(`UPDATE hosts SET limits = jsonb_build_object('reservedMemoryBytes', $1::bigint) WHERE name = 'worker-a'`, 2<<30)
 	if err := g.e.Reply(t.Context(), 1, id, "continue"); err != nil {
 		t.Fatal(err)
 	}

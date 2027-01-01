@@ -208,7 +208,7 @@ func TestAWarmAgentKeepsItsBotUntilItsHostIsShortOfMemory(t *testing.T) {
 		}, "host-2"},
 		"it is not connected":   {func(f *engineFixture) { f.die("host-1"); f.clock.Add(2 * time.Minute) }, "host-2"},
 		"it may not run bots":   {func(f *engineFixture) { f.mayRunBots("host-1", false) }, "host-2"},
-		"it is being drained":   {func(f *engineFixture) { f.exec(`UPDATE hosts SET draining = true WHERE name = 'host-1'`) }, "host-2"},
+		"it is being drained":   {func(f *engineFixture) { f.exec(`UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-1'`) }, "host-2"},
 		"its agent still works": {func(f *engineFixture) { f.agent("agent-1", "running", 0, ""); f.loads(load{90, 95}, calm) }, "host-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -919,7 +919,7 @@ func TestTheWaitForAnAgentOnAnotherHostEnds(t *testing.T) {
 		"the stops fail":                         {hostclient.CommandFailed, nil, "host-1", nil},
 		"its host is allowed no more":            {hostclient.CommandSucceeded, func(f *engineFixture) { f.mayRunBots("host-1", false) }, "", []string{"its computer host-1 is not allowed to run bot turns"}},
 		"nor allowed, and the stops fail":        {hostclient.CommandFailed, func(f *engineFixture) { f.mayRunBots("host-1", false) }, "", []string{"its computer host-1 is not allowed to run bot turns"}},
-		"its host is being put away":             {hostclient.CommandSucceeded, func(f *engineFixture) { f.exec(`UPDATE hosts SET draining = true WHERE name = 'host-1'`) }, "", []string{"host-1 is being put away"}},
+		"its host is being put away":             {hostclient.CommandSucceeded, func(f *engineFixture) { f.exec(`UPDATE hosts SET lifecycle = 'draining' WHERE name = 'host-1'`) }, "", []string{"host-1 is being put away"}},
 		"its host comes and goes":                {hostclient.CommandSucceeded, func(f *engineFixture) { f.exec(`UPDATE hosts SET intermittent = true WHERE name = 'host-1'`) }, "", []string{"host-1 is not one that is always on"}},
 		"its host cannot run the model any more": {hostclient.CommandSucceeded, func(f *engineFixture) { f.exec(`UPDATE hosts SET providers = '[]' WHERE name = 'host-1'`) }, "", []string{"The turn cannot go to host-1 either: "}},
 		"the bot is pinned elsewhere":            {hostclient.CommandSucceeded, func(f *engineFixture) { f.exec(`UPDATE bots SET host = 'host-2'`) }, "", []string{"it runs only on host-2"}},
@@ -1297,7 +1297,7 @@ func TestATurnsHostIsJudgedByTheCheckThatDecidesForItsRuns(t *testing.T) {
 			f.exec(`UPDATE host_minutes SET psi_cpu_some = 60`)
 			f.owned("Fix the page")
 			f.owned("Fix the form")
-			f.exec(`INSERT INTO host_admission_overrides (host, max_concurrent_runs) VALUES ('host-1', $1)`, c.runCap)
+			f.exec(`UPDATE hosts SET limits = jsonb_build_object('maxConcurrentRuns', $1::int) WHERE name = 'host-1'`, c.runCap)
 			e := workflow.NewEngine(f.d.Owner, f.clock.Now)
 			e.Limits.DynamicAdmission = true
 			tx, err := f.d.Owner.Begin(f.ctx)

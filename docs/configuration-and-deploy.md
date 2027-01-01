@@ -289,7 +289,7 @@ Host (in `~/.config/intelligence/host.env`):
   `. _ - /`); default `default`.
 - `HOST_LABELS`: its placement labels, `key=value,key=value` (keys as pools); default none.
 - `HOST_RUN_SLOTS`: how many runs it takes at once, for V2's scheduler (`hosts.run_slots`); default
-  none (`0`). V1's queue uses `host_admission_overrides.max_concurrent_runs` instead.
+  none (`0`). V1's queue uses `maxConcurrentRuns` of `hosts.limits` instead.
 - `HOST_BROKER_SECRETS_DIR`: a devbox's RAM-only directory for leased credentials; default
   `/run/devbox-secrets`; `off` for none. The host syncs leases only when it exists (Subscription
   broker, above).

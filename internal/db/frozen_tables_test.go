@@ -8,9 +8,9 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-// frozenTables are the tables that settings, audit, notices and images took the place of. They are there, as a copy to
-// look back at, until a later release drops them. Those from images on are called old_<name>, and nothing may use the name
-// that they had either.
+// frozenTables are the tables that settings, audit, notices, images and the columns of hosts took the place of. They
+// are there, as a copy to look back at, until a later release drops them. Those from images on are called old_<name>, and
+// nothing may use the name that they had either.
 var frozenTables = []string{
 	// settings
 	"bot_comms_settings", "devbox_allowed_work", "devbox_quote_defaults", "devbox_spend_limit_server", "devbox_spend_limits",
@@ -23,6 +23,8 @@ var frozenTables = []string{
 	"model_quota_alerts", "signoff_digests", "whats_new", "whats_new_seen", "workflow_run_dependency_alerts", "workflow_run_failure_alerts",
 	// images
 	"old_devbox_images", "old_runtime_images",
+	// hosts
+	"old_host_admission_overrides", "old_host_filesystems", "old_host_gpus", "old_host_probes", "old_host_provider_refusals",
 }
 
 // Nothing in the database reads, writes or points at a frozen table, and no comment sends anyone to one. Left out: what is a

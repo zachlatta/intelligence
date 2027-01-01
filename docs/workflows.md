@@ -1916,7 +1916,7 @@ retries start on the host they ran on.
 even by hand or at immediate priority) only use a host that can start the run's agents: its
 reported provider catalog (`provider_models`) has the orchestrator's provider and model (any of
 the provider's models when the plan names none) and, while a matched project is not chosen, the
-project finder's; and its daemon has not refused that provider (`host_provider_refusals`). A host
+project finder's; and its daemon has not refused that provider (`provider_refusals` in `hosts.state`). A host
 that has not reported its catalog yet (a fresh devbox, before its daemon lists its providers) has
 none of them. A provider the deployment disables (`settings`, scope `provider`) is not waited for: the
 start refuses it and fails the run. An agent on a model group needs a host where the group has an
@@ -1925,8 +1925,8 @@ there with a queue reason that names the host and the missing provider (or says 
 reported its providers yet), and starts once the host reports it; one nobody pinned moves to a host
 that has them, as from a full host (Overflow, above). A start error that
 says a provider is disabled, not installed, not enabled, not found, not configured, missing or unknown (`Provider 'x' is
-disabled`) is permanent for that host: it is never retried there, and the host is recorded in
-`host_provider_refusals` (until its Paseo daemon restarts or reports that provider differently). A
+disabled`) is permanent for that host: it is never retried there, and the host's row records it in
+`provider_refusals` of `hosts.state` (until its Paseo daemon restarts or reports that provider differently). A
 run on host auto goes back into the queue unstarted (its workspace archived) and the queue moves it
 to a host that can run it (a run started by hand too, which then starts there whatever that host's
 load, within its hard guardrails); with no such host, or on a named host, it fails at once with a one-line
@@ -2999,7 +2999,7 @@ key as the host client does (`HOST_SERVER` from `~/.config/intelligence/host.env
 workspace) through their results. A failed or expired start queues up to three retries, after
 15, 30 and 60 seconds. The server checks every five seconds. A retry waits until the host is
 online and reports both a connected Paseo daemon and support for retry keys
-(`hosts.start_retry_keys`). Once ready, it joins the same capacity queue as new runs in
+(`start_retry_keys` in `hosts.features`). Once ready, it joins the same capacity queue as new runs in
 original run creation order; a run started by hand (Start now) retries at once instead. A
 replacement stream must report support again before it can receive queued or unfinished retries. Each retry reuses the original Paseo creation key so a
 lost response does not create a second workspace or agent. Because the retry rebuilds its prompt
@@ -4531,10 +4531,9 @@ is its peak still to come: a build or a test suite, for minutes at a time. A new
 its own peak (its estimate) and the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks still to come of
 the runs going, under `WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%) of the host's **memory ceiling**, not for
 every run's peak at once. On a KVM guest whose memory balloon idles below its maximum RAM, the
-memory ceiling is `hosts.mem_ceiling_bytes` when configured (`> 0`), or otherwise the maximum
+memory ceiling is the maximum
 `mem_total` observed in `host_minutes` over the last 30 days (`MemCeilingWindow`), floored at
-current `mem_total` (note: an observed ceiling does not shrink until older peaks age past 30 days
-unless overridden via `hosts.mem_ceiling_bytes`). Reserving every peak at once held a 19 GiB
+current `mem_total` (note: it does not shrink until older peaks age past 30 days). Reserving every peak at once held a 19 GiB
 workflow host full at 30% used
 on 2026-11-16, with 8 runs queued for hours, when its runs' memory had peaked together at 11.6 GiB
 over 3 days and only two runs had ever been at their peaks at the same minute (for 6 minutes). Two
@@ -4870,7 +4869,7 @@ starts. While it is off, the default, every run starts and waits as before.
   a load of 1.0 per CPU instead, and by its memory and swap.
 - **Without a fresh reading** (none, an old one, or one that lacks its CPU or the pressure the host
   reported before) the static check decides.
-- **A cap set by hand wins.** On a host with `max_concurrent_runs` (Per-host admission overrides, below)
+- **A cap set by hand wins.** On a host with `maxConcurrentRuns` (Per-host admission overrides, below)
   the static check and that cap decide, both ways, until someone removes the cap. The other overrides
   hold in both checks.
 - **Unchanged:** the queue's order. Runs started by hand or of immediate priority go first and pass
@@ -4933,13 +4932,13 @@ already going are never stopped or paused. The queue is rows in Postgres, so it 
 
 #### Per-host admission overrides
 
-Hosts can override the global admission defaults without a redeploy via `host_admission_overrides`
+Hosts can override the global admission defaults without a redeploy via `hosts.limits`
 (editable on **Hosts** (`/hosts`) or through `PUT /api/hosts/{host}/admission` and
 `DELETE /api/hosts/{host}/admission`, accepting a signed-in browser session or any of the account's
 host keys as a bearer token):
 
-- **Override precedence**: any `NULL` column inherits the server's global limit (`DefaultLimits` /
-  `WORKFLOW_QUEUE_*`). Any non-`NULL` value overrides the global limit for that host (`0` turns that
+- **Override precedence**: a limit that is absent is the server's global one (`DefaultLimits` /
+  `WORKFLOW_QUEUE_*`). One that is there overrides it for that host (`0` turns that
   limit off).
 - **Available fields**: `maxConcurrentRuns` (cap on active workflow runs, enforced even when host
   telemetry is open), `cpuPct`, `memPct`, `memPeakPct`, `loadPerCpu`, `reservedMemoryBytes` (a hard
@@ -4956,11 +4955,6 @@ host keys as a bearer token):
   `workflow_runs.queue_reason` when an override holds a run (for example `host override reserves
   4.0 GiB` or `concurrency 2 of 2 active runs (host override)`). Every admission decision (`admit`,
   `queue`, `dequeue`, `hold`) is logged with the host, run ID, active override summary, and reason.
-- **Overflow seed**: migration `20261129T2040_host_admission_overrides` seeds a workstation host (when
-  enrolled) with conservative defaults (`max_concurrent_runs = 2`, `cpu_pct = 70`, `mem_pct = 75`,
-  `mem_peak_pct = 90`, `load_per_cpu = 1.0`, `reserved_memory_bytes = 4 GiB`, `reserved_cpus = 2`)
-  to keep headroom free for computer use, leaving all other hosts unchanged.
-
 
 ### Email triggers
 

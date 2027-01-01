@@ -24,8 +24,8 @@ func TestRunQueueWakesOnFleetChanges(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', 'role_1')`)
-	exec(`INSERT INTO hosts (name, last_seen, stream_id, online_since, connected, start_retry_keys)
-		VALUES ('host-1', $1, gen_random_uuid(), $1, true, true)`, now)
+	exec(`INSERT INTO hosts (name, last_seen, stream_id, online_since, connected, features)
+		VALUES ('host-1', $1, gen_random_uuid(), $1, true, '{start_retry_keys}')`, now)
 	exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('host-1', 1, 'k-h1', $1)`, now)
 	var wf string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'W', 1, $1, $1) RETURNING id::text`, now).Scan(&wf); err != nil {
@@ -140,8 +140,8 @@ func TestRunStartRetriesWakesOnFleetChanges(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', 'role_1')`)
-	exec(`INSERT INTO hosts (name, last_seen, stream_id, online_since, connected, start_retry_keys)
-		VALUES ('host-1', $1, gen_random_uuid(), $1, true, true)`, now)
+	exec(`INSERT INTO hosts (name, last_seen, stream_id, online_since, connected, features)
+		VALUES ('host-1', $1, gen_random_uuid(), $1, true, '{start_retry_keys}')`, now)
 	exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('host-1', 1, 'k-h1', $1)`, now)
 	var wf string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'W', 1, $1, $1) RETURNING id::text`, now).Scan(&wf); err != nil {

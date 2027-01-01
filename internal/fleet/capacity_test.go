@@ -62,14 +62,14 @@ func TestRecordCapacityKeepsTheHostsCapacityAndGPUs(t *testing.T) {
 	gpus := func() string {
 		t.Helper()
 		var s string
-		if err := r.p.QueryRow(ctx, `SELECT coalesce(string_agg(idx || ':' || uuid || ':' || model || ':' || vram_bytes || ':' || mig, ' ' ORDER BY idx), '')
-			FROM host_gpus WHERE host = 'gpubox'`).Scan(&s); err != nil {
+		if err := r.p.QueryRow(ctx, `SELECT coalesce(string_agg(concat_ws(':', g->>'index', g->>'uuid', g->>'model', g->>'vramBytes', coalesce(g->>'mig', 'false')), ' ' ORDER BY g->>'index'), '')
+			FROM hosts, jsonb_array_elements(gpus) g WHERE name = 'gpubox'`).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
 	if g := gpus(); g != "0:GPU-aaaa:NVIDIA GeForce RTX 4090:25769803776:false 1:GPU-bbbb:NVIDIA GeForce RTX 4090:25769803776:true" {
-		t.Errorf("host_gpus = %q", g)
+		t.Errorf("gpus = %q", g)
 	}
 
 	// the next report replaces the GPUs; a GPU that is gone is gone, and a host without HOST_POOL is in the default pool
@@ -126,9 +126,8 @@ func TestEnrollingHostIsReadyOnceItsCapacityArrives(t *testing.T) {
 	}
 }
 
-// hosts.draining, which V1's queue and devbox reconciler read and write, and lifecycle say the
-// same thing whichever one is set.
-func TestDrainingAndLifecycleStayInStep(t *testing.T) {
+// hosts.draining, which V1's queue and the devbox reconciler read, says what lifecycle does. Nothing else sets it.
+func TestDrainingIsReadFromLifecycle(t *testing.T) {
 	t.Parallel()
 	r := New(dbtestOwner(t))
 	state := func(h string) string {
@@ -150,25 +149,19 @@ func TestDrainingAndLifecycleStayInStep(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO hosts (name, last_seen) VALUES ('h', now())`)
-	exec(`INSERT INTO hosts (name, last_seen, draining) VALUES ('born-draining', now(), true)`)
-	if s := state("born-draining"); s != "draining+draining" {
-		t.Errorf("inserted draining: %s", s)
-	}
 	for _, step := range []struct{ sql, want string }{
-		{`UPDATE hosts SET draining = true WHERE name = 'h'`, "draining+draining"},
-		{`UPDATE hosts SET lifecycle = 'drained' WHERE name = 'h'`, "drained+draining"},
-		{`UPDATE hosts SET draining = false WHERE name = 'h'`, "ready"},
 		{`UPDATE hosts SET lifecycle = 'draining' WHERE name = 'h'`, "draining+draining"},
+		{`UPDATE hosts SET lifecycle = 'drained' WHERE name = 'h'`, "drained+draining"},
 		{`UPDATE hosts SET lifecycle = 'ready' WHERE name = 'h'`, "ready"},
 		{`UPDATE hosts SET lifecycle = 'lost' WHERE name = 'h'`, "lost"},
-		// the devbox reconciler re-provisioning a name: ON CONFLICT ... SET draining = false
-		{`INSERT INTO hosts (name, last_seen, draining) VALUES ('h', now(), false) ON CONFLICT (name) DO UPDATE SET draining = false`, "lost"},
-		{`UPDATE hosts SET draining = true WHERE name = 'h'`, "draining+draining"},
 	} {
 		exec(step.sql)
 		if s := state("h"); s != step.want {
 			t.Errorf("%s: %s, want %s", step.sql, s, step.want)
 		}
+	}
+	if _, err := r.p.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = 'h'`); err == nil {
+		t.Error("draining was set beside lifecycle")
 	}
 	if _, err := r.p.Exec(ctx, `UPDATE hosts SET lifecycle = 'sleeping' WHERE name = 'h'`); err == nil {
 		t.Error("an unknown lifecycle was stored")
@@ -191,8 +184,7 @@ func TestHostCapacityViewSaysWhatIsFree(t *testing.T) {
 	if err := r.RecordHost(ctx, "gpubox", hostReport(now.Add(-time.Minute)), now); err != nil { // 5 GiB available, 20% busy of 24 CPUs
 		t.Fatal(err)
 	}
-	if _, err := r.p.Exec(ctx, `INSERT INTO host_admission_overrides (host, max_concurrent_runs, reserved_memory_bytes, reserved_cpus)
-		VALUES ('gpubox', 2, 1073741824, 2)`); err != nil {
+	if _, err := r.p.Exec(ctx, `UPDATE hosts SET limits = '{"maxConcurrentRuns": 2, "reservedMemoryBytes": 1073741824, "reservedCpus": 2}' WHERE name = 'gpubox'`); err != nil {
 		t.Fatal(err)
 	}
 	var (

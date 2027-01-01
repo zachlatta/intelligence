@@ -428,7 +428,7 @@ func TestAPostFromATopicLinksToIt(t *testing.T) {
 	t.Parallel()
 	h, _, host := commsDemo(t)
 	ts := h.(*testServer)
-	if _, err := ts.d.Owner.Exec(t.Context(), `UPDATE hosts SET bot_lanes = true`); err != nil {
+	if _, err := ts.d.Owner.Exec(t.Context(), `UPDATE hosts SET features = array_append(features, 'bot_lanes')`); err != nil {
 		t.Fatal(err)
 	}
 	if rec := call(t, h, http.MethodPut, "/api/bots/beta-bot", `{"ownerMain":true}`, sameOriginFetch); rec.Code != http.StatusOK {

@@ -246,7 +246,7 @@ func TestLaneCommandsWaitForAHostThatKeepsLanes(t *testing.T) {
 		t.Error("not sent again after a lost stream")
 	}
 	var lanes bool
-	if err := d.Owner.QueryRow(ctx, `SELECT bot_lanes FROM hosts WHERE name = 'host-1'`).Scan(&lanes); err != nil || !lanes {
+	if err := d.Owner.QueryRow(ctx, `SELECT 'bot_lanes' = ANY (features) FROM hosts WHERE name = 'host-1'`).Scan(&lanes); err != nil || !lanes {
 		t.Errorf("bot_lanes = %v (%v)", lanes, err)
 	}
 	if got, err := r.Command(ctx, c.ID); err != nil || got.Attempts != 2 {

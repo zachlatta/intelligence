@@ -15,8 +15,7 @@ import (
 
 func (f burstHost) capRuns(n int) {
 	f.t.Helper()
-	ownerExec(f.t, f.d, `INSERT INTO host_admission_overrides(host,max_concurrent_runs) VALUES('host-1',$1)
- ON CONFLICT(host) DO UPDATE SET max_concurrent_runs=excluded.max_concurrent_runs`, n)
+	ownerExec(f.t, f.d, `UPDATE hosts SET limits = limits || jsonb_build_object('maxConcurrentRuns', $1::int) WHERE name = 'host-1'`, n)
 }
 
 func (f burstHost) pauseRun(id string) {

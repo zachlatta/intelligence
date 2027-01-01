@@ -210,7 +210,7 @@ func TestARunWhoseWorkIsNeverSavedStopsAndTheWipeIsOnTime(t *testing.T) {
 func TestASpendCapTeardownIsBoundedForAnOlderClient(t *testing.T) {
 	t.Parallel()
 	r := newCapRig(t)
-	r.exec(`UPDATE hosts SET run_handovers = false WHERE name = $1`, r.inst.HostName)
+	r.exec(`UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE name = $1`, r.inst.HostName)
 	r.now = t0.Add(time.Hour)
 	r.exec(`UPDATE devbox_instances SET spend_cap_usd = 0.01 WHERE id = $1`, r.inst.ID)
 	r.tick(0)
@@ -226,7 +226,7 @@ func TestASpendCapTeardownIsBoundedForAnOlderClient(t *testing.T) {
 func TestAnOlderClientOnTheBoxIsNeverAskedToPush(t *testing.T) {
 	t.Parallel()
 	r := newCapRig(t)
-	r.exec(`UPDATE hosts SET run_handovers = false WHERE name = $1`, r.inst.HostName)
+	r.exec(`UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE name = $1`, r.inst.HostName)
 	r.tick(0)
 	r.tick(30 * time.Second)
 	r.want("running on devbox-cap-1", "draining")
@@ -237,14 +237,14 @@ func TestAnOlderClientOnTheBoxIsNeverAskedToPush(t *testing.T) {
 	if n := r.str(`SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'devbox_save'`, r.run); n != "1" {
 		t.Errorf("it was said %s times, want once", n)
 	}
-	r.exec(`UPDATE hosts SET run_handovers = true WHERE name = $1`, r.inst.HostName)
+	r.exec(`UPDATE hosts SET features = array_append(features, 'run_handovers') WHERE name = $1`, r.inst.HostName)
 	r.tick(30 * time.Second)
 	r.saved(r.run, r.saveCommand(r.run), "", r.now)
 	r.tick(10 * time.Second)
 	r.want("queued on seed-host", "deleted")
 
 	late := newCapRig(t)
-	late.exec(`UPDATE hosts SET run_handovers = false WHERE name = $1`, late.inst.HostName)
+	late.exec(`UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE name = $1`, late.inst.HostName)
 	late.tick(0)
 	late.tick(2 * time.Minute)
 	late.want("canceled on devbox-cap-1", "deleted")
@@ -273,7 +273,7 @@ func newLeavingRig(t *testing.T, move workflow.Move) *leavingRig {
 	r := &leavingRig{loginsFixture: f, run: f.running("/w/app")}
 	r.rec = &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": devbox.NewFakeProvider("hetzner_auction")},
 		Runs: f.eng, Now: func() time.Time { return f.now }}
-	f.exec(`UPDATE hosts SET run_handovers = false WHERE name = $1`, loginsBox)
+	f.exec(`UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE name = $1`, loginsBox)
 	f.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, text) VALUES ($1, $2, $3, 'started', '')`, r.run, f.accountID, f.now)
 	f.exec(`INSERT INTO workspaces (host, id) VALUES ($1, 'ws-1')`, loginsBox)
 	f.exec(`INSERT INTO agents (host, id, workspace_id, provider, status) VALUES ($1, 'orch-1', 'ws-1', 'claude', 'idle')`, loginsBox)
@@ -285,7 +285,7 @@ func newLeavingRig(t *testing.T, move workflow.Move) *leavingRig {
 
 func (r *leavingRig) updates() {
 	r.t.Helper()
-	r.exec(`UPDATE hosts SET run_handovers = true WHERE name = $1`, loginsBox)
+	r.exec(`UPDATE hosts SET features = array_append(features, 'run_handovers') WHERE name = $1`, loginsBox)
 }
 
 // after is what the server's workers do once more time has passed, with every host reporting.
@@ -640,7 +640,7 @@ func (r *capRig) atHome(savedCommit string) {
 	r.saved(r.run, r.saveCommand(r.run), savedCommit, r.now)
 	r.tick(10 * time.Second)
 	r.want("queued on seed-host", "deleted")
-	r.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = now() + interval '1 hour', start_retry_keys = true, providers = $1::jsonb WHERE name = 'seed-host'`,
+	r.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = now() + interval '1 hour', features = array_append(features, 'start_retry_keys'), providers = $1::jsonb WHERE name = 'seed-host'`,
 		finderProviders) // host_status compares last_seen with the database's clock
 }
 
@@ -672,14 +672,14 @@ func TestTheHomeHostStartsFromTheSavedWorkOnceItCan(t *testing.T) {
 	t.Parallel()
 	r := newCapRig(t)
 	r.atHome("2222222222222222222222222222222222222222")
-	r.exec(`UPDATE hosts SET run_handovers = false WHERE name = 'seed-host'`)
+	r.exec(`UPDATE hosts SET features = array_remove(features, 'run_handovers') WHERE name = 'seed-host'`)
 	r.start()
 	r.want("queued on seed-host", "deleted")
 	r.wantIn("the queue's reason", r.str(`SELECT queue_reason FROM workflow_runs WHERE id = $1`, r.run), "seed-host's host client to update", "saved work")
 	if err := r.eng.StartNow(t.Context(), r.accountID, r.run); err == nil || !strings.Contains(err.Error(), "to update") {
 		t.Errorf("Start now = %v, want the same wait", err)
 	}
-	r.exec(`UPDATE hosts SET run_handovers = true WHERE name = 'seed-host'`)
+	r.exec(`UPDATE hosts SET features = array_append(features, 'run_handovers') WHERE name = 'seed-host'`)
 	r.start()
 	ws := r.startArgs()
 	if ws.Handover == nil || ws.Handover.Head != savedHead || ws.Base != "" {

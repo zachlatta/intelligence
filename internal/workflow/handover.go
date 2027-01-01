@@ -75,7 +75,7 @@ func SaveDevboxWork(ctx context.Context, tx pgx.Tx, req SaveRequest, now time.Ti
 	}
 	var ready bool
 	deadline, first := req.Deadline, now
-	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT run_handovers FROM hosts WHERE name = $1), false),
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT 'run_handovers' = ANY (features) FROM hosts WHERE name = $1), false),
 		coalesce((SELECT min(created_at) FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3 AND created_at >= $4), $5)`,
 		req.Host, hostclient.DevboxSaveBranchKind, req.RunID, req.Since, now).Scan(&ready, &first); err != nil {
 		return SaveState{}, err
@@ -453,7 +453,7 @@ func handoverForStart(ctx context.Context, tx pgx.Tx, r run) (h *hostclient.Hand
 func handoverHold(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 	var waits bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM run_handovers WHERE run_id = $1 AND head <> '' AND `+handoverOpen+`)
-		AND NOT coalesce((SELECT run_handovers FROM hosts WHERE name = $2), false)`, r.ID, r.Host).Scan(&waits)
+		AND NOT coalesce((SELECT 'run_handovers' = ANY (features) FROM hosts WHERE name = $2), false)`, r.ID, r.Host).Scan(&waits)
 	if err != nil || !waits {
 		return "", err
 	}

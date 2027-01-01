@@ -342,11 +342,11 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' AND NOT args ? 'handover' AND kind <> 'devbox_save_branch' THEN $3::boolean ELSE $6::boolean END))
 			AND kind <> 'devbox_push_branch'
 			AND ((NOT args ? 'handover' AND kind <> 'devbox_save_branch') OR ($5 AND EXISTS (
-				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys AND run_handovers)))
+				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND features @> '{start_retry_keys,run_handovers}')))
 			AND (NOT args ? 'laneId' OR ($5 AND EXISTS (
-				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys AND bot_lanes)))
+				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND features @> '{start_retry_keys,bot_lanes}')))
 			AND (idempotency_key = '' OR ($5 AND EXISTS (
-				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys)))
+				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND 'start_retry_keys' = ANY (features))))
 			AND (args->>'afterCommand' IS NULL OR EXISTS (
 				SELECT 1 FROM commands prior WHERE prior.id::text = commands.args->>'afterCommand' AND prior.host=commands.host
 				-- Ordinary sends can depend on the same start. Only a bound startup
