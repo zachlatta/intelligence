@@ -113,7 +113,7 @@ func (s *phoneServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 	}
-	send("status", phonePayload{"status": "connected", "serverId": "boxes-" + s.name, "hostname": s.name + " boxes", "protocolVersion": paseo.ProtocolVersion, "version": "0.22.4"})
+	send("status", phonePayload{"status": "server_info", "serverId": "boxes-" + s.name, "hostname": s.name + " boxes", "protocolVersion": paseo.ProtocolVersion, "version": "0.23.1", "features": phonePayload{"ownedSubscriptions": true}})
 	sources := s.sources()
 	clients := map[string]*paseo.Client{}
 	for prefix, dial := range sources {
@@ -185,8 +185,21 @@ func (s *phoneServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func phoneWorkspaceID(prefix string, a paseo.Agent) string {
+	id := a.WorkspaceID
+	if id == "" {
+		id = a.Cwd
+	}
+	return prefix + "/" + id
+}
+
+func phoneProject(prefix string, a paseo.Agent) phonePayload {
+	return phonePayload{"projectKey": prefix, "projectName": prefix, "workspaceName": filepath.Base(a.Cwd),
+		"checkout": phonePayload{"cwd": a.Cwd, "isGit": false, "currentBranch": nil, "remoteUrl": nil, "isPaseoOwnedWorktree": false, "mainRepoRoot": nil}}
+}
+
 func phoneAgent(prefix string, a paseo.Agent) phonePayload {
-	return phonePayload{"id": prefix + "/" + a.ID, "title": prefix[:min(8, len(prefix))] + " · " + a.Title, "provider": a.Provider, "model": a.Model, "cwd": a.Cwd,
+	return phonePayload{"id": prefix + "/" + a.ID, "workspaceId": phoneWorkspaceID(prefix, a), "title": prefix[:min(8, len(prefix))] + " · " + a.Title, "provider": a.Provider, "model": a.Model, "cwd": a.Cwd,
 		"createdAt": a.CreatedAt, "updatedAt": a.UpdatedAt, "lastUserMessageAt": a.LastUserMessageAt, "status": a.Status, "currentModeId": nil,
 		"availableModes": []any{}, "pendingPermissions": []any{}, "persistence": nil, "labels": phonePayload{},
 		"capabilities": phonePayload{"supportsStreaming": true, "supportsSessionPersistence": false, "supportsDynamicModes": false, "supportsMcpServers": false, "supportsReasoningStream": true, "supportsToolInvocations": false}}
@@ -200,23 +213,40 @@ func phoneRead(ctx context.Context, clients map[string]*paseo.Client, subs map[s
 	case "ping":
 		now := time.Now().UnixMilli()
 		return "pong", phonePayload{"serverReceivedAt": now, "serverSentAt": now}
-	case "fetch_workspaces_request":
-		return "fetch_workspaces_response", phonePayload{"entries": []any{}, "emptyProjects": []any{}, "pageInfo": page}
-	case "fetch_agents_request":
-		entries := []any{}
+	case "fetch_workspaces_request", "fetch_agents_request":
+		entries := []phonePayload{}
+		seen := map[string]phonePayload{}
 		for prefix, c := range clients {
 			agents, err := c.Agents(ctx)
 			if err != nil {
 				continue
 			}
 			for _, a := range agents {
-				if a.Status != "closed" {
-					entries = append(entries, phonePayload{"agent": phoneAgent(prefix, a), "project": nil})
+				if a.Status == "closed" {
+					continue
+				}
+				if m.Type == "fetch_agents_request" {
+					entries = append(entries, phonePayload{"agent": phoneAgent(prefix, a), "project": phoneProject(prefix, a)})
+					continue
+				}
+				id := phoneWorkspaceID(prefix, a)
+				workspace := seen[id]
+				if workspace == nil {
+					workspace = phonePayload{"id": id, "projectId": prefix, "projectDisplayName": prefix, "projectRootPath": a.Cwd, "workspaceDirectory": a.Cwd,
+						"projectKind": "directory", "workspaceKind": "directory", "name": filepath.Base(a.Cwd), "status": "done", "activityAt": a.UpdatedAt, "gitRuntime": nil, "githubRuntime": nil}
+					entries = append(entries, workspace)
+					seen[id] = workspace
+				}
+				if a.Status == "running" {
+					workspace["status"] = "running"
 				}
 			}
 		}
+		if m.Type == "fetch_workspaces_request" {
+			return "fetch_workspaces_response", phonePayload{"entries": entries, "emptyProjects": []any{}, "pageInfo": page}
+		}
 		return "fetch_agents_response", phonePayload{"entries": entries, "pageInfo": page}
-	case "fetch_agent_timeline_request":
+	case "fetch_agent_request", "fetch_agent_timeline_request":
 		prefix, id, _ := strings.Cut(m.AgentID, "/")
 		c := clients[prefix]
 		if c == nil {
@@ -230,6 +260,12 @@ func phoneRead(ctx context.Context, clients map[string]*paseo.Client, subs map[s
 			if a.ID != id || a.Status == "closed" {
 				continue
 			}
+			if m.Type == "fetch_agent_request" {
+				return "fetch_agent_response", phonePayload{"agent": phoneAgent(prefix, a), "project": phoneProject(prefix, a), "error": nil}
+			}
+			if m.Direction == "" {
+				m.Direction = "tail"
+			}
 			var after *paseo.Cursor
 			if m.Direction == "after" {
 				after = m.Cursor
@@ -239,13 +275,14 @@ func phoneRead(ctx context.Context, clients map[string]*paseo.Client, subs map[s
 				break
 			}
 			lo, hi := 0, 0
-			entries := timeline.Entries
-			if entries == nil {
-				entries = []paseo.TimelineEntry{}
-			}
-			if len(entries) > 0 {
-				lo = entries[0].SeqStart
-				hi = entries[len(entries)-1].SeqEnd
+			entries := make([]phonePayload, 0, len(timeline.Entries))
+			for i, e := range timeline.Entries {
+				if i == 0 {
+					lo = e.SeqStart
+				}
+				hi = e.SeqEnd
+				entries = append(entries, phonePayload{"seqStart": e.SeqStart, "seqEnd": e.SeqEnd, "item": e.Item, "timestamp": e.Timestamp, "turnId": e.TurnID, "provider": e.Provider,
+					"collapsed": []string{}, "sourceSeqRanges": []phonePayload{{"startSeq": e.SeqStart, "endSeq": e.SeqEnd}}})
 			}
 			return "fetch_agent_timeline_response", phonePayload{"agentId": m.AgentID, "agent": phoneAgent(prefix, a), "direction": m.Direction, "projection": "projected", "epoch": timeline.Epoch, "entries": entries,
 				"reset": timeline.Reset, "staleCursor": timeline.Reset, "gap": false, "hasOlder": false, "hasNewer": false, "startCursor": nil, "endCursor": nil, "error": nil, "window": phonePayload{"minSeq": lo, "maxSeq": hi, "nextSeq": hi + 1}}
@@ -261,8 +298,16 @@ func phoneRead(ctx context.Context, clients map[string]*paseo.Client, subs map[s
 		ids := []string{}
 		for prefix, c := range clients {
 			var local []string
+			agents, err := c.Agents(ctx)
+			if err != nil {
+				continue
+			}
+			visible := map[string]bool{}
+			for _, a := range agents {
+				visible[a.ID] = a.Status != "closed"
+			}
 			for _, key := range m.AgentIDs {
-				if id, ok := strings.CutPrefix(key, prefix+"/"); ok && id != "" {
+				if id, ok := strings.CutPrefix(key, prefix+"/"); ok && id != "" && visible[id] {
 					local = append(local, id)
 					ids = append(ids, key)
 				}
