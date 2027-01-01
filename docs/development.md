@@ -525,7 +525,8 @@ that ref. The commit hooks never fetch.
   `git mv` to the current UTC time, which is safe because it has not landed.
   The version before it must also be able to serve while it runs (see [State](architecture.md#state-and-the-read-only-sql-contract)): one that breaks
   that version, or locks a large table for long, needs a `-- deploy: restart (why)` or
-  `-- deploy: overlap (why)` line.
+  `-- deploy: overlap (why)` line. One that makes or drops a table, a view, a column, a function or a trigger
+  needs a `-- schema-growth:` line (the same section).
 - **bundle** rejects tracked generated files in `internal/web/dist/`. When `internal/web/ts/`,
   `scripts/build-web.mjs`, `.bun-version`, `package.json` or `bun.lock` changes, `make preflight-bundle`
   installs the pinned dependencies if needed and runs `scripts/bun scripts/build-web.mjs --dry-run`.

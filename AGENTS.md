@@ -111,6 +111,10 @@ All app state is readable with a read-only SQL query (`/api/sql`). So:
 - The old server still answers while a new one migrates, so a migration must leave it working: only
   add, and hold no lock for long; otherwise mark it `-- deploy: restart (why)`. `make preflight` checks it
   (`docs/architecture.md`, State).
+- A migration that adds or drops a table, view, column, function or trigger says so on a line of its own,
+  `-- schema-growth: tables +1, columns +9 (why nothing that exists fits)`. Try a table that exists first, or a
+  column on one. `make preflight` checks for the line; `TestSchemaGrowth` in `internal/db` prints the exact one
+  (`docs/architecture.md`, State).
 - `db.CheckContract` checks it: every relation in the database is in `public` and readable by the
   read-only role, and that role cannot write. It runs in the tests and when the server starts (a failure
   stops the new server, and the old one goes on).

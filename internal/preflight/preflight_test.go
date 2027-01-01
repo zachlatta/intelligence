@@ -495,6 +495,9 @@ func TestWhatsNewWarnsOfARemovedNote(t *testing.T) {
 	}
 }
 
+// grows goes before the SQL of a test of another rule. Preflight does not check its numbers.
+const grows = "-- schema-growth: tables +1 (gadgets are like nothing else)\n"
+
 func TestMigrationsFlagsOneOrderedBeforeMain(t *testing.T) {
 	r := newRepo(t)
 	r.write("internal/db/migrations/20261119T0900_gadgets.sql", "SELECT 1;\n")
@@ -509,7 +512,7 @@ func TestMigrationsFlagsOneOrderedBeforeMain(t *testing.T) {
 func TestMigrationsAtAGateOnlyWarnOfOneOrderedBeforeMain(t *testing.T) {
 	r := newRepo(t)
 	const late = "internal/db/migrations/20261119T0900_gadgets.sql"
-	r.write(late, "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
+	r.write(late, grows+"CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
 	r.commit("add gadgets")
 	o := r.opts()
 	o.AtGate = true
@@ -520,7 +523,7 @@ func TestMigrationsAtAGateOnlyWarnOfOneOrderedBeforeMain(t *testing.T) {
 	r.write(late, "ALTER TABLE widgets DROP COLUMN name;\n")
 	r.commit("drop a column")
 	wantProblem(t, run(t, o), CheckMigrations, late, "the version before it still serves")
-	r.write(late, "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
+	r.write(late, grows+"CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
 	r.write("internal/db/migrations/0051_more.sql", "SELECT 1;\n")
 	wantProblem(t, run(t, o), CheckMigrations, "0051_more.sql", "bad name")
 	r.git("mv", "internal/db/migrations/20261120T1000_widgets.sql", "internal/db/migrations/20261130T1000_widgets.sql")
@@ -561,7 +564,7 @@ func TestMigrationsComparesWithMainThatMovedOn(t *testing.T) {
 
 func TestMigrationsPassesNewerOne(t *testing.T) {
 	r := newRepo(t)
-	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
+	r.write("internal/db/migrations/20261129T1200_gadgets.sql", grows+"CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
 	r.write("internal/db/migrations/.notes", "ignored by embed\n")
 	r.commit("add gadgets")
 	wantOK(t, run(t, r.opts()), CheckMigrations)
@@ -584,7 +587,7 @@ func TestMigrationsRefusesOneTheOldServerCannotLiveWith(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newRepo(t)
-			r.write(file, tt.sql)
+			r.write(file, grows+tt.sql)
 			r.commit("add gadgets")
 			if tt.want == "" {
 				wantOK(t, run(t, r.opts()), CheckMigrations)
@@ -600,8 +603,8 @@ func TestMigrationsRefusesOneTheOldServerCannotLiveWith(t *testing.T) {
 // What an earlier migration of the same branch made is nobody else's yet.
 func TestMigrationsReadsABranchsOwnTogether(t *testing.T) {
 	r := newRepo(t)
-	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "CREATE TABLE gadgets (id bigint PRIMARY KEY, name text);\n")
-	r.write("internal/db/migrations/20261129T1201_gadgets_names.sql", "ALTER TABLE gadgets DROP COLUMN name;\n")
+	r.write("internal/db/migrations/20261129T1200_gadgets.sql", grows+"CREATE TABLE gadgets (id bigint PRIMARY KEY, name text);\n")
+	r.write("internal/db/migrations/20261129T1201_gadgets_names.sql", grows+"ALTER TABLE gadgets DROP COLUMN name;\n")
 	r.commit("add gadgets")
 	wantOK(t, run(t, r.opts()), CheckMigrations)
 }
@@ -626,7 +629,7 @@ func TestMigrationsJudgesOnlyTheOnesTheBranchAdds(t *testing.T) {
 	r.commit("land one with no mark")
 	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
 	r.git("checkout", "-q", "-B", "feature")
-	r.write("internal/db/migrations/20261129T1200_gadgets.sql", "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
+	r.write("internal/db/migrations/20261129T1200_gadgets.sql", grows+"CREATE TABLE gadgets (id bigint PRIMARY KEY);\n")
 	r.commit("add gadgets")
 	wantOK(t, run(t, r.opts()), CheckMigrations)
 
@@ -641,6 +644,41 @@ func TestMigrationsJudgesOnlyTheOnesTheBranchAdds(t *testing.T) {
 				t.Errorf("the base's own migration is judged: %+v", p)
 			}
 		}
+	}
+}
+
+// A migration that makes or drops a table, a view, a column, a function or a trigger says so in the file.
+func TestMigrationsRefusesOneThatDoesNotSayHowTheSchemaGrows(t *testing.T) {
+	const file = "internal/db/migrations/20261129T1200_gadgets.sql"
+	const table = "CREATE TABLE gadgets (id bigint PRIMARY KEY);\n"
+	const replaced = "CREATE OR REPLACE VIEW widget_names WITH (security_invoker = true) AS SELECT 1;\n"
+	for _, tt := range []struct{ name, landed, sql, want string }{
+		{"a table", "", table, "(CREATE TABLE gadgets)"},
+		{"a table it says", "", "-- schema-growth: tables +1, columns +1 (gadgets are like nothing else)\n" + table, ""},
+		{"a table with no reason", "", "-- schema-growth: tables +1, columns +1\n" + table, "cannot be read: it needs a reason"},
+		{"a line that is wrong where none is needed", "", "-- schema-growth: table 1 (x)\nSELECT 1;\n", "cannot be read"},
+		{"a column", "", "ALTER TABLE widgets ADD COLUMN colour text;\n", "(ADD COLUMN on widgets)"},
+		{"a view that main has, replaced", "CREATE VIEW widget_names AS SELECT 1;\n", replaced, ""},
+		{"a view that main lacks, replaced", "", replaced, "(CREATE VIEW widget_names)"},
+		{"nothing that is counted", "", "CREATE INDEX widgets_name ON widgets (name); -- CREATE TABLE gadgets (id bigint);\n", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			if tt.landed != "" {
+				r.write("internal/db/migrations/20261121T1000_landed.sql", tt.landed)
+				r.commit("land one")
+				r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+			}
+			r.write(file, tt.sql)
+			r.commit("add gadgets")
+			if tt.want == "" {
+				wantOK(t, run(t, r.opts()), CheckMigrations)
+				return
+			}
+			if p := wantProblem(t, run(t, r.opts()), CheckMigrations, file, tt.want); !strings.Contains(p.Fix, "`-- schema-growth: tables +1, ") {
+				t.Errorf("fix %q should show the line", p.Fix)
+			}
+		})
 	}
 }
 
@@ -863,7 +901,7 @@ func remoteRepo(t *testing.T) (local, other *repo) {
 // after the branch last fetched: only a fresh origin/main shows it, so preflight fetches.
 func TestMigrationsCatchesOneLandedOnMainSinceTheLastFetch(t *testing.T) {
 	local, other := remoteRepo(t)
-	local.write("internal/db/migrations/20261125T0800_gadgets.sql", "CREATE TABLE made (id bigint PRIMARY KEY);\n")
+	local.write("internal/db/migrations/20261125T0800_gadgets.sql", grows+"CREATE TABLE made (id bigint PRIMARY KEY);\n")
 	local.commit("add gadgets")
 	other.write("internal/db/migrations/20261126T0900_sprockets.sql", "CREATE TABLE made (id bigint PRIMARY KEY);\n")
 	other.commit("land sprockets")

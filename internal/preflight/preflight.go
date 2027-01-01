@@ -10,7 +10,8 @@
 //     internal/whatsnew/media and under 1.5 MiB.
 //   - migrations: a new migration is well named and orders after every migration on the base,
 //     which production has applied already; no migration on the base is renamed or deleted; and
-//     the version before it can serve while it runs, or it says that the deploy must restart.
+//     the version before it can serve while it runs, or it says that the deploy must restart; and
+//     one that makes or drops a table, a view, a column, a function or a trigger says so.
 //   - bundle: when the browser scripts' sources change, internal/web/dist matches a fresh build.
 //   - busybox: the lines the branch adds to shell scripts a Go test runs use no GNU-only option
 //     that BusyBox, which the Dockerfile's test stage runs the tests with, rejects.
@@ -807,6 +808,36 @@ func checkOverlap(o Options, added []string, res *Result) error {
 	return nil
 }
 
+// checkGrowth refuses a migration that makes or drops a table, a view, a column, a function or a trigger and does
+// not say how the schema grows (db.SchemaGrowth): once it landed, the sum would be wrong for everybody. Whether
+// its numbers are right takes a database, and the test counts. landed are the base's migrations.
+func checkGrowth(o Options, landed, added []string, res *Result) error {
+	var before []string
+	for i, name := range slices.Concat(landed, added) {
+		b, err := os.ReadFile(filepath.Join(o.Root, filepath.FromSlash(migrationsDir), name))
+		if err != nil {
+			return err
+		}
+		sql := string(b)
+		if i >= len(landed) {
+			reason := ""
+			if _, said, err := db.SchemaGrowth(sql); err != nil {
+				reason = "its schema-growth line cannot be read: " + err.Error()
+			} else if what := runner.SchemaChange(sql, before...); what != "" && !said {
+				reason = "it changes what the schema holds (" + what + ") and does not say by how much"
+			}
+			if reason != "" {
+				res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: migrationsDir + "/" + name, Reason: reason,
+					Fix: "add one line with what it changes, like `-- schema-growth: tables +1, columns +9, views -2 (<why nothing that exists fits>)`, of " +
+						strings.Join(db.GrowthKinds[:], ", ") + ". `-- schema-growth: none` says that in the end it changes none, as when it drops a view and makes it again. " +
+						"`scripts/with-test-postgres --package go test -run '^TestSchemaGrowth$' ./internal/db` counts, and prints the line. " + db.InsteadOfATable})
+			}
+		}
+		before = append(before, sql)
+	}
+	return nil
+}
+
 // checkMigrations compares the working tree's migrations with base's, which production has
 // applied, and with mergeBase's, the ones the branch started from (and so may not rename or delete).
 func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
@@ -837,14 +868,16 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 		return res, err
 	}
 	here := map[string]bool{}
-	var added []string
+	var landed, added []string
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue // Go embed leaves these out: never applied
 		}
 		here[name] = true
-		if !onBase[name] {
+		if onBase[name] {
+			landed = append(landed, name)
+		} else {
 			added = append(added, name)
 		}
 	}
@@ -876,6 +909,9 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 	}
 	if len(res.Problems) == 0 {
 		if err := checkOverlap(o, added, &res); err != nil {
+			return res, err
+		}
+		if err := checkGrowth(o, landed, added, &res); err != nil {
 			return res, err
 		}
 	}

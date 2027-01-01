@@ -443,6 +443,9 @@ func (r *overlapReader) alter(s *sqlStatement) string {
 	return r.references(s)
 }
 
+// tableConstraint are the words that, right after ADD, begin a constraint and not a column.
+var tableConstraint = []string{"CONSTRAINT", "CHECK", "UNIQUE", "PRIMARY", "FOREIGN", "EXCLUDE", "NOT"}
+
 // alterExisting judges one action on a table the live version has: only a column added so that its
 // inserts, which do not name it, still go through.
 func (r *overlapReader) alterExisting(table string, a *sqlStatement) string {
@@ -469,7 +472,7 @@ func (r *overlapReader) alterExisting(table string, a *sqlStatement) string {
 	column := a.words("COLUMN")
 	maybe := a.words("IF", "NOT", "EXISTS")
 	if !column && !maybe && a.at < len(a.toks) && a.toks[a.at].kind == 'w' &&
-		slices.Contains([]string{"CONSTRAINT", "CHECK", "UNIQUE", "PRIMARY", "FOREIGN", "EXCLUDE", "NOT"}, a.toks[a.at].text) {
+		slices.Contains(tableConstraint, a.toks[a.at].text) {
 		return "a new constraint"
 	}
 	col := a.ident()

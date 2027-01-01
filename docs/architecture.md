@@ -158,6 +158,22 @@ largest tables is not, nor is anything the check cannot judge. Add a mark, on a 
 branch adds. The tables it takes for large are a list of seven in that file (`largeTables`): add one
 when another table grows to where work on every row takes seconds.
 
+A migration that makes or drops a table, a view, a table's column, a function or a trigger also says by how
+much it changes the number of each, on a line of its own: `-- schema-growth: tables +1, columns +9, views -2
+(why nothing that exists fits)`, all on one line. Leave out what does not change. The reason is needed when
+anything goes up; a table that exists, or a column on one, is often enough. `-- schema-growth: none` says that
+in the end it changes none, as when it drops a view and makes it again. `make preflight` refuses a new migration
+that needs the line and has none (`runner.SchemaChange`). `TestSchemaGrowth` in `internal/db` adds all the
+lines up and counts what the migrations leave. The two must be equal, so a drop is written down too, and when they
+are not it prints the line that each wrong migration should have. It starts from the totals in
+`internal/db/testdata/schema_growth_baseline.txt` and the migrations named there. A migration it does not name
+needs a line, whatever its timestamp, and no change edits that file to land. Only when one landed with a wrong
+line or none is it taken in there: its name, and what it changes on the first line, since the merge queue refuses
+an edit of a migration that ran. Land that by itself, with no migration beside it: the queue's compatibility check runs
+this test on a change's migrations with the copy of the file that `main` has. An ordinary land runs only
+preflight, which does not count, and does not see what a `DO` block makes, or a new overload of a function by
+`CREATE OR REPLACE`.
+
 When the server migrates beside another, each migration also waits at most a second at a time for a
 lock and is undone if it takes over ten seconds (`db.MigrateBeside`); the new server then stops, and
 the old one goes on.
