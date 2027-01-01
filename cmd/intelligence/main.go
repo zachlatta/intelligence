@@ -229,6 +229,9 @@ type serverSettings struct {
 	// WORKFLOW_CONTAINER_RUNTIME=on lets a workflow with runtime v2 start runs, each in its own run
 	// container placed by the pool scheduler; unset or off, such a run is refused (V1 is untouched).
 	WorkflowContainerRuntime bool
+	// WORKFLOW_HOST_RUNTIME (default on; "off"): whether new runs may start on a host's Paseo daemon (V1).
+	// Off, none starts and no V1 workflow is saved; V1 runs that are open go on to their end.
+	WorkflowHostRuntimeOff bool
 	// WORKFLOW_FIXED_ACTIONS (default on; "off"): whether a bot may have one CI retry made by a
 	// run with no agent. Off, none starts and none acts that has not yet; what was sent is still followed.
 	FixedActionsOff bool
@@ -373,6 +376,13 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		c.WorkflowContainerRuntime = true
 	default:
 		return c, fmt.Errorf("WORKFLOW_CONTAINER_RUNTIME=%q: want on or off", v)
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_HOST_RUNTIME")); v {
+	case "", "on":
+	case "off":
+		c.WorkflowHostRuntimeOff = true
+	default:
+		return c, fmt.Errorf("WORKFLOW_HOST_RUNTIME=%q: want on or off", v)
 	}
 	switch v := strings.TrimSpace(getenv("WORKFLOW_FIXED_ACTIONS")); v {
 	case "", "on":
@@ -860,7 +870,7 @@ func serve(ctx context.Context) error {
 		OutlinerURL: c.OutlinerURL, PDWReviewOrigin: c.PDWReviewOrigin, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 		HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 		BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
-		WorkflowContainerRuntime: c.WorkflowContainerRuntime, FixedActionsOff: c.FixedActionsOff, BotReplyWords: c.BotReplyWords, BotAskChecks: c.BotAskChecks, HostMonitoringOrder: c.HostMonitoringOrder,
+		WorkflowContainerRuntime: c.WorkflowContainerRuntime, WorkflowHostRuntimeOff: c.WorkflowHostRuntimeOff, FixedActionsOff: c.FixedActionsOff, BotReplyWords: c.BotReplyWords, BotAskChecks: c.BotAskChecks, HostMonitoringOrder: c.HostMonitoringOrder,
 		DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 		DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 		DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,

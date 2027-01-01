@@ -177,6 +177,9 @@ Server:
 - `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
   runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
   `off`, such a run is refused (400) and V1 is untouched. Anything else stops the server.
+- `WORKFLOW_HOST_RUNTIME`: optional; `off` starts no new run on a host's Paseo daemon (V1) and saves no V1 workflow
+  ([Ending V1](workflows.md#ending-v1)). Unset or `on`, V1 works as ever. With this and `WORKFLOW_CONTAINER_RUNTIME`
+  both off no workflow run starts. Anything else stops the server.
 - `WORKFLOW_FIXED_ACTIONS`: optional; `off` starts no more fixed actions and lets none act that has not yet
   ([Fixed actions](workflows.md#fixed-actions)). Unset or `on`, bots may ask for them. Anything else stops the server.
 - `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part

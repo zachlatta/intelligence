@@ -507,6 +507,9 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 			if err := st.Definition.Validate(); err != nil {
 				return bad("%s", err)
 			}
+			if err := e.refuseV1Workflow(st.Definition); err != nil {
+				return err
+			}
 			if err := validateModelTokens(ctx, tx, cur.Account, st.Definition); err != nil {
 				return err
 			}

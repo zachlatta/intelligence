@@ -558,6 +558,11 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 	if !ok {
 		return bad("workflow %s is not one of this account's workflows", sc.WorkflowID)
 	}
+	if why, err := s.Engine.WhyNoScheduleTx(ctx, q, account, sc.WorkflowID); err != nil {
+		return err
+	} else if why != "" {
+		return bad("%s", why)
+	}
 	sc.Host = strings.TrimSpace(sc.Host)
 	if err := checkHost(ctx, q, account, sc.Host); err != nil {
 		return err

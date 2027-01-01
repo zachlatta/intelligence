@@ -519,6 +519,25 @@ func TestFixedActionsOffKeepsReceiptsAndWatches(t *testing.T) {
 	f.launch("--input", "An ordinary job")
 }
 
+// With V1 off no new CI retry starts, as it needs a host's own login: the refusal says who can do it. One that
+// has started is followed to its end.
+func TestV1OffStartsNoFixedAction(t *testing.T) {
+	t.Parallel()
+	f := newFixedLab(t)
+	sent := f.started(ciRequest)
+	f.engine().HostRuntimeOff = true
+	f.settle(sent)
+	if f.action(sent, "outcome") != "succeeded" || f.writes != 1 {
+		t.Errorf("outcome %s, %d provider actions", f.action(sent, "outcome"), f.writes)
+	}
+	if code, _, raw := f.ask(otherRequest); code != http.StatusBadRequest || !strings.Contains(raw, "V1 is off") || !strings.Contains(raw, "Re-run failed jobs") {
+		t.Errorf("ask with V1 off = %d %s", code, raw)
+	}
+	if runs, writes := f.counts(); runs != 1 || writes != 1 {
+		t.Errorf("%d runs, %d provider actions", runs, writes)
+	}
+}
+
 // No agent works on such a run, so nothing meant for one reaches it, and saving its workflow does not start it
 // anew as an ordinary run.
 func TestFixedActionRunTakesNoMovesInputOrRetries(t *testing.T) {

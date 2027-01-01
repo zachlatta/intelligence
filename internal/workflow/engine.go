@@ -83,6 +83,9 @@ type Engine struct {
 	// ContainerRuntime lets a workflow with runtime v2 start runs, each in its own container placed
 	// by the pool scheduler (WORKFLOW_CONTAINER_RUNTIME; container_runs.go). Off, they are refused.
 	ContainerRuntime bool
+	// HostRuntimeOff (WORKFLOW_HOST_RUNTIME=off) starts no new V1 run and saves no V1 workflow; V1 runs that
+	// are open go on to their end (host_runtime.go).
+	HostRuntimeOff bool
 	// ContainerReleases enables devbox-native V2 container merge queue releases (DB-sealed
 	// .intelligence/release.json, ephemeral fenced container trains on any online V2 host) for
 	// repositories without a legacy BindReleases env setup.
@@ -500,6 +503,9 @@ func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int6
 	s.Definition = s.Definition.normalized()
 	if err := s.Definition.Validate(); err != nil {
 		return "", nil, bad("%s", err)
+	}
+	if err := e.refuseV1Workflow(s.Definition); err != nil {
+		return "", nil, err
 	}
 	if err := validateModelTokens(ctx, tx, account, s.Definition); err != nil {
 		return "", nil, err
@@ -1095,6 +1101,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		runtime := d.EffectiveRuntime()
 		if runtime == RuntimeContainer {
 			id, err = e.startContainerRunTx(ctx, tx, account, workflowID, version, d, input, chosen, explicitRepo, requestedAt, deps, launch)
+			return err
+		}
+		if err := e.refuseV1Run(d); err != nil {
 			return err
 		}
 		if withoutEnvironmentFrom(ctx) {

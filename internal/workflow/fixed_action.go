@@ -266,6 +266,8 @@ func (e *Engine) insertFixedActionTx(ctx context.Context, tx pgx.Tx, t AgentToke
 	switch {
 	case d.IsV2():
 		return "", bad("a fixed action runs with a permanent host's own logins, and this workflow runs in containers: launch an ordinary run")
+	case e.HostRuntimeOff:
+		return "", bad("%s, and a CI retry needs a host's own GitHub login: nothing was started. Ask the owner to press Re-run failed jobs on that run's page on GitHub, or start a V2 workflow to fix what failed.", v1Off)
 	case d.Host == "":
 		return "", bad("this workflow does not say which host it runs on")
 	}

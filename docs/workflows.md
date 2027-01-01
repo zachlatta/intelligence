@@ -970,13 +970,51 @@ and, where useful, `.intelligence/gates.yaml`.
   Later releases preserve edits and deletions. Renamed workflows and model variants still
   require the access check.
 
+### Ending V1
+
+`WORKFLOW_HOST_RUNTIME=off` ([Configuration](configuration-and-deploy.md#configuration)) ends V1 for workflow
+runs (`internal/workflow/host_runtime.go`). Unset or `on`, V1 works as ever.
+
+- **No new V1 run.** A start by any way in is refused (400) when its workflow is V1: the pages, the API, an
+  agent's session, an approved proposal, a schedule, an email, a voice memo, a retry of a failed run and a
+  message to a finished one. So is a CI retry (Fixed actions), which needs a host's own login. An email or a
+  voice memo is kept with the reason, and a schedule's slot is recorded as refused.
+- **Nothing that would start one.** A V1 workflow is not saved or proposed any more, an edit or an undo of one
+  included, and neither is a run of one or a schedule for one. Deleting one works.
+- **Instead.** Each refusal says so: use a V2 workflow, or give this one `"runtime": "v2"` and a repository's
+  https URL wherever it names a folder on a host.
+- **Open V1 runs go on to their end.** They leave their host's queue, start again after a failed start, move to
+  another host, and take moves, answers and messages as before.
+- **Bots** whose own turns run on a host are not workflow runs, and the switch leaves them alone.
+
+What still is V1, one line for each workflow: whether its current version is, its active schedules, its open V1
+runs, and its V1 runs of the last 7 days. V1 has ended when no line is left:
+
+```sql
+WITH w AS (
+  SELECT w.id, w.name, w.deleted_at IS NULL AND coalesce(v.definition ->> 'runtime', '') NOT IN ('v2', 'container') AS is_v1
+  FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+), r AS (
+  SELECT workflow_id, count(*) FILTER (WHERE finished_at IS NULL) AS open_runs,
+         count(*) FILTER (WHERE created_at > now() - interval '7 days') AS runs_7_days
+  FROM workflow_runs WHERE runtime = 'paseo' GROUP BY workflow_id
+)
+SELECT w.name, w.is_v1,
+       (SELECT count(*) FROM workflow_schedules s WHERE w.is_v1 AND s.workflow_id = w.id AND s.status = 'active') AS active_schedules,
+       coalesce(r.open_runs, 0) AS open_runs, coalesce(r.runs_7_days, 0) AS runs_7_days
+FROM w LEFT JOIN r ON r.workflow_id = w.id
+WHERE w.is_v1 OR r.open_runs > 0 OR r.runs_7_days > 0
+ORDER BY runs_7_days DESC, w.name
+```
+
 ### V2 workflow runs
 
 A workflow's definition names its runtime: `"runtime"` absent, `"v1"` or `"paseo"` runs on the
 host's Paseo daemon as above (V1, the default, unchanged); `"v2"` (or `"container"`) runs each run
 in its own run container (`workflow_runs.runtime = 'container'`). The editor shows it as the Run in
 a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when the server has
-`WORKFLOW_CONTAINER_RUNTIME=on` (else 400); `internal/workflow/container_runs.go` drives them.
+`WORKFLOW_CONTAINER_RUNTIME=on` (else 400); `internal/workflow/container_runs.go` drives them. A V1
+workflow's start unless it has `WORKFLOW_HOST_RUNTIME=off` (Ending V1, above).
 
 - **Definition.** A fixed project is the repository's URL (`https://github.com/<owner>/<repo>`,
   which the container clones), not a host directory. A mapped project's routes name repositories
@@ -3423,7 +3461,8 @@ The command answers with the run at once. The run's end wakes the bot with what 
   after the grant. If nothing shows what came of it the outcome is `unknown`, the run fails and nothing is sent
   again. A retry is followed for 6 hours.
 - **Off.** `WORKFLOW_FIXED_ACTIONS=off` ([Configuration](configuration-and-deploy.md#configuration)) starts none and lets none act that has not yet. What
-  was sent is followed to its end, every record stays, and ordinary launches go on.
+  was sent is followed to its end, every record stays, and ordinary launches go on. With V1 off (Ending V1)
+  none starts either, and those that have started go on to their end.
 - **Its run** takes no moves, input, follow-ups or retries (409), and saving its workflow does not start it
   again. Canceling it before the grant ends it with nothing sent, and frees its claim and the request. After the grant a
   cancel is refused (409), as it could not take back what was sent: the run keeps its claim, ends by itself within

@@ -352,6 +352,12 @@ func TestProposalEditRevisionAndApprovalReset(t *testing.T) {
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != float64(2) || res.Rows[0][1] != "Update v2" || res.Rows[0][2] != "Updated Workflow v3" {
 		t.Fatalf("edited workflow proposal = %d %+v", code, res.Rows)
 	}
+
+	h.(*testServer).srv.wf.HostRuntimeOff = true // V1 off: a V1 workflow is not proposed this way either
+	rec = call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+pUpdate+"/edit", string(editBody), tokenJSON(tok))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "V1 is off") {
+		t.Errorf("edit with V1 off = %d %s", rec.Code, rec.Body)
+	}
 }
 
 // TestProposalWithdrawScopeAndHistory covers:

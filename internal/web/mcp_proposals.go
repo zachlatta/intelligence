@@ -328,7 +328,7 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`empty or omitted priority stays Automatic in the saved definition and resolves to immediate for email and voice_memo triggers, normal otherwise. ` +
 	`workflow_runs.priority snapshots the effective priority at run creation; join workflow_versions to read the configured setting. ` +
 	`runtime is optional: omit it or use v1 ` +
-	`or paseo (agents run on the host's Paseo daemon, the default); ` +
+	`or paseo (agents run on the host's Paseo daemon, the default; refused while the server has WORKFLOW_HOST_RUNTIME off); ` +
 	`v2 ` +
 	`or container runs each run in its own container and starts only while the server has WORKFLOW_CONTAINER_RUNTIME on. ` +
 	`A V2 workflow may leave host empty (any container host), ` +

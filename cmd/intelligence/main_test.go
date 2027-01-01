@@ -1187,3 +1187,16 @@ func TestFixedActionsSwitch(t *testing.T) {
 		t.Error("WORKFLOW_FIXED_ACTIONS=maybe was taken")
 	}
 }
+
+func TestHostRuntimeSwitch(t *testing.T) {
+	t.Parallel()
+	for v, off := range map[string]bool{"": false, "on": false, "off": true} {
+		c, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://owner@db/app", "READONLY_DATABASE_URL": "postgres://reader:pw@db/app", "WORKFLOW_HOST_RUNTIME": v}))
+		if err != nil || c.WorkflowHostRuntimeOff != off {
+			t.Errorf("WORKFLOW_HOST_RUNTIME=%q: off %v, %v", v, c.WorkflowHostRuntimeOff, err)
+		}
+	}
+	if _, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://owner@db/app", "READONLY_DATABASE_URL": "postgres://reader:pw@db/app", "WORKFLOW_HOST_RUNTIME": "maybe"})); err == nil {
+		t.Error("WORKFLOW_HOST_RUNTIME=maybe was taken")
+	}
+}

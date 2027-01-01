@@ -86,6 +86,8 @@ type Config struct {
 	// the pool scheduler places each and launches its container, where its agents run. It also
 	// runs container bots' turns (bot.ContainerLauncher).
 	WorkflowContainerRuntime bool
+	// WorkflowHostRuntimeOff (WORKFLOW_HOST_RUNTIME=off) ends V1 for new runs (workflow.Engine.HostRuntimeOff).
+	WorkflowHostRuntimeOff bool
 	// FixedActionsOff (WORKFLOW_FIXED_ACTIONS=off) starts no more fixed actions (workflow.StartFixedAction).
 	FixedActionsOff bool
 	// BotReplyWords is the most words of a bot's reply its owner is to see at once: a longer one is sent back
@@ -338,6 +340,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	}
 	a := &app{cfg: cfg, started: time.Now(), routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), botsSignKey: deriveServerKey(cfg, "intelligence-bots-panel:v1"), panelProofKey: deriveServerKey(cfg, "intelligence-bots-panel-cookie:v1"), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
+	a.wf.HostRuntimeOff = cfg.WorkflowHostRuntimeOff
 	a.wf.RepositoryAccess = a.requireRepositoryAccess
 	a.wf.FixedActionsOff = cfg.FixedActionsOff
 	a.wf.Version = cfg.Version

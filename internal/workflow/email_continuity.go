@@ -79,12 +79,18 @@ func (e *Engine) continueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	if r.Runtime != RuntimePaseo || finished == nil || !finished.After(e.Now().Add(-24*time.Hour)) || r.Orchestrator == "" || (r.Status != Succeeded && r.Status != Failed && r.Status != Canceled) {
 		return "", false, nil
 	}
-	current, err := currentRuntimeTx(ctx, tx, account, r.WorkflowID)
+	current, err := currentDefinitionTx(ctx, tx, account, r.WorkflowID)
+	if errors.Is(err, ErrNotFound) {
+		return "", false, nil
+	}
 	if err != nil {
 		return "", false, err
 	}
-	if current != r.Runtime {
+	if current.IsV2() {
 		return "", false, nil
+	}
+	if err := e.refuseV1Run(current); err != nil {
+		return "", false, err
 	}
 	// An agent on a burst devbox goes on there only with work the system may put on one; otherwise
 	// the follow-up starts fresh on the workflow's host.
@@ -325,19 +331,8 @@ func runtimeLabel(runtime string) string {
 	return "V1"
 }
 
-// currentRuntimeTx is the runtime a new run of workflowID would be on: its current version's.
-// A deleted (or missing) workflow is on no runtime ("").
-func currentRuntimeTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) (string, error) {
-	d, err := currentDefinitionTx(ctx, tx, account, workflowID)
-	if errors.Is(err, ErrNotFound) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return d.EffectiveRuntime(), nil
-}
-
+// currentDefinitionTx is what a new run of workflowID would follow: its current version. ErrNotFound when it
+// was deleted or never was.
 func currentDefinitionTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) (Definition, error) {
 	var raw []byte
 	err := tx.QueryRow(ctx, `SELECT v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
