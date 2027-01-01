@@ -395,7 +395,6 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_run_step_times` (each step's visits and time spent, the current one to now): Workflows, below.
 - `workflow_fixed_actions` (each CI retry that a bot had made by a run with no agent: the request, who
   asked and by what authority, its times, receipt and outcome): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
-  `skill_maintainers`, `startable_workflows`, `production_apps` and `production_clearances` are empty, and nothing uses them any more.
 - `agent_approval_tokens` (each agent's request for a temporary approval token: the host and
   agent that asked, why, the scope, actions and lifetime asked for and granted, the decision, when
   it expires, was claimed or revoked, its use count; only SHA-256 hashes of the claim secret and the
