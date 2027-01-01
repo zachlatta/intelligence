@@ -3,11 +3,12 @@ package box
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/boxwire"
-	"strings"
 )
 
 func idleDecision(age time.Duration, attached, active bool) string {
@@ -76,8 +77,16 @@ func (s Store) Observe(ctx context.Context, a Actor, in boxwire.Report) error {
 			if b.Phase != "stopping" && b.Phase != "removing" {
 				return ErrConflict
 			}
+			recovery := strings.Join(kinds, ", ") + " work"
+			if manifest == "" {
+				recovery = "storage unavailable"
+			}
+			if _, err := tx.Exec(ctx, `UPDATE box_terminals SET state='exited',detached_at=coalesce(detached_at,$3)
+ WHERE box_id=$1 AND generation=$2 AND state<>'exited'`, k.ID, k.Generation, now); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE boxes SET phase='stopped',desired_state='stopped',updated_at=$2,
- snapshot_meta=jsonb_build_object('manifest',$3::text),recovery_status=$4 WHERE id=$1`, k.ID, now, manifest, strings.Join(kinds, ", ")+" work"); err != nil {
+ snapshot_meta=jsonb_build_object('manifest',$3::text),recovery_status=$4 WHERE id=$1`, k.ID, now, manifest, recovery); err != nil {
 				return err
 			}
 		case "deleted":

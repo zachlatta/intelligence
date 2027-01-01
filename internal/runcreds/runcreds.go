@@ -320,9 +320,13 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
  WHERE b.id=e.box_id AND b.account_id=e.account_id AND b.owner_kind='personal' AND b.phase IN ('starting','running')
  AND b.generation=e.generation AND c.generation=e.generation AND e.generation=$3
  AND c.container_id=$4 AND c.host=e.host AND p.host=e.host AND p.lost_at IS NULL
+ AND EXISTS(SELECT FROM hosts h JOIN host_keys k ON k.host=h.name
+ WHERE h.name=e.host AND k.account_id=e.account_id AND h.stream_id IS NOT NULL AND h.last_seen>$6
+ AND NOT h.ephemeral AND h.archived_at IS NULL AND h.lifecycle NOT IN ('retired','lost')
+ AND NOT EXISTS (SELECT FROM devbox_instances d WHERE d.host_name=h.name))
  AND b.image=e.image AND $5::text<>'' AND split_part(e.image,'@',2)=$5)
  FROM shell_sessions e WHERE e.id = $1::uuid AND e.account_id = $2 FOR UPDATE`,
-				owner, r.AccountID, r.Generation, r.ContainerID, r.ImageDigest).Scan(&host, &ended, &bound)
+				owner, r.AccountID, r.Generation, r.ContainerID, r.ImageDigest, s.now().Add(-time.Minute)).Scan(&host, &ended, &bound)
 			switch {
 			case errors.Is(err, pgx.ErrNoRows):
 				return ErrNotFound

@@ -104,6 +104,12 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 		return err
 	}
 	work := filepath.Join(root, "work")
+	if err = os.MkdirAll(root, 0700); err != nil {
+		return err
+	}
+	if err = claimBoxDisk(root, a.Generation); err != nil {
+		return err
+	}
 	if !running && (a.Generation == 1 || a.Fresh) {
 		if err = os.MkdirAll(work, 0700); err != nil {
 			return err
@@ -111,9 +117,6 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 	}
 	if st, err := os.Stat(work); err != nil || !st.IsDir() {
 		return errors.New("box storage missing")
-	}
-	if err := claimBoxDisk(root, a.Generation); err != nil {
-		return err
 	}
 	ioDir := filepath.Join(dir, "io")
 	if err = os.MkdirAll(ioDir, 0700); err != nil {
@@ -169,6 +172,9 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 
 // The host owns the parent directory. Neither bind mount includes it.
 func claimBoxDisk(root string, generation int) error {
+	if _, err := os.Lstat(filepath.Join(root, "discard")); !os.IsNotExist(err) {
+		return ErrNoRun
+	}
 	path := filepath.Join(root, "generation")
 	b, err := os.ReadFile(path)
 	if err == nil {
@@ -193,18 +199,22 @@ func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, 
 		return "", err
 	}
 	root := h.root(a.ID)
+	p := h.instance(a.ID)
+	if p != nil && p.r.st.Generation != a.Generation {
+		return "", ErrNoRun
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", err
+	}
+	if err := claimBoxDisk(root, a.Generation); err != nil {
+		return "", err
+	}
 	if a.Fresh {
 		if err := os.MkdirAll(filepath.Join(root, "work"), 0700); err != nil {
 			return "", err
 		}
 	}
-	if err := claimBoxDisk(root, a.Generation); err != nil {
-		return "", err
-	}
-	if p := h.instance(a.ID); p != nil {
-		if p.r.st.Generation != a.Generation {
-			return "", ErrNoRun
-		}
+	if p != nil {
 		_ = p.relay.Close()
 		h.mu.Lock()
 		delete(h.live, a.ID)
@@ -223,7 +233,13 @@ func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, 
 	if err = m.cfg.Network.Remove(ctx, a.ID); err != nil {
 		return "", err
 	}
-	return boxManifest(filepath.Join(h.root(a.ID), "work"))
+	if err := os.RemoveAll(filepath.Join(root, strconv.Itoa(a.Generation))); err != nil {
+		return "", err
+	}
+	// Compute is stopped even when local storage cannot be read. An empty
+	// manifest blocks discard and lets the server report the storage issue.
+	manifest, _ := boxManifest(filepath.Join(root, "work"))
+	return manifest, nil
 }
 
 func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
@@ -242,12 +258,26 @@ func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
 	work := filepath.Join(root, "work")
 	receipt := filepath.Join(root, "discard")
 	trash := filepath.Join(root, "discarding")
+	finish := func() (string, error) {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return "", err
+		}
+		for _, entry := range entries {
+			if _, err := strconv.Atoi(entry.Name()); err == nil && entry.IsDir() {
+				if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+					return "", err
+				}
+			}
+		}
+		return a.Manifest, os.RemoveAll(trash)
+	}
 	if _, err := os.Lstat(work); os.IsNotExist(err) {
 		b, err := os.ReadFile(receipt)
 		if err != nil || string(b) != a.Manifest {
 			return "", ErrNoRun
 		}
-		return a.Manifest, os.RemoveAll(trash)
+		return finish()
 	}
 	hash, err := boxManifest(work)
 	if err != nil {
@@ -262,7 +292,7 @@ func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
 	if err := os.Rename(work, trash); err != nil {
 		return "", err
 	}
-	return hash, os.RemoveAll(trash)
+	return finish()
 }
 
 func (p *personalInstance) busy(ctx context.Context) bool {
@@ -358,7 +388,7 @@ func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
 			return
 		}
 		result.Phase = "stopped"
-		if docker, ok := h.m.cfg.Engine.(Docker); ok {
+		if docker, ok := h.m.cfg.Engine.(Docker); ok && result.Manifest != "" {
 			result.Inspection = inspectBoxWork(ctx, docker, filepath.Join(h.root(a.ID), "work"), a.Image)
 		}
 	case "starting", "running":

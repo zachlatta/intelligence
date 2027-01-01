@@ -55,7 +55,7 @@ func (a *app) reserveDisplay(w http.ResponseWriter, r *http.Request, actor box.A
 	if err != nil {
 		return err
 	}
-	d := &displayEnd{actor: actor, target: target, key: k, request: boxwire.Request{ID: id, Args: in.Args}, expires: time.Now().Add(20 * time.Second)}
+	d := &displayEnd{actor: actor, target: target, key: k, request: boxwire.Request{ID: id, Args: in.Args, Resume: in.Terminal != ""}, expires: time.Now().Add(20 * time.Second)}
 	token := newStreamID()
 	a.displays.tickets.Store(token, d)
 	time.AfterFunc(20*time.Second, func() {

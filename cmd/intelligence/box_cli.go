@@ -198,8 +198,9 @@ func (c boxCLI) run(ctx context.Context, args []string) (int, error) {
 		return 0, err
 	}
 	if action == "create" {
+		var previous string
 		for b.phase == "starting" || b.phase == "queued" {
-			if b.reason != "" {
+			if b.reason != "" && b.reason != previous {
 				fmt.Fprintln(c.err, "Queued:", b.reason)
 			}
 			select {
@@ -207,13 +208,10 @@ func (c boxCLI) run(ctx context.Context, args []string) (int, error) {
 				return 0, ctx.Err()
 			case <-time.After(3 * time.Second):
 			}
-			previous := b
+			previous = b.reason
 			b, err = c.lookup(ctx, id)
 			if err != nil {
 				return 0, err
-			}
-			if previous.reason == b.reason {
-				b.reason = ""
 			}
 		}
 		if b.phase != "running" {

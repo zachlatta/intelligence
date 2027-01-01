@@ -29,14 +29,15 @@ type terminalPool struct {
 }
 
 type boxTerminal struct {
-	mu      sync.Mutex
-	input   io.WriteCloser
-	master  *os.File
-	pid     int
-	output  chan []byte
-	history [][]byte
-	bytes   int
-	done    bool
+	mu        sync.Mutex
+	input     io.WriteCloser
+	master    *os.File
+	pid       int
+	output    chan []byte
+	history   [][]byte
+	bytes     int
+	done      bool
+	delivered bool
 }
 
 func (p *terminalPool) busy() bool {
@@ -88,7 +89,13 @@ func (p *terminalPool) serve(c net.Conn) {
 		defer c.Close()
 		for f := range out {
 			_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if boxwire.Write(c, f) != nil || f[1] == boxwire.Exit {
+			if boxwire.Write(c, f) != nil {
+				return
+			}
+			if f[1] == boxwire.Exit {
+				t.mu.Lock()
+				t.delivered = true
+				t.mu.Unlock()
 				return
 			}
 		}
@@ -139,6 +146,22 @@ func (p *terminalPool) session(r boxwire.Request) (*boxTerminal, error) {
 	}
 	if t := p.sessions[r.ID]; t != nil {
 		return t, nil
+	}
+	if r.Resume {
+		return nil, errors.New("terminal no longer available")
+	}
+	// Keep undelivered exits for reconnection. A busy box can run more
+	// than 128 commands over its lifetime without losing live terminals.
+	if len(p.sessions) >= 128 {
+		for id, previous := range p.sessions {
+			previous.mu.Lock()
+			reclaim := previous.delivered && previous.output == nil
+			previous.mu.Unlock()
+			if reclaim {
+				delete(p.sessions, id)
+				break
+			}
+		}
 	}
 	if len(p.sessions) >= 128 {
 		return nil, errors.New("terminal limit")

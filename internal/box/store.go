@@ -155,8 +155,8 @@ func stop(ctx context.Context, tx pgx.Tx, b Status, now time.Time) error {
 	if _, err := tx.Exec(ctx, `UPDATE shell_sessions SET ended_at=$2,end_reason='exit' WHERE box_id=$1 AND ended_at IS NULL`, b.ID, now); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE boxes SET desired_state='stopped',phase=CASE WHEN phase='queued' THEN 'stopped' ELSE 'stopping' END,
- stopped_at=$2,updated_at=$2 WHERE id=$1`, b.ID, now)
+	_, err := tx.Exec(ctx, `UPDATE boxes SET desired_state='stopped',phase=CASE WHEN phase='queued' AND $3 THEN 'stopped' ELSE 'stopping' END,
+ stopped_at=$2,updated_at=$2 WHERE id=$1`, b.ID, now, b.Host == "")
 	return err
 }
 
@@ -171,7 +171,7 @@ func (s Store) Resume(ctx context.Context, a Actor, k Key) error {
 		}
 		now := s.Now()
 		_, err := tx.Exec(ctx, `UPDATE boxes SET generation=generation+1,desired_state='running',phase='queued',last_activity_at=$2,
- updated_at=$2,stopped_at=NULL,reminder_sent_at=NULL,idle_warned_at=NULL WHERE id=$1`, b.ID, now)
+ updated_at=$2,stopped_at=NULL,reminder_sent_at=NULL,idle_warned_at=NULL,snapshot_meta='{}',recovery_status='' WHERE id=$1`, b.ID, now)
 		if err != nil {
 			return err
 		}

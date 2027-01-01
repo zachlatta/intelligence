@@ -26,8 +26,9 @@ const (
 )
 
 type Request struct {
-	ID   string
-	Args []string
+	ID     string
+	Resume bool
+	Args   []string
 }
 type Report struct {
 	ID, Phase, Manifest, Inspection string
