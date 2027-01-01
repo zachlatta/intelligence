@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -341,7 +342,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			http.Redirect(w, r, embedRedirectURL("/embed/signoffs/"+id, tok, r.PostForm.Get("theme"),
 				keepCompact(r, url.Values{"ask": {strconv.FormatInt(ask, 10)}, key: {value}})), http.StatusSeeOther)
 		}
-		record := func(outcome, detail string) {
+		record := func(outcome string, detail audit.Words) {
 			if err := a.wf.RecordSignoffInlineAttempt(ctx, v.acct.ID, id, ask, action, outcome, detail); err != nil {
 				log.Printf("run %s: record inline sign-off %s attempt: %v", id, action, err)
 			}
@@ -400,7 +401,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 					return true
 				}
 			}
-			record("refused", "the account password was given "+field)
+			record("refused", "the account password was given "+audit.Words(field))
 			back("err", "password_as_secret")
 			return false
 		}
@@ -423,22 +424,22 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			record("locked", "too many wrong passwords")
 			back("err", "locked")
 		case errors.Is(err, workflow.ErrSignoffAskChanged):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			panelConflict(w, r)
 		case errors.Is(err, workflow.ErrSignoffNeedsSecrets):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "secrets")
 		case errors.Is(err, workflow.ErrSecretInText):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "secret_in_text")
 		case errors.Is(err, workflow.ErrSignoffSecretsElsewhere):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "elsewhere")
 		case errors.Is(err, workflow.ErrNotFound) && v.sessionID != "":
 			refuse("not_found")
 			http.NotFound(w, r)
 		case errors.Is(err, workflow.ErrNotFound), errors.Is(err, workflow.ErrSecretsNotConfigured), errors.As(err, &refusal):
-			record("refused", err.Error())
+			record("refused", audit.ReasonOf(err))
 			back("err", "refused")
 		default:
 			log.Printf("run %s: inline sign-off %s: %v", id, action, err)

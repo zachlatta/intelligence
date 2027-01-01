@@ -224,7 +224,7 @@ func TestProposalRoutePassAudit(t *testing.T) {
 		r.proposalAction(turn, id, "pass", pass, 200)
 	}
 	r.proposalAction(turn, id, "pass", `{"revision":1,"reason":"Move the seedlings"}`, 409)
-	const uses = `SELECT count(*) FROM agent_approval_token_uses u WHERE proposal_id=$1 AND action='proposal-pass'`
+	const uses = `SELECT count(*) FROM audit u WHERE u.action = 'grant.use' AND request_id=$1 AND permission='proposal-pass'`
 	if n := needsValue[int](t, r.d, uses, id); n != 5 {
 		t.Errorf("got %d rows for four refusals, a pass and its replay", n)
 	}
@@ -233,8 +233,8 @@ func TestProposalRoutePassAudit(t *testing.T) {
 		allowed     bool
 		want        int
 	}{{other, "bot:mint", false, 1}, {turn, "bot:fern", false, 3}, {turn, "bot:fern", true, 1}} {
-		n := needsValue[int](t, r.d, uses+` AND workflow_id=$2 AND bot_turn_id=$3 AND agent_id=$4 AND allowed=$5
-			AND (allowed OR refusal <> '') AND strpos(to_jsonb(u)::text,'seedlings')=0`, id, r.wf, tc.turn, tc.actor, tc.allowed)
+		n := needsValue[int](t, r.d, uses+` AND data->>'workflow_id'=$2 AND turn_id=$3 AND agent_id=$4 AND (result='done')=$5
+			AND (result='done' OR data->>'refusal' <> '') AND strpos(to_jsonb(u)::text,'seedlings')=0`, id, r.wf, tc.turn, tc.actor, tc.allowed)
 		if n != tc.want {
 			t.Errorf("%s allowed=%v got %d correctly attributed rows without handoff text, want %d", tc.actor, tc.allowed, n, tc.want)
 		}
@@ -274,7 +274,7 @@ func TestProposalRouteDeadlineAndPass(t *testing.T) {
 		}
 	}
 	r.routed(id, "")
-	if n := needsValue[int](t, r.d, `SELECT count(*) FROM agent_approval_token_uses WHERE action='proposal-pass' AND allowed AND proposal_id=$1`, id); n != 1 {
+	if n := needsValue[int](t, r.d, `SELECT count(*) FROM audit WHERE action = 'grant.use' AND permission='proposal-pass' AND result = 'done' AND request_id=$1`, id); n != 1 {
 		t.Fatalf("passes=%d", n)
 	}
 	r.proposalAction(turn, id, "pass", `{"revision":2,"reason":"Different"}`, 409)

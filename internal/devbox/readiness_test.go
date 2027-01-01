@@ -183,7 +183,7 @@ func TestReadinessGateBlocksUntilProvidersGitAndReposPass(t *testing.T) {
 		t.Fatalf("AddRepo result = %+v, want commandId and 2 repos", addRes)
 	}
 	var audited string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT summary->>'repository' FROM audit_events WHERE action = 'devbox.add_repo' AND object_id = $1`, inst.ID).Scan(&audited); err != nil || audited != "org/extra" {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT data->>'repository' FROM audit WHERE action = 'devbox.add_repo' AND object_id = $1`, inst.ID).Scan(&audited); err != nil || audited != "org/extra" {
 		t.Fatalf("audited repository %q (%v), want org/extra", audited, err)
 	}
 }

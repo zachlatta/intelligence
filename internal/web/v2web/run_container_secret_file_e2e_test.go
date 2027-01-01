@@ -87,7 +87,7 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 	storeFixtureSecret(t, d, runB, acct.ID, "Stripe API key", secretFileValueB)
 	fetches := func(run string) int {
 		var n int
-		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secret_fetches WHERE run_id = $1`, run).Scan(&n); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit WHERE action = 'run.secret_fetched' AND run_id = $1`, run).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n

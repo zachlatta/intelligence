@@ -1,6 +1,7 @@
 package devbox
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -126,7 +127,7 @@ func checkLimitUSD(usd float64) error {
 
 // SaveSpendLimit saves one of the account's limits, or with a nil usd clears it, so the server's
 // value applies. A large raise (LargeRaiseFactor, LargeRaiseUSD) not confirmed is a LargeRaiseError.
-// It records the change in devbox_spend_limit_changes; by names who made it. A running box keeps
+// It records the change in audit (settings.changed); by names who made it. A running box keeps
 // the cap it was ordered with, so lowering a limit never stops one.
 func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by string, name LimitName, usd *float64, confirmed bool) (SpendLimits, error) {
 	if name != LimitMonthly && name != LimitBox {
@@ -164,8 +165,21 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 		if err := settings.PutField(ctx, tx, accountID, l.saved(), field, by, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_changes (account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at, caller)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, accountID, string(name), old, usd, server, by, now, audit.Caller(ctx)); err != nil {
+		who := audit.Actor{Kind: audit.ActorBrowser, ID: by}
+		if a := audit.ActorFrom(ctx); audit.Caller(ctx) != nil {
+			who = audit.Actor{Kind: a.Kind, ID: cmp.Or(a.ID, by)}
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(accountID), Actor: who, Client: audit.Caller(ctx),
+			Action: "settings.changed", ObjectType: "spending_limit", ObjectID: "devbox_" + string(name),
+			Summary: map[string]any{
+				"limit":      string(name),
+				"changed_by": by,
+				"before":     map[string]any{"usd": old, "in_force_usd": from},
+				"after":      map[string]any{"usd": usd, "in_force_usd": to},
+				"server_usd": server,
+			},
+		}); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))
@@ -178,7 +192,7 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 }
 
 // SaveAutoApprove enables or disables guarded auto-approve for burst devbox proposals of
-// accountID. Default is off (false). Every change is recorded in audit_events.
+// accountID. Default is off (false). Every change is recorded in audit.
 func (r *Reconciler) SaveAutoApprove(ctx context.Context, accountID int64, by string, enabled bool) (SpendLimits, error) {
 	var after SpendLimits
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {

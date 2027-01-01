@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // AgentTokenHand is the run action with which an agent gives a run that its approval token started to a bot.
@@ -25,7 +27,7 @@ func liveBot(ctx context.Context, tx pgx.Tx, account int64, ref string) (id, slu
 		return "", "", bad("no bot %q in this account", ref)
 	}
 	if err == nil && status != "active" {
-		return "", "", bad("bot %s is %s, so it answers nothing", slug, status)
+		return "", "", bad("bot %s is %s, so it answers nothing", slug, audit.Words(status))
 	}
 	return id, slug, err
 }
@@ -48,7 +50,7 @@ func (e *Engine) handWithAgentToken(ctx context.Context, t AgentToken, runID, re
 		case owner != "":
 			return conflict("this run already belongs to the bot %s", owner)
 		case r.Status == Succeeded || r.Status == Failed || r.Status == Canceled:
-			return conflict("this run is over (%s)", r.Status)
+			return conflict("this run is over (%s)", audit.Words(r.Status))
 		}
 		id, slug, err := liveBot(ctx, tx, cur.Account, ref)
 		if err != nil {

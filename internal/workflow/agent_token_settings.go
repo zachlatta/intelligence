@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // The narrow grants for one bot's routines, one model group or one provider's plan (README, Agent approval
@@ -21,6 +23,10 @@ const (
 	AgentTokenRoutineEdit    = "bot_routine_edit" // add, change, pause, resume and delete routines
 	AgentTokenModelGroupEdit = "model_group_edit" // change and delete a model group; with scope all, also make one
 	AgentTokenPlanEdit       = "plan_edit"        // turn a provider's plan on and off
+
+	// AgentTokenPropose is no action of a token: it names a refused attempt to file with a token alone what none of
+	// these covers, whatever operation the agent gave it.
+	AgentTokenPropose = "propose"
 )
 
 // settingsScopes is which scope, beside all, each of these actions goes with.
@@ -99,7 +105,7 @@ func preapproveSetting(t AgentToken, p proposalRow) (string, error) {
 		}
 	}
 	if grant == "" {
-		return "", forbidden("this agent approval token does not allow %s (it allows %s): it needs %s", p.op, strings.Join(t.Actions, ", "), strings.Join(needs, " or "))
+		return "", forbidden("this agent approval token does not allow %s (it allows %s): it needs %s", audit.Words(p.op), t.allows(), audit.Words(strings.Join(needs, " or ")))
 	}
 	if t.Scope != AgentTokenScopeAll {
 		on := targetObjectID(p.op, p.before)
@@ -117,8 +123,8 @@ func preapproveSetting(t AgentToken, p proposalRow) (string, error) {
 // once when t covers exactly that, else refused, with nothing filed (File).
 func (e *Engine) ProposeWithAgentToken(ctx context.Context, t AgentToken, r ProposalRequest, agentID string) (Filing, error) {
 	if settingsActions(r.Operation) == nil {
-		return Filing{}, e.recordAgentTokenProposalRefusal(ctx, t, r.Operation, agentID, "", nil,
-			bad("a token alone files only changes to a bot's routines, a model group or a provider's plan, not %q: propose it with the host's key too (%s)", r.Operation, AgentTokenHeader), "")
+		return Filing{}, e.recordAgentTokenProposalRefusal(ctx, t, AgentTokenPropose, agentID, "", "",
+			bad("a token alone files only changes to a bot's routines, a model group or a provider's plan, not %q: propose it with the host's key too (%s)", r.Operation, audit.Words(AgentTokenHeader)), "")
 	}
 	claimed := true
 	r.AutoApprove = &claimed

@@ -35,8 +35,8 @@ func TestAccountPrivateOmitsGitHubRepositories(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	dbtest.Reader(t, d, "host-1")
-	_, err := d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, delivery, secret_name)
-		SELECT account_id, kind, delivery, name FROM host_keys CROSS JOIN (VALUES
+	_, err := d.Owner.Exec(ctx, `INSERT INTO audit (account_id, action, actor_kind, object_kind, object_id, data)
+		SELECT account_id, 'secret.' || kind, 'host_key', 'secret', name, jsonb_build_object('delivery', delivery) FROM host_keys CROSS JOIN (VALUES
 			('mint', 'credential_helper', 'github.com/example-org/widgets'),
 			('fetch', 'credential_helper', 'github.com/example-org/widgets'),
 			('fetch', 'proxy', 'github.com/example-org/tools'),

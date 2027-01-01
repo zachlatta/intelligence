@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // The launch and create grants of agent approval tokens (README, Agent approval tokens). Each is
@@ -174,18 +176,19 @@ func agentTokenRequestHash(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// agentTokenReplay is the result an earlier allowed use of token with action and idem made, if
+// agentTokenReplay is the result an earlier allowed use of token t with action and idem made, if
 // any; a key reused for a different request (hash) is refused.
 func agentTokenReplay(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}, tokenID, action, idem, hash string) (AgentTokenResult, bool, error) {
+}, t AgentToken, action, idem, hash string) (AgentTokenResult, bool, error) {
 	if idem == "" {
 		return AgentTokenResult{}, false, nil
 	}
 	var run, wf *string
 	var have string
-	err := q.QueryRow(ctx, `SELECT run_id::text, workflow_id::text, request_hash FROM agent_approval_token_uses
-		WHERE token_id = $1 AND action = $2 AND idempotency_key = $3 AND allowed`, tokenID, action, idem).Scan(&run, &wf, &have)
+	err := q.QueryRow(ctx, `SELECT run_id::text, data->>'workflow_id', coalesce(data->>'request_hash', '') FROM audit
+		WHERE account_id = $1 AND action = $2 AND dedupe_key = $3`,
+		t.Account, audit.ActionGrantUse, audit.UseKey(t.ID, action, idem)).Scan(&run, &wf, &have)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AgentTokenResult{}, false, nil
 	}
@@ -193,7 +196,7 @@ func agentTokenReplay(ctx context.Context, q interface {
 		return AgentTokenResult{}, false, err
 	}
 	if have != hash {
-		return AgentTokenResult{}, false, conflict("idempotency key %q was already used for a different %s with this token", idem, action)
+		return AgentTokenResult{}, false, conflict("idempotency key %q was already used for a different %s with this token", idem, audit.Words(action))
 	}
 	out := AgentTokenResult{Replayed: true}
 	if run != nil {
@@ -207,7 +210,7 @@ func agentTokenReplay(ctx context.Context, q interface {
 
 func isIdempotencyRace(err error) bool {
 	var pg *pgconn.PgError
-	return errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == "agent_approval_token_uses_idempotency"
+	return errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == audit.OnceIndex
 }
 
 // OnlyKnownRuns reports whether the bot turn ctx acts for (WithBotTurn) may name only the runs that
@@ -249,19 +252,13 @@ func (e *Engine) KnownRuns(ctx context.Context, t AgentToken, prefix string) ([]
 // as a run started on the Workflows page does, or waits first for the runs req.DependsOn names (full
 // ids). Those give the launch no more than it has without them: the checks are the same, now, and
 // one that could never start since such a run already failed is refused. Every attempt is recorded in
-// agent_approval_token_uses, never with the token.
+// audit, never with the token.
 func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflowID string, req AgentTokenLaunchRequest, idem, agentID string) (AgentTokenResult, error) {
 	workflowID = strings.ToLower(strings.TrimSpace(workflowID))
 	idem, ierr := CleanIdempotencyKey(idem)
 	refuse := func(err error) (AgentTokenResult, error) {
-		var wfRef any
-		if uuidRe.MatchString(workflowID) {
-			var ok bool
-			if qerr := e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflows WHERE id = $1 AND account_id = $2)`, workflowID, t.Account).Scan(&ok); qerr == nil && ok {
-				wfRef = workflowID
-			}
-		}
-		return AgentTokenResult{}, e.recordAgentTokenRefusal(ctx, t, AgentTokenLaunch, agentID, nil, wfRef, idem, err, "no such workflow in this account")
+		u := audit.GrantUse{Permission: AgentTokenLaunch, AgentID: agentID, WorkflowID: e.accountWorkflowRef(ctx, t.Account, workflowID), IdempotencyKey: idem}
+		return AgentTokenResult{}, e.recordAgentTokenRefusal(ctx, t, u, err, "no such workflow in this account")
 	}
 	agentID, err := e.tokenCaller(ctx, agentID)
 	if err != nil {
@@ -274,7 +271,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		return refuse(bad("a launch needs an Idempotency-Key header, so a retry never starts a second run"))
 	}
 	if !t.HasAction(AgentTokenLaunch) {
-		return refuse(forbidden("this agent approval token does not allow launch (it allows %s)", strings.Join(t.Actions, ", ")))
+		return refuse(forbidden("this agent approval token does not allow launch (it allows %s)", t.allows()))
 	}
 	if !uuidRe.MatchString(workflowID) {
 		return refuse(ErrNotFound)
@@ -308,7 +305,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		return refuse(bad("dependencyCondition goes with dependsOn: name the runs to wait for"))
 	}
 	hash := req.requestHash(workflowID, repo, condition)
-	if out, ok, err := agentTokenReplay(ctx, e.p, t.ID, AgentTokenLaunch, idem, hash); err != nil || ok {
+	if out, ok, err := agentTokenReplay(ctx, e.p, t, AgentTokenLaunch, idem, hash); err != nil || ok {
 		if err != nil {
 			return refuse(err)
 		}
@@ -334,7 +331,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if !slices.Contains(cur.LaunchTargets(), workflowID) {
 			return forbidden("this agent approval token cannot launch workflow %s", workflowID)
 		}
-		if prev, ok, err := agentTokenReplay(ctx, tx, cur.ID, AgentTokenLaunch, idem, hash); err != nil || ok {
+		if prev, ok, err := agentTokenReplay(ctx, tx, cur, AgentTokenLaunch, idem, hash); err != nil || ok {
 			out = prev
 			return err
 		}
@@ -401,10 +398,6 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, idempotency_key, request_hash, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10)`, cur.ID, cur.Account, runID, workflowID, AgentTokenLaunch, agentID, e.Now(), idem, hash, botTurnOf(ctx)); err != nil {
-			return err
-		}
 		state, err := workflowState(ctx, tx, cur.Account, workflowID)
 		if err != nil {
 			return err
@@ -412,14 +405,15 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		snap, _ := json.Marshal(state)
 		if err := RecordDirectWriteTx(ctx, tx, e.Now(), DirectWrite{Account: cur.Account, TokenID: cur.ID, TokenBotID: cur.BotID, AgentID: agentID, Grant: AgentTokenLaunch,
 			Operation: "run", Summary: input, Input: input, Repo: repo, WorkflowID: workflowID, RunID: runID, Before: snap, Proposed: snap, After: snap,
-			OwnerBotID: ownerBotID, OwnerBotSlug: ownerBotSlug}); err != nil {
+			OwnerBotID: ownerBotID, OwnerBotSlug: ownerBotSlug, Use: audit.GrantUse{At: e.Now(), Account: cur.Account, TokenID: cur.ID, Permission: AgentTokenLaunch, AgentID: agentID,
+				RunID: runID, WorkflowID: workflowID, TurnID: botTurnID(ctx), IdempotencyKey: idem, RequestHash: hash}}); err != nil {
 			return err
 		}
 		out = AgentTokenResult{RunID: runID, WorkflowID: workflowID, Note: note}
 		return nil
 	})
 	if isIdempotencyRace(err) {
-		prev, ok, rerr := agentTokenReplay(ctx, e.p, t.ID, AgentTokenLaunch, idem, hash)
+		prev, ok, rerr := agentTokenReplay(ctx, e.p, t, AgentTokenLaunch, idem, hash)
 		if rerr == nil && ok {
 			return prev, nil
 		}
@@ -448,7 +442,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req AgentTokenCreateRequest, idem, agentID string) (AgentTokenResult, error) {
 	idem, ierr := CleanIdempotencyKey(idem)
 	refuse := func(err error) (AgentTokenResult, error) {
-		return AgentTokenResult{}, e.recordAgentTokenRefusal(ctx, t, AgentTokenCreate, agentID, nil, nil, idem, err, "not found")
+		return AgentTokenResult{}, e.recordAgentTokenRefusal(ctx, t, audit.GrantUse{Permission: AgentTokenCreate, AgentID: agentID, IdempotencyKey: idem}, err, "not found")
 	}
 	agentID, err := e.tokenCaller(ctx, agentID)
 	if err != nil {
@@ -458,7 +452,7 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		return refuse(ierr)
 	}
 	if !t.HasAction(AgentTokenCreate) {
-		return refuse(forbidden("this agent approval token does not allow create (it allows %s)", strings.Join(t.Actions, ", ")))
+		return refuse(forbidden("this agent approval token does not allow create (it allows %s)", t.allows()))
 	}
 	d := req.Definition
 	switch {
@@ -468,11 +462,11 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		return refuse(forbidden("a workflow an agent creates cannot allow triggering via API: propose that for Zach to approve"))
 	}
 	if why := beyondPreapproval(nil, &WorkflowState{Definition: d}); why != "" {
-		return refuse(forbidden("a token does not make this workflow: %s, which only the owner approves: propose it (intelligence workflow propose)", why))
+		return refuse(forbidden("a token does not make this workflow: %s, which only the owner approves: propose it (intelligence workflow propose)", audit.Words(why)))
 	}
 	canon, _ := json.Marshal(req)
 	hash := agentTokenRequestHash(string(canon))
-	if out, ok, err := agentTokenReplay(ctx, e.p, t.ID, AgentTokenCreate, idem, hash); err != nil || ok {
+	if out, ok, err := agentTokenReplay(ctx, e.p, t, AgentTokenCreate, idem, hash); err != nil || ok {
 		if err != nil {
 			return refuse(err)
 		}
@@ -490,7 +484,7 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		if !cur.HasAction(AgentTokenCreate) {
 			return forbidden("this agent approval token does not allow create")
 		}
-		if prev, ok, err := agentTokenReplay(ctx, tx, cur.ID, AgentTokenCreate, idem, hash); err != nil || ok {
+		if prev, ok, err := agentTokenReplay(ctx, tx, cur, AgentTokenCreate, idem, hash); err != nil || ok {
 			out = prev
 			return err
 		}
@@ -507,20 +501,18 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, workflow_id, action, agent_id, at, allowed, idempotency_key, request_hash)
-			VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8)`, cur.ID, cur.Account, id, AgentTokenCreate, agentID, e.Now(), idem, hash); err != nil {
-			return err
-		}
 		snap, _ := json.Marshal(made)
 		if err := RecordDirectWriteTx(ctx, tx, e.Now(), DirectWrite{Account: cur.Account, TokenID: cur.ID, AgentID: agentID, Grant: AgentTokenCreate,
-			Operation: "create", Summary: "Make the workflow " + made.Name, WorkflowID: id, Proposed: snap, After: snap}); err != nil {
+			Operation: "create", Summary: "Make the workflow " + made.Name, WorkflowID: id, Proposed: snap, After: snap,
+			Use: audit.GrantUse{At: e.Now(), Account: cur.Account, TokenID: cur.ID, Permission: AgentTokenCreate, AgentID: agentID,
+				WorkflowID: id, IdempotencyKey: idem, RequestHash: hash}}); err != nil {
 			return err
 		}
 		out = AgentTokenResult{WorkflowID: id}
 		return nil
 	})
 	if isIdempotencyRace(err) {
-		prev, ok, rerr := agentTokenReplay(ctx, e.p, t.ID, AgentTokenCreate, idem, hash)
+		prev, ok, rerr := agentTokenReplay(ctx, e.p, t, AgentTokenCreate, idem, hash)
 		if rerr == nil && ok {
 			return prev, nil
 		}

@@ -354,8 +354,8 @@ func (f *runsFixture) startedFor(titles ...string) (runs []string) {
 	token := f.str(`SELECT id::text FROM agent_approval_tokens LIMIT 1`)
 	for _, title := range titles {
 		run := f.owned(title)
-		f.exec(`INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, 'launch', 'agent-main', $5, true, $6)`, token, f.ann, run, f.workflow, f.clock.Now(), turn)
+		f.exec(`INSERT INTO audit (grant_id, account_id, run_id, action, permission, agent_id, at, actor_kind, turn_id)
+			VALUES ($1, $2, $3, 'grant.use', 'launch', 'agent-main', $4, 'bot_turn', $5)`, token, f.ann, run, f.clock.Now(), turn)
 		runs = append(runs, run)
 	}
 	f.says(turn, "Started.")

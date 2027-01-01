@@ -173,7 +173,7 @@ func TestDevboxSpendLimitsAPI(t *testing.T) {
 		t.Errorf("after clearing = %+v, want the server's $75 and $2.50 a box", l)
 	}
 
-	code, sr := sqlPost(t, h, q(`SELECT limit_name, old_usd, new_usd, changed_by, changed_at IS NOT NULL FROM devbox_spend_limit_changes ORDER BY id`))
+	code, sr := sqlPost(t, h, q(`SELECT limit_name, old_value, new_value, changed_by, changed_at IS NOT NULL FROM devbox_spend_limit_history WHERE unit = 'usd' ORDER BY changed_at`))
 	b, _ := json.Marshal(sr.Rows)
 	if want := `[["monthly",null,4,"someone",true],["monthly",4,1000,"someone",true],["box",null,2.5,"someone",true],["monthly",1000,null,"someone",true]]`; code != http.StatusOK || string(b) != want {
 		t.Errorf("history in SQL = %d %s, want %s", code, b, want)

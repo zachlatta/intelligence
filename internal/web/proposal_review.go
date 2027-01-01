@@ -787,6 +787,19 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	})
 }
 
+// proposalEventsSQL is what became of proposal $1, oldest first. Why it was rejected is on the proposal, and on its
+// reopening once it was reopened.
+const proposalEventsSQL = `SELECT k.kind, coalesce(e.data->>'actor', ''), e.agent_id, coalesce(e.grant_id::text, ''), coalesce((e.data->>'revision')::int, 0),
+		coalesce(CASE k.kind
+			WHEN 'rejected' THEN coalesce((SELECT o.reject_reason FROM workflow_proposal_reopens o WHERE o.proposal_id = p.id AND o.rejected_at = e.at LIMIT 1), p.reject_reason)
+			WHEN 'withdrawn' THEN p.withdraw_reason
+			WHEN 'approved' THEN CASE WHEN p.pre_approval = 'own_routine' THEN 'Approved in advance: a bot may change its own routines' END END, ''),
+		(e.data->>'on_behalf_of')::boolean, e.at, CASE WHEN k.kind = 'approved' THEN p.auto_approved_action ELSE '' END
+	FROM workflow_proposals p JOIN audit e ON e.account_id = $2 AND e.object_kind = 'workflow_proposal' AND e.object_id = $1::uuid::text
+		AND e.action IN ('request.decided', 'request.edited', 'request.undone', 'request.reopened')
+	CROSS JOIN LATERAL (SELECT coalesce(e.data->>'decision', substr(e.action, 9)) AS kind) k
+	WHERE p.id = $1 ORDER BY e.id`
+
 func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
@@ -833,9 +846,7 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		rows, err = v.pool.Query(r.Context(), `SELECT kind, actor, actor_agent_id, coalesce(agent_token_id::text, ''), coalesce(revision, 0), reason, on_behalf_of, at,
-				CASE WHEN kind = 'approved' THEN (SELECT p.auto_approved_action FROM workflow_proposals p WHERE p.id = proposal_id) ELSE '' END
-			FROM workflow_proposal_events WHERE proposal_id = $1 ORDER BY id`, id)
+		rows, err = v.pool.Query(r.Context(), proposalEventsSQL, id, v.acct.ID)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return

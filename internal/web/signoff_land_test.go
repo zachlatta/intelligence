@@ -1211,7 +1211,7 @@ func TestAgentTokenDoesNotApproveItsOwnAgentsRun(t *testing.T) {
 			t.Errorf("approve with the token of %s = %d %s, want 403", agent, code, msg)
 		}
 	}
-	if n := countRows(t, g.d, `SELECT count(*) FROM agent_approval_token_uses WHERE run_id = $1 AND action = 'approve' AND NOT allowed AND refusal LIKE '%works in%'`, g.run); n != len(own) {
+	if n := countRows(t, g.d, `SELECT count(*) FROM audit WHERE action = 'grant.use' AND run_id = $1 AND permission = 'approve' AND result = 'refused' AND data->>'refusal' LIKE '%works in%'`, g.run); n != len(own) {
 		t.Errorf("%d refusals recorded, want %d", n, len(own))
 	}
 	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('reply', 'signoff_approved')`, g.run); n != 0 || runStatus(t, g.h, g.run) != workflow.Waiting {

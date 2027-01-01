@@ -18,14 +18,14 @@ import (
 // eligibleHosts, newRunHost and offDevbox here, and in internal/devbox's detector), so a run no one
 // recorded stays on its own host. A person can still pick a box by name, once warned.
 
+const devboxNoLogins = "%s is a burst devbox: it has no PDW or vault login, and no other login of this account's. A run that needs one cannot finish there."
+
 // DevboxNoLogins is what a person is told before putting a run on burst devbox host.
-func DevboxNoLogins(host string) string {
-	return fmt.Sprintf("%s is a burst devbox: it has no PDW or vault login, and no other login of this account's. A run that needs one cannot finish there.", host)
-}
+func DevboxNoLogins(host string) string { return fmt.Sprintf(devboxNoLogins, host) }
 
 // unwarned refuses host, a burst devbox, named without WithDevboxAccepted.
 func unwarned(host string) error {
-	return conflict("%s Only the account's owner can use it anyway, by confirming that they read this (acceptNoLogins).", DevboxNoLogins(host))
+	return conflict(devboxNoLogins+" Only the account's owner can use it anyway, by confirming that they read this (acceptNoLogins).", host)
 }
 
 type devboxAcceptedKey struct{}
@@ -181,10 +181,10 @@ func (e *Engine) newRunHost(ctx context.Context, tx pgx.Tx, account int64, workf
 		return "", false, err
 	}
 	if home == "" {
-		return "", false, bad("%s This run may need a login, and %s.", DevboxNoLogins(host), why)
+		return "", false, bad(devboxNoLogins+" This run may need a login, and %s.", host, why)
 	}
 	if home != host && d.Project.TreeSource != nil {
-		return "", false, bad("%s Set this workflow to a permanent host.", DevboxNoLogins(host))
+		return "", false, bad(devboxNoLogins+" Set this workflow to a permanent host.", host)
 	}
 	return home, false, nil
 }

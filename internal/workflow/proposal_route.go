@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // proposalApproval is the same authorization decision at filing and at execution.
@@ -25,7 +27,7 @@ func checkProposalGrant(cur AgentToken, now time.Time) error {
 		return ErrAgentTokenInvalid
 	}
 	if !cur.HasAction(AgentTokenProposalApprove) {
-		return forbidden("this agent approval token does not allow %s (it allows %s)", AgentTokenProposalApprove, strings.Join(cur.Actions, ", "))
+		return forbidden("this agent approval token does not allow %s (it allows %s)", audit.Words(AgentTokenProposalApprove), cur.allows())
 	}
 	return nil
 }
@@ -62,7 +64,7 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 		return errChannelPostOwnerOnly
 	}
 	if isPrivilegedProposal(p.operation) && !cur.HasAction(AgentTokenProposalApprovePrivileged) {
-		return forbidden("approving a %s proposal (creating or changing a workflow, bot, schedule, secret, or token) requires the separate %s permission", p.operation, AgentTokenProposalApprovePrivileged)
+		return forbidden("approving a %s proposal (creating or changing a workflow, bot, schedule, secret, or token) requires the separate %s permission", audit.Words(p.operation), audit.Words(AgentTokenProposalApprovePrivileged))
 	}
 	if p.operation == OpScheduleUpdate || IsScheduleAction(p.operation) {
 		return errScheduleUpdateOwnerOnly
@@ -70,7 +72,7 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 	if IsTargetOperation(p.operation) && cur.BotID != "" {
 		// A bot's session never edits or deletes bots directly (bot_edit, bot_delete and
 		// bot_unarchive are refused for it), so it never approves a bot lifecycle change either.
-		return forbidden("a bot's agent session cannot approve a %s proposal: the owner, or an agent token granted %s, approves changes to bots, their routines, model groups and plans", p.operation, AgentTokenProposalApprovePrivileged)
+		return forbidden("a bot's agent session cannot approve a %s proposal: the owner, or an agent token granted %s, approves changes to bots, their routines, model groups and plans", audit.Words(p.operation), audit.Words(AgentTokenProposalApprovePrivileged))
 	}
 
 	if err := who.checkKnown(p.by); err != nil {
@@ -333,9 +335,9 @@ func (e *Engine) PassProposal(ctx context.Context, t AgentToken, id string, rev 
 		var wid *string
 		var replay, waiting bool
 		err = tx.QueryRow(ctx, `SELECT p.workflow_id::text, coalesce(d.session_id::text,''),
-  EXISTS(SELECT 1 FROM agent_approval_token_uses u
-    WHERE u.account_id=p.account_id AND u.proposal_id=p.id AND u.token_id=d.session_id
-      AND u.action='proposal-pass' AND u.allowed AND u.bot_turn_id=$4
+  EXISTS(SELECT 1 FROM audit u
+    WHERE u.account_id=p.account_id AND u.action='grant.use' AND u.request_id=p.id AND u.grant_id=d.session_id
+      AND u.permission='proposal-pass' AND u.result='done' AND u.turn_id=$4
       AND u.at=d.released_at AND d.pass_reason=$5 AND d.bot_id=$6),
   EXISTS(SELECT 1 FROM workflow_proposal_bot_waits w WHERE w.proposal_id=p.id AND w.revision=p.revision)
  FROM workflow_proposals p JOIN workflow_proposal_status s ON s.id=p.id
@@ -365,14 +367,11 @@ func (e *Engine) PassProposal(ctx context.Context, t AgentToken, id string, rev 
 		if _, err = tx.Exec(ctx, `UPDATE workflow_proposal_routes SET released_at=$3,pass_reason=$4 WHERE proposal_id=$1 AND revision=$2`, id, rev, now, reason); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count=use_count+1,last_used_at=$2 WHERE id=$1`, cur.ID, now); err != nil {
-			return err
+		used := audit.GrantUse{At: now, Account: cur.Account, TokenID: cur.ID, Permission: "proposal-pass", AgentID: agentID, RequestID: id}
+		if wid != nil {
+			used.WorkflowID = *wid
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses
-			(token_id, account_id, workflow_id, proposal_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, 'proposal-pass', $5, $6, true, $7)`,
-			cur.ID, cur.Account, wid, id, agentID, now, botTurnOf(ctx))
-		return err
+		return usedTokenTx(ctx, tx, used)
 	})
 	if err != nil && !errors.Is(err, ErrAgentTokenInvalid) {
 		return refuse(err)

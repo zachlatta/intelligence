@@ -95,7 +95,9 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		}
 	}
 	now := e.Now()
-	if _, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_reopens(proposal_id,actor,question_id,rejected_at,reopened_at) VALUES($1,$2,$3,$4,$5)`, id, actor, question, rejected, now); err != nil {
+	// Why it was rejected is kept here: the next rejection writes over it on the proposal.
+	if _, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_reopens(proposal_id,actor,question_id,rejected_at,reopened_at,reject_reason)
+		SELECT id,$2,$3,$4,$5,coalesce(reject_reason,'') FROM workflow_proposals WHERE id=$1`, id, actor, question, rejected, now); err != nil {
 		return err
 	}
 	// Reopening is an owner review of the same revision.
@@ -106,7 +108,5 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 	if _, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='pending',decided_at=NULL,decided_by='',decided_agent_token_id=NULL,decided_agent_id='',advisor_woken_revision=0,advisor_woken_at=NULL,advisor_wake_attempts=0 WHERE id=$1`, id); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
-		VALUES ($1, $2, 'reopened', $3, false, $4, $5)`, id, account, actor, now, audit.Caller(ctx))
-	return err
+	return audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "reopened", Actor: actor})
 }

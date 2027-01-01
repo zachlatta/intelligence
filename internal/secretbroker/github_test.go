@@ -52,7 +52,7 @@ func (f fixture) landLease(t *testing.T, account int64, repo, run string, ttl ti
 
 func (f fixture) noRowHolds(t *testing.T, secret string) {
 	t.Helper()
-	for _, tbl := range []string{"secret_github_tokens", "secret_events", "derived_credentials", "secret_catalog", "secret_broker_roots"} {
+	for _, tbl := range []string{"secret_github_tokens", "audit", "derived_credentials", "secret_catalog", "secret_broker_roots"} {
 		var n int
 		if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` x WHERE strpos(to_jsonb(x)::text, $1) > 0`, secret).Scan(&n); err != nil {
 			t.Fatal(err)
@@ -348,7 +348,7 @@ func TestGitHubTokensAreDeletedOnCascadeRevoke(t *testing.T) {
 		t.Fatalf("swept again %d %v", n, err)
 	}
 	var revokes int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE kind = 'revoke' AND derived_credential_id = $1`, got.CredentialID).Scan(&revokes); err != nil || revokes != 2 {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'secret.revoke' AND data->>'derived_credential_id' = $1`, got.CredentialID).Scan(&revokes); err != nil || revokes != 2 {
 		t.Fatalf("revoke events %d %v", revokes, err)
 	}
 }

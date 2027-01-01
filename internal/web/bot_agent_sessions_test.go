@@ -160,8 +160,8 @@ func TestBotAgentSessionManagesRuns(t *testing.T) {
 		t.Fatalf("orchestrator message does not name the bot: %s", cmd.Args)
 	}
 	succeed(t, host, cmd, `{}`)
-	code, res = sqlPost(t, h, q(`SELECT string_agg(action || ':' || allowed || ':' || agent_id || ':' || coalesce(bot_turn_id::text, ''), '|' ORDER BY id)
-		FROM agent_approval_token_uses WHERE token_id = `+sqlString(asked.ID)+` AND allowed`))
+	code, res = sqlPost(t, h, q(`SELECT string_agg(permission || ':' || (result = 'done') || ':' || agent_id || ':' || coalesce(turn_id::text, ''), '|' ORDER BY id)
+		FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(asked.ID)+` AND result = 'done'`))
 	want := "launch:true:bot:example-bot:" + turn + "|approve:true:bot:example-bot:" + turn
 	if code != http.StatusOK || res.Rows[0][0] != want {
 		t.Fatalf("uses = %d %+v, want %s", code, res.Rows, want)

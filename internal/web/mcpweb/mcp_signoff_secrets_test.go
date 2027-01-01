@@ -177,7 +177,7 @@ func TestMCPSignoffWithSecretsInline(t *testing.T) {
 	if !strings.Contains(cmd, "explicitly approved") || !strings.Contains(cmd, "intelligence secret env --run "+g.run) || !strings.Contains(cmd, "Ship it") {
 		t.Errorf("orchestrator message = %q", cmd)
 	}
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(a::text, ' '), '') FROM signoff_inline_attempts a`).Scan(&attempts); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(a::text, ' '), '') FROM audit a`).Scan(&attempts); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := signoffPanel(t, g.h, g.shown.EmbedURL+"&decided=approve")
@@ -225,7 +225,7 @@ func TestMCPSignoffSecretsRefusals(t *testing.T) {
 	}
 	g.refused(t, "right password, locked out", "approve", g.form(t, nil), "locked")
 	var attempts string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT string_agg(a::text, ' ') FROM signoff_inline_attempts a`).Scan(&attempts); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT string_agg(a::text, ' ') FROM audit a`).Scan(&attempts); err != nil {
 		t.Fatal(err)
 	}
 	assertNoLeak(t, g.d, g.run, map[string]string{"attempts": attempts, "logs": logs()}, slotToken, "NEVER_LEAK_PEM", testPassword)

@@ -374,7 +374,7 @@ func TestBoundsEndSchedules(t *testing.T) {
 		}
 		var rows int
 		var reason string
-		if err := f.pool.QueryRow(f.ctx, `SELECT count(*), coalesce(max(summary->>'reason'), '') FROM audit_events
+		if err := f.pool.QueryRow(f.ctx, `SELECT count(*), coalesce(max(data->>'reason'), '') FROM audit
 			WHERE action = 'workflow_schedule.auto_end' AND object_id = $1 AND actor_kind = 'server' AND account_id = $2`, tt.id, f.account).Scan(&rows, &reason); err != nil {
 			t.Fatal(err)
 		}
@@ -404,10 +404,10 @@ func TestUpdatesSayWhatChanged(t *testing.T) {
 			t.Fatal(err)
 		}
 		var fields, before, after, all string
-		if err := f.pool.QueryRow(f.ctx, `SELECT coalesce((SELECT string_agg(c, ',') FROM jsonb_array_elements_text(summary->'changed_fields') c), ''),
-				concat_ws('/', summary->'before'->>'overlap', coalesce(summary->'before'->>'max_runs', 'none'), summary->'before'->>'queue_priority'),
-				concat_ws('/', summary->'after'->>'overlap', coalesce(summary->'after'->>'max_runs', 'none'), summary->'after'->>'queue_priority'), summary::text
-			FROM audit_events WHERE action = 'workflow_schedule.update' AND object_id = $1 ORDER BY id DESC LIMIT 1`, id).Scan(&fields, &before, &after, &all); err != nil {
+		if err := f.pool.QueryRow(f.ctx, `SELECT coalesce((SELECT string_agg(c, ',') FROM jsonb_array_elements_text(data->'changed_fields') c), ''),
+				concat_ws('/', data->'before'->>'overlap', coalesce(data->'before'->>'max_runs', 'none'), data->'before'->>'queue_priority'),
+				concat_ws('/', data->'after'->>'overlap', coalesce(data->'after'->>'max_runs', 'none'), data->'after'->>'queue_priority'), data::text
+			FROM audit WHERE action = 'workflow_schedule.update' AND object_id = $1 ORDER BY id DESC LIMIT 1`, id).Scan(&fields, &before, &after, &all); err != nil {
 			t.Fatal(err)
 		}
 		if fields != tt.fields || strings.Contains(all, "SECRET WORDS") {

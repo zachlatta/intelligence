@@ -476,9 +476,9 @@ const openForRun = `(q.state='open' AND NOT coalesce(` + openedSince + `r.finish
 // turn's own, then the newest. Retain the launcher if none are open.
 const askedTurnOfRun = `SELECT t.id AS launch_id, t.bot_id, t.thread_id, l.asked_message_id, t.goal_id,
 				` + stoppedLauncher + ` AS stopped FROM (
-				SELECT coalesce(u.bot_turn_id, (SELECT bt.id FROM bot_turns bt WHERE bt.account_id = u.account_id AND bt.agent_id <> '' AND bt.agent_id = u.agent_id
+				SELECT coalesce(u.turn_id, (SELECT bt.id FROM bot_turns bt WHERE bt.account_id = u.account_id AND bt.agent_id <> '' AND bt.agent_id = u.agent_id
 					AND bt.created_at <= u.at ORDER BY bt.created_at DESC,bt.id LIMIT 1)) AS id, u.at
-				FROM agent_approval_token_uses u WHERE u.run_id = r.id AND u.action = 'launch' AND u.allowed
+				FROM audit u WHERE u.run_id = r.id AND u.action = 'grant.use' AND u.permission = 'launch' AND u.result = 'done'
 				UNION ALL
 				SELECT k.turn_id,p.created_at FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 					CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
@@ -752,11 +752,11 @@ func (e *Engine) tellSilentEnds(ctx context.Context, ids []int64) error {
 		  AND NOT EXISTS (SELECT 1 FROM bot_routines r WHERE r.asked_message_id = m.id AND r.status IN ('active', 'pending_approval') AND r.next_at IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM agent_approval_tokens k JOIN bot_turns s ON s.id = k.requested_bot_turn_id WHERE s.asked_message_id = m.id AND k.status = 'pending' AND k.request_expires_at > $3)
 		  AND NOT EXISTS (SELECT 1 FROM public.bot_request_turn_links(m.id,NULL) l JOIN bot_turns s ON s.id=l.turn_id
-			JOIN agent_approval_token_uses u ON s.account_id=u.account_id AND (s.id=u.bot_turn_id OR u.bot_turn_id IS NULL
+			JOIN audit u ON s.account_id=u.account_id AND (s.id=u.turn_id OR u.turn_id IS NULL
 				AND s.agent_id<>'' AND s.agent_id=u.agent_id AND s.id=(SELECT a.id FROM bot_turns a
 					WHERE a.account_id=u.account_id AND a.agent_id=u.agent_id AND a.agent_id<>'' AND a.created_at<=u.at
 					ORDER BY a.created_at DESC,a.id LIMIT 1))
-			JOIN workflow_runs r ON r.id=u.run_id WHERE l.work_from<=u.at AND u.action='launch' AND u.allowed AND ` + runOpen + `)
+			JOIN workflow_runs r ON r.id=u.run_id WHERE l.work_from<=u.at AND u.action='grant.use' AND u.permission='launch' AND u.result='done' AND ` + runOpen + `)
 		  AND NOT EXISTS (SELECT 1 FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 				CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
 			JOIN public.bot_request_turn_links(m.id,NULL) l ON l.turn_id=k.turn_id LEFT JOIN workflow_runs r ON r.id=p.started_run_id

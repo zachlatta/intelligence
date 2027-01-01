@@ -130,19 +130,19 @@ func TestAgentApprovalTokensSchemaViewAndRLS(t *testing.T) {
 		t.Errorf("agent_approval_token_status has %d hash columns, want 0", hashCols)
 	}
 
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, action, allowed, refusal)
-		VALUES ($1, $2, 'approve', false, 'out of scope'), ($3, $4, 'input', false, 'revoked')`, activeID, annID, bobRow, bobID); err != nil {
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO audit (grant_id, account_id, action, actor_kind, permission, result)
+		VALUES ($1, $2, 'grant.use', 'agent_token', 'approve', 'refused'), ($3, $4, 'grant.use', 'agent_token', 'input', 'refused')`, activeID, annID, bobRow, bobID); err != nil {
 		t.Fatalf("insert uses: %v", err)
 	}
 	var uses int
-	if err := annPool.QueryRow(ctx, `SELECT count(*) FROM agent_approval_token_uses`).Scan(&uses); err != nil {
+	if err := annPool.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'grant.use'`).Scan(&uses); err != nil {
 		t.Fatal(err)
 	}
 	if uses != 1 {
 		t.Errorf("ann reads %d token uses, want 1 (her own)", uses)
 	}
 
-	for _, stmt := range []string{`DELETE FROM agent_approval_tokens`, `UPDATE agent_approval_tokens SET revoked_at = now()`, `DELETE FROM agent_approval_token_uses`} {
+	for _, stmt := range []string{`DELETE FROM agent_approval_tokens`, `UPDATE agent_approval_tokens SET revoked_at = now()`, `DELETE FROM audit`} {
 		if _, err := annPool.Exec(ctx, stmt); err == nil {
 			t.Errorf("read-only account role ran %q", stmt)
 		}
@@ -168,7 +168,7 @@ func TestAgentApprovalTokensSchemaViewAndRLS(t *testing.T) {
 		t.Fatalf("proposal lifecycle actions refused: %v", err)
 	}
 
-	// workflow_proposal_revisions and workflow_proposal_events are RLS-isolated and read-only.
+	// workflow_proposal_revisions are RLS-isolated and read-only.
 	var annProp, bobProp string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, summary, created_at, expires_at)
 		VALUES ($1, 'host:h1', 'create', 'Ann prop', now(), now() + interval '1 day') RETURNING id::text`, annID).Scan(&annProp); err != nil {
@@ -182,20 +182,11 @@ func TestAgentApprovalTokensSchemaViewAndRLS(t *testing.T) {
 		VALUES ($1, $2, 1, 'Ann rev'), ($3, $4, 1, 'Bob rev')`, annProp, annID, bobProp, bobID); err != nil {
 		t.Fatalf("insert proposal revisions: %v", err)
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of)
-		VALUES ($1, $2, 'edited', 'agent:a', true), ($3, $4, 'edited', 'agent:b', true)`, annProp, annID, bobProp, bobID); err != nil {
-		t.Fatalf("insert proposal events: %v", err)
-	}
-	var revCount, evCount int
+	var revCount int
 	if err := annPool.QueryRow(ctx, `SELECT count(*) FROM workflow_proposal_revisions`).Scan(&revCount); err != nil || revCount != 1 {
 		t.Fatalf("ann sees %d revisions (err=%v), want 1", revCount, err)
 	}
-	if err := annPool.QueryRow(ctx, `SELECT count(*) FROM workflow_proposal_events`).Scan(&evCount); err != nil || evCount != 1 {
-		t.Fatalf("ann sees %d events (err=%v), want 1", evCount, err)
-	}
-	for _, stmt := range []string{`DELETE FROM workflow_proposal_revisions`, `DELETE FROM workflow_proposal_events`} {
-		if _, err := annPool.Exec(ctx, stmt); err == nil {
-			t.Errorf("read-only account role ran %q", stmt)
-		}
+	if _, err := annPool.Exec(ctx, `DELETE FROM workflow_proposal_revisions`); err == nil {
+		t.Error("read-only account role deleted proposal revisions")
 	}
 }

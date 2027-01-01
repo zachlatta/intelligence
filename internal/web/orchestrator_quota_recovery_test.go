@@ -454,7 +454,7 @@ func TestOrchestratorQuotaHistoryAndSecret(t *testing.T) {
 			t.Errorf("untrusted fetch by %q returned %d", agent, rec.Code)
 		}
 	}
-	if n := oneRow(t, f.h, "SELECT count(*) FROM workflow_run_secret_fetches")[0]; n != float64(2) {
+	if n := oneRow(t, f.h, "SELECT count(*) FROM audit WHERE action = 'run.secret_fetched'")[0]; n != float64(2) {
 		t.Error("unexpected secret fetch")
 	}
 }

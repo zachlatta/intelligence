@@ -113,9 +113,9 @@ FROM (VALUES
 	(38, true, 'c0000000-0000-4000-8000-000000000002', 'system', 'replaced by the bot''s agent session a0000000-0000-4000-8000-000000000036', 'Answer the gauge runs this week.')
 ) v(n, ok, bot, ended_by, why, reason);
 
-INSERT INTO agent_approval_token_uses (token_id, account_id, agent_id, action, allowed, refusal, run_id, workflow_id, proposal_id, bot_id, at)
-SELECT ('a0000000-0000-4000-8000-0000000000' || tok)::uuid, (SELECT min(id) FROM accounts), agent, action, refusal = '', refusal, ('d0000000-0000-4000-8000-00000000000' || run)::uuid,
-	('b0000000-0000-4000-8000-00000000000' || wf)::uuid, ('e0000000-0000-4000-8000-00000000000' || prop)::uuid, ('c0000000-0000-4000-8000-00000000000' || bot)::uuid, now() - mins * interval '1 minute'
+INSERT INTO audit (action, actor_kind, grant_id, account_id, agent_id, permission, result, data, run_id, request_id, bot_id, at)
+SELECT 'grant.use', 'agent_token', ('a0000000-0000-4000-8000-0000000000' || tok)::uuid, (SELECT min(id) FROM accounts), agent, action, CASE WHEN refusal = '' THEN 'done' ELSE 'refused' END,
+	jsonb_strip_nulls(jsonb_build_object('refusal', nullif(refusal, ''), 'workflow_id', 'b0000000-0000-4000-8000-00000000000' || wf)), ('d0000000-0000-4000-8000-00000000000' || run)::uuid, ('e0000000-0000-4000-8000-00000000000' || prop)::uuid, ('c0000000-0000-4000-8000-00000000000' || bot)::uuid, now() - mins * interval '1 minute'
 FROM (VALUES
 	(12, 'demo-2', 'launch', '', 2, 2, NULL, NULL, 6), (19, 'demo-3', 'proposal-approve', '', NULL, 4, 1, NULL, 14),
 	(13, '', 'launch', 'this token may launch only in github.com/example/garden', NULL, 6, NULL, NULL, 21), (15, '', 'reply', '', 1, 1, NULL, NULL, 35),

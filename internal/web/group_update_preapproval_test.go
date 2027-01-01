@@ -28,18 +28,19 @@ func (f *groupFixture) claiming(items ...map[string]any) string {
 }
 
 // refusedOrWaits proposes items with token: claimed it is refused, logged with why and not filed, and unclaimed
-// it waits for the owner. Neither changes anything.
+// it waits for the owner. Neither changes anything. The log has why without the name of a workflow.
 func (f *groupFixture) refusedOrWaits(name, tokenID, token, why string, items ...map[string]any) {
 	f.t.Helper()
 	filed := func() int { return needsValue[int](f.t, f.d, `SELECT count(*)::int FROM workflow_proposals`) }
-	before, logged := filed(), refusedUses(f.t, f.d, tokenID, why)
+	log := strings.Replace(why, groupNames[1], "…", 1)
+	before, logged := filed(), refusedUses(f.t, f.d, tokenID, log)
 	if _, raw := proposeWith(f.t, f.h, f.claiming(items...), f.withFiler(token), http.StatusForbidden); !strings.Contains(raw, why) {
 		f.t.Errorf("%s: claimed = %s, want %q", name, raw, why)
 	}
 	if n := filed(); n != before {
 		f.t.Errorf("%s: a refused claim left %d proposals", name, n-before)
 	}
-	if n := refusedUses(f.t, f.d, tokenID, why); n != logged+1 {
+	if n := refusedUses(f.t, f.d, tokenID, log); n != logged+1 {
 		f.t.Errorf("%s: %d refusals in the token's log, want 1", name, n-logged)
 	}
 	out, raw := proposeWith(f.t, f.h, proposalJSON(f.t, f.request(items...)), f.withFiler(token), http.StatusCreated)
@@ -73,7 +74,7 @@ func TestGroupUpdatePreapprovedWorkflowsApplyTogether(t *testing.T) {
 		t.Error("who acted, the grant and the snapshots are not on record")
 	}
 	uses := func() int {
-		return scalar[int](t, f.d, `SELECT count(*)::int FROM agent_approval_token_uses WHERE proposal_id = $1 AND allowed AND action = 'proposal-auto-approve-privileged'`, out.ID)
+		return scalar[int](t, f.d, `SELECT count(*)::int FROM audit WHERE action = 'grant.use' AND request_id = $1 AND result = 'done' AND permission = 'proposal-auto-approve-privileged'`, out.ID)
 	}
 	if n := uses(); n != 1 {
 		t.Errorf("%d uses recorded, want 1", n)

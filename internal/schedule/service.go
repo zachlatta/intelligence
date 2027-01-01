@@ -70,26 +70,30 @@ const (
 type Error struct {
 	Status int
 	Msg    string
-	Stale  bool   // the schedule changed since the version the caller read (asSeen)
-	Code   string // identifies overlap and EndFromRun refusals
+	Stale  bool        // the schedule changed since the version the caller read (asSeen)
+	Code   string      // identifies overlap and EndFromRun refusals
+	Reason audit.Words // Msg without what whoever asked wrote (audit.Reason)
 }
 
 func (e *Error) Error() string { return e.Msg }
 
+// AuditReason is why, as audit keeps it.
+func (e *Error) AuditReason() audit.Words { return e.Reason }
+
+func refusal(status int, format string, a ...any) *Error {
+	return &Error{Status: status, Msg: fmt.Sprintf(format, a...), Reason: audit.Reason(format, a...)}
+}
+
 // ErrNotFound: no such schedule in the account.
 var ErrNotFound = &Error{Status: 404, Msg: "no such schedule in this account"}
 
-func bad(format string, a ...any) error { return &Error{Status: 400, Msg: fmt.Sprintf(format, a...)} }
-func forbidden(format string, a ...any) error {
-	return &Error{Status: 403, Msg: fmt.Sprintf(format, a...)}
-}
+func bad(format string, a ...any) error       { return refusal(400, format, a...) }
+func forbidden(format string, a ...any) error { return refusal(403, format, a...) }
 
 // ErrUnseen refuses a browser that acts on a schedule waiting for approval and does not name the version it read.
 var ErrUnseen = &Error{Status: 400, Msg: "name the version of the schedule you read: reload the page and review it again"}
 
-func conflict(format string, a ...any) error {
-	return &Error{Status: 409, Msg: fmt.Sprintf(format, a...)}
-}
+func conflict(format string, a ...any) error { return refusal(409, format, a...) }
 
 // Actor is who changes a schedule: a signed-in browser (Zach) or a host's key (an agent).
 type Actor struct {
@@ -1244,9 +1248,9 @@ func (s *Service) KeepModelShown(ctx context.Context, account int64, actor Actor
 // (internal/web/ts/mcp_app.ts) reads the same.
 const neverApproved = `s.status IN ('pending_approval','paused') AND s.approved_at IS NULL AND s.pending_model IS NULL AND s.fired_count = 0
 	AND NOT EXISTS (SELECT 1 FROM workflow_schedule_firings f WHERE f.schedule_id = s.id)
-	AND EXISTS (SELECT 1 FROM audit_events e WHERE e.account_id = s.account_id AND e.object_type = 'workflow_schedule' AND e.object_id = s.id::text
+	AND EXISTS (SELECT 1 FROM audit e WHERE e.account_id = s.account_id AND e.object_kind = 'workflow_schedule' AND e.object_id = s.id::text
 		AND e.action = 'workflow_schedule.create' AND e.actor_kind <> 'browser')
-	AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.account_id = s.account_id AND e.object_type = 'workflow_schedule' AND e.object_id = s.id::text
+	AND NOT EXISTS (SELECT 1 FROM audit e WHERE e.account_id = s.account_id AND e.object_kind = 'workflow_schedule' AND e.object_id = s.id::text
 		AND e.result = 'done' AND e.action IN ('workflow_schedule.approve', 'workflow_schedule.approve_model', 'workflow_schedule.resume'))`
 
 // DeleteNeverApproved deletes the schedule exactly as it was shown, only while it waits for its first

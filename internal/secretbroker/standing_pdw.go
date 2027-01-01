@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -172,12 +174,12 @@ func lockGrants(ctx context.Context, tx pgx.Tx) error {
 }
 
 func (a *Admin) policyEvent(ctx context.Context, tx pgx.Tx, account int64, by, action, grant, scope string, detail map[string]any, at time.Time) error {
-	if detail == nil {
-		detail = map[string]any{}
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO secret_policy_events (account_id, at, actor, action, grant_id, scope, detail, caller)
-		VALUES ($1, $2, $3, $4, $5::uuid, $6, $7, $8)`, account, at, by, action, grant, scope, detail, audit.Caller(ctx))
-	return err
+	summary := map[string]any{"actor": by, "scope": scope}
+	maps.Copy(summary, detail)
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: at, AccountID: audit.AccountID(account), Actor: audit.Actor{Kind: audit.ActorBrowser, ID: strings.TrimPrefix(by, "account:")}, Client: audit.Caller(ctx),
+		Action: "grant." + action, ObjectType: "secret_policy", ObjectID: strings.ToLower(grant), GrantID: grant, Summary: summary,
+	})
 }
 
 const standingScope = "read-only PDW through the /pdw/ proxy, no further approval, for every V2 workflow's runs created from now on (current and future workflows); stricter grants keep deciding"
@@ -259,7 +261,7 @@ func (a *Admin) EnableStandingPDWRead(ctx context.Context, account int64, by str
 				return ErrStale
 			}
 			moved = append(moved, gid)
-			if err := a.policyEvent(ctx, tx, account, by, "grant_superseded", gid,
+			if err := a.policyEvent(ctx, tx, account, by, "superseded", gid,
 				"workflow "+e.Principal+": its runs created from now on follow standing read; earlier runs keep this grant",
 				map[string]any{"standing_grant_id": id, "approval": e.EffectiveApproval, "access": e.Access}, now); err != nil {
 				return err
@@ -438,7 +440,7 @@ func (a *Admin) revokeStanding(ctx context.Context, tx pgx.Tx, account int64, by
 	ids := []string{}
 	for _, g := range back {
 		ids = append(ids, g.id)
-		if err := a.policyEvent(ctx, tx, account, by, "grant_restored", g.id,
+		if err := a.policyEvent(ctx, tx, account, by, "restored", g.id,
 			"workflow "+g.principal+": its grant decides for its runs again, as it was", map[string]any{"standing_grant_id": id}, now); err != nil {
 			return err
 		}
@@ -469,8 +471,8 @@ func (b *Broker) standingApproval(ctx context.Context, q querier, r resolved, p 
 
 // Capabilities are what this broker enforces beyond what every broker does, as it reports them in
 // secret_broker_status: standing_v2_read, standing read-only PDW for V2 workflows;
-// standing_v2_full, standing full access over it.
-var Capabilities = []string{"standing_v2_read", "standing_v2_full"}
+// standing_v2_full, standing full access over it; audit, it records in audit from when its role may.
+var Capabilities = []string{"standing_v2_read", "standing_v2_full", "audit"}
 
 // ReportStatus records, for every account with PDW in its catalog, this broker's version and
 // capabilities and that it was seen now (rewritten at most once a minute while nothing changes),

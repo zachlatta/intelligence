@@ -148,7 +148,7 @@ func (e *Engine) saveVariants(ctx context.Context, tx pgx.Tx, account int64, sou
 		if _, _, err := e.applyWorkflowState(ctx, tx, account, id, current, &target); err != nil {
 			var ref *Refusal
 			if errors.As(err, &ref) {
-				return &Refusal{Conflict: ref.Conflict, Forbidden: ref.Forbidden, Msg: "its variant “" + current.Name + "” cannot take this change: " + ref.Msg}
+				return Refusal{Conflict: ref.Conflict, Forbidden: ref.Forbidden}.saying("its variant “%s” cannot take this change: %s", current.Name, ref)
 			}
 			return err
 		}

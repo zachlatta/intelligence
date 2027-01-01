@@ -138,7 +138,7 @@ func TestTooLateAfterIsCheckedAndCleared(t *testing.T) {
 	keeps("cleared", got, err, nil)
 	got, err = update(RoutineSpec{At: in(5 * time.Hour), TooLateAfter: in(6 * time.Hour)})
 	keeps("both moved", got, err, in(6*time.Hour))
-	if n := f.d.Owner.QueryRow(f.ctx, `SELECT 1 FROM audit_events WHERE action = 'bot_routine.update' AND summary->'changed_fields' ? 'tooLateAfter' LIMIT 1`).Scan(new(int)); n != nil {
+	if n := f.d.Owner.QueryRow(f.ctx, `SELECT 1 FROM audit WHERE action = 'bot_routine.update' AND data->'changed_fields' ? 'tooLateAfter' LIMIT 1`).Scan(new(int)); n != nil {
 		t.Errorf("a changed deadline is not audited: %v", n)
 	}
 	got, err = update(RoutineSpec{Every: str("1h")})

@@ -195,7 +195,7 @@ func TestChangingThePasswordRevokesSQLReadTokens(t *testing.T) {
 		t.Errorf("a token revoked before keeps when it was: %v %v", kept, err)
 	}
 	var counted string
-	if err := d.Owner.QueryRow(ctx, `SELECT coalesce(deleted_counts->>'sql_read_tokens', 'none') FROM audit_events
+	if err := d.Owner.QueryRow(ctx, `SELECT coalesce(data->'deleted_counts'->>'sql_read_tokens', 'none') FROM audit
 		WHERE account_id = $1 AND action = 'account.password_change' AND result = 'done'`, ts.acct.ID).Scan(&counted); err != nil || counted != "2" {
 		t.Errorf("the audit row counts %s SQL tokens, want 2 (%v)", counted, err)
 	}

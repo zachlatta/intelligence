@@ -224,7 +224,7 @@ func TestEngineTestsAGateWithNoSideEffects(t *testing.T) {
 	if _, err := f.e.TestGate(f.ctx, f.ann, creator, "watch", "", "true"); err != nil {
 		t.Fatalf("create token, ad-hoc gate: %v", err)
 	}
-	if n := f.count(`SELECT count(*) FROM agent_approval_token_uses WHERE action IN ('bot_gate_test', 'bot_gate_test_command') AND allowed`); n != 2 {
+	if n := f.count(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND permission IN ('bot_gate_test', 'bot_gate_test_command') AND result = 'done'`); n != 2 {
 		t.Fatalf("token uses = %d", n)
 	}
 	ps := spec("chief")

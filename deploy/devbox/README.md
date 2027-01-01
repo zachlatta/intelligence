@@ -193,7 +193,7 @@ is. Publishing never moves the pointer before the upload checks out:
   next activation deletes it. An image cannot be activated while it is being deleted.
   `intelligence devbox-image` waits up to 15 seconds and prints what became of each, from `/api/sql`.
 - `published_by` is the host that registered the build and `activated_by` the one that last activated
-  it. Each registration and activation is also recorded in `audit_events` (`devbox_image.register`,
+  it. Each registration and activation is also recorded in `audit` (`devbox_image.register`,
   `devbox_image.activate`: version, sha256, host and the image it retired), in the same transaction.
   Activating the active image changes and records nothing, and a refused upload check only sets
   `last_error`.

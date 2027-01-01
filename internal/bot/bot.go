@@ -88,10 +88,19 @@ var (
 type Error struct {
 	Status int
 	Msg    string
-	noHost bool // it is an ErrNoHost that says why (host_choice.go)
+	Reason audit.Words // Msg without what whoever asked wrote (audit.Reason)
+	noHost bool        // it is an ErrNoHost that says why (host_choice.go)
 }
 
 func (e *Error) Error() string { return e.Msg }
+
+// AuditReason is why, as audit keeps it.
+func (e *Error) AuditReason() audit.Words { return e.Reason }
+
+// Refuse is a refusal that answers status and says what format and a do.
+func Refuse(status int, format string, a ...any) *Error {
+	return &Error{Status: status, Msg: fmt.Sprintf(format, a...), Reason: audit.Reason(format, a...)}
+}
 
 // ErrNotFound: no such bot, thread, file, routine or turn in the account (or, for a host, none
 // it may act for). Another account's is never told apart from none.
@@ -100,13 +109,9 @@ var ErrNotFound = &Error{Status: 404, Msg: "not found"}
 // ErrTokenInvalid: the agent approval token is unknown, revoked, expired or never claimed.
 var ErrTokenInvalid = &Error{Status: 401, Msg: "bad, expired or revoked agent approval token"}
 
-func bad(format string, a ...any) error { return &Error{Status: 400, Msg: fmt.Sprintf(format, a...)} }
-func forbidden(format string, a ...any) error {
-	return &Error{Status: 403, Msg: fmt.Sprintf(format, a...)}
-}
-func conflict(format string, a ...any) error {
-	return &Error{Status: 409, Msg: fmt.Sprintf(format, a...)}
-}
+func bad(format string, a ...any) error       { return Refuse(400, format, a...) }
+func forbidden(format string, a ...any) error { return Refuse(403, format, a...) }
+func conflict(format string, a ...any) error  { return Refuse(409, format, a...) }
 
 // Status is the HTTP status err answers: its own for an *Error, else 500.
 func Status(err error) int {
@@ -752,7 +757,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		case err != nil:
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotCreate, id)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotCreate, id)
 		if err != nil {
 			return err
 		}
@@ -936,7 +941,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 				return err
 			}
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotUpdate, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotUpdate, b.ID)
 		if err != nil {
 			return err
 		}
@@ -966,7 +971,7 @@ func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref stri
 		if err != nil {
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotDelete, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotDelete, b.ID)
 		if err != nil {
 			return err
 		}

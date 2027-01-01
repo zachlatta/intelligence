@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -19,7 +20,7 @@ func agentTokenRows(t *testing.T, h http.Handler) string {
 	t.Helper()
 	var out string
 	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT coalesce((SELECT json_agg(to_jsonb(a) ORDER BY a.id) FROM agent_approval_tokens a), '[]')::text
-		|| coalesce((SELECT json_agg(to_jsonb(i) ORDER BY i.id) FROM agent_token_inline_attempts i), '[]')::text`).Scan(&out); err != nil {
+		|| coalesce((SELECT json_agg(to_jsonb(i) ORDER BY i.id) FROM audit i WHERE i.action = 'request.password_try'), '[]')::text`).Scan(&out); err != nil {
 		t.Fatal(err)
 	}
 	return out
@@ -37,7 +38,7 @@ func agentTokenState(t *testing.T, h http.Handler, id string) (status, scope, sc
 
 func inlineAttempts(t *testing.T, h http.Handler, id string) []string {
 	t.Helper()
-	rows, err := h.(*testServer).d.Owner.Query(t.Context(), `SELECT action || ':' || outcome FROM agent_token_inline_attempts WHERE token_id = $1 ORDER BY id`, id)
+	rows, err := h.(*testServer).d.Owner.Query(t.Context(), `SELECT (data->>'decision') || ':' || (data->>'outcome') FROM audit WHERE action = 'request.password_try' AND grant_id = $1 ORDER BY id`, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +203,10 @@ func TestMCPShowAgentTokenDecidesInlineWithoutThePassword(t *testing.T) {
 	// Four widenings refused; one approval.
 	if counts["approve:refused"] != 4 || counts["approve:approved"] != 1 || len(counts) != 2 {
 		t.Errorf("inline attempts = %v", counts)
+	}
+	// The owner's note is on the token alone: audit says why a try was refused, in no one's own words.
+	if got := needsValue[string](t, d, `SELECT concat_ws('|', (SELECT count(*) FROM audit a WHERE strpos(a::text, 'Docs only') > 0), (SELECT string_agg(DISTINCT data->>'detail', ',') FROM audit WHERE grant_id = $1))`, req.ID); got != "0|inline review can only keep or narrow what was asked" {
+		t.Errorf("audit of the tries: %s", got)
 	}
 
 	// The panel shows the effective grant and no controls.
@@ -418,8 +423,7 @@ func TestAgentTokenInlineRefusesOtherAccounts(t *testing.T) {
 	// Wrong passwords typed into the sign-off panel never lock the agent token panel, which asks
 	// for none: the account's own link still decides.
 	for range workflow.MaxInlinePasswordFailures {
-		if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO agent_token_inline_attempts (token_id, account_id, action, outcome, detail, at)
-			VALUES ($1, $2, 'approve', 'bad_password', '', now())`, req.ID, ts.acct.ID); err != nil {
+		if err := audit.RecordTry(t.Context(), ts.d.Owner, audit.CardTry{At: time.Now(), Account: ts.acct.ID, TokenID: req.ID, Decision: "approve", Outcome: "bad_password"}); err != nil {
 			t.Fatal(err)
 		}
 	}

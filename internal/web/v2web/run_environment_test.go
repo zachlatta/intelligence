@@ -165,8 +165,8 @@ func TestV2RunStartsWithItsEnvironment(t *testing.T) {
 	}
 	// With no secret broker the run starts all the same; nothing was asked for or granted for the
 	// file's secret, and it has no value anywhere.
-	for _, table := range []string{"secret_catalog", "secret_grants", "secret_requests", "secret_approvals", "secret_events", "secret_policy_events",
-		"workflow_run_secrets", "workflow_run_secret_fetches", "commands", "workflow_run_events"} {
+	for _, table := range []string{"secret_catalog", "secret_grants", "secret_requests", "secret_approvals", "audit",
+		"workflow_run_secrets", "commands", "workflow_run_events"} {
 		if n := countRows(t, g.d, `SELECT count(*) FROM `+table+` x WHERE x::text LIKE '%maps-key%'`); n != 0 {
 			t.Errorf("%s has %d rows with the file's secret", table, n)
 		}

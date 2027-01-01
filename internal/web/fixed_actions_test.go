@@ -258,10 +258,10 @@ func TestFixedActionRefusesStaleAndUnauthorizedInput(t *testing.T) {
 	if runs, writes := f.counts(); runs != 0 || writes != 0 {
 		t.Fatalf("%d runs, %d provider actions after refusals", runs, writes)
 	}
-	if got := f.scalar(`SELECT count(*)::text FROM agent_approval_token_uses WHERE NOT allowed AND bot_turn_id = $1`, f.turn); got == "0" {
+	if got := f.scalar(`SELECT count(*)::text FROM audit WHERE action = 'grant.use' AND result = 'refused' AND turn_id = $1`, f.turn); got == "0" {
 		t.Error("refusals are not recorded")
 	}
-	if got := f.scalar(`SELECT count(*)::text FROM agent_approval_token_uses WHERE refusal LIKE '%ghp_aaaa%'`); got != "0" {
+	if got := f.scalar(`SELECT count(*)::text FROM audit WHERE action = 'grant.use' AND data->>'refusal' LIKE '%ghp_aaaa%'`); got != "0" {
 		t.Error("a refusal holds the secret")
 	}
 

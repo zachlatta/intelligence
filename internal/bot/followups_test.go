@@ -193,7 +193,7 @@ func (f *engineFixture) launched(m Message, n int) string {
 	f.exec(`INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at) VALUES ($1, $2, 1, '{"steps":[]}', now()) ON CONFLICT DO NOTHING`, f.ann, wf)
 	f.exec(`INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
 		VALUES ($1, $2, $3, 1, 'host-1', 'Picnic', 'Book it', 0, 'running', $4, $4)`, id, f.ann, wf, f.clock.Now())
-	f.exec(`INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed, bot_turn_id) VALUES ($1, $2, $3, 'launch', 'agent-1', $4, true, $5)`,
+	f.exec(`INSERT INTO audit (grant_id, account_id, run_id, action, permission, agent_id, at, actor_kind, turn_id) VALUES ($1, $2, $3, 'grant.use', 'launch', 'agent-1', $4, 'bot_turn', $5)`,
 		f.token(f.ann, "input"), f.ann, id, f.clock.Now(), m.TurnID)
 	return id
 }

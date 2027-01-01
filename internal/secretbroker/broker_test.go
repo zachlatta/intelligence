@@ -147,7 +147,7 @@ func (f fixture) request(t *testing.T, account int64, run string, names ...strin
 func (f fixture) events(t *testing.T, kind string) int {
 	t.Helper()
 	var n int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE kind = $1`, kind).Scan(&n); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'secret.' || $1::text`, kind).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -193,7 +193,7 @@ func TestFetchDeliversWhatWasRequestedAndGranted(t *testing.T) {
 		t.Fatalf("lease row %s %s %s", kind, delivery, root)
 	}
 	// No row anywhere holds the value or the token.
-	for _, tbl := range []string{"secret_catalog", "secret_grants", "secret_requests", "secret_approvals", "secret_events", "derived_credentials", "run_credentials"} {
+	for _, tbl := range []string{"secret_catalog", "secret_grants", "secret_requests", "secret_approvals", "secret_events", "audit", "derived_credentials", "run_credentials"} {
 		for _, s := range []string{"api-value-1", tok} {
 			var n int
 			if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` x WHERE strpos(to_jsonb(x)::text, $1) > 0`, s).Scan(&n); err != nil {
@@ -206,7 +206,7 @@ func TestFetchDeliversWhatWasRequestedAndGranted(t *testing.T) {
 	}
 	// The value is readable by nobody through SQL; the audit is, by its own account only.
 	var n int
-	if err := dbtest.Reader(t, f.d, "host-z").QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE secret_name = 'acme/API_KEY'`).Scan(&n); err != nil {
+	if err := dbtest.Reader(t, f.d, "host-z").QueryRow(ctx, `SELECT count(*) FROM audit WHERE object_id = 'acme/API_KEY'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 { // host-z's reader is a new account: it reads none of account 1's rows
@@ -542,7 +542,7 @@ func TestRevokingTheRunCredentialRevokesItsLeases(t *testing.T) {
 		t.Fatalf("revoke %d expose %d", f.events(t, "revoke"), f.events(t, "expose"))
 	}
 	var detail, name string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT detail, secret_name FROM secret_events WHERE kind = 'expose'`).Scan(&detail, &name); err != nil || name != apiKey.Name {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT data->>'detail', object_id FROM audit WHERE action = 'secret.expose'`).Scan(&detail, &name); err != nil || name != apiKey.Name {
 		t.Fatalf("expose event %q %q %v", detail, name, err)
 	}
 	if n, err := f.b.Sweep(ctx); err != nil || n != 0 {
@@ -574,7 +574,7 @@ func TestLeasesEndAtTheirExpiry(t *testing.T) {
 		t.Fatalf("swept %d %v", n, err)
 	}
 	var detail string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT detail FROM secret_events WHERE kind = 'revoke'`).Scan(&detail); err != nil || detail != "lease expired" {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT data->>'detail' FROM audit WHERE action = 'secret.revoke'`).Scan(&detail); err != nil || detail != "lease expired" {
 		t.Fatalf("revoke detail %q %v", detail, err)
 	}
 	l2, err := f.b.Fetch(ctx, req)

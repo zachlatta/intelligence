@@ -951,7 +951,7 @@ func TestTheOwnerTurnsGateVerdictsOffAndOn(t *testing.T) {
 	}
 	g.setting(true)
 	g.refused(g.orch, []string{"next", "--summary", "x"}, "no verdict is recorded for gate fit")
-	if n := countRows(t, g.d, `SELECT count(*) FROM audit_events WHERE action = 'gate_reviews.update' AND actor_kind = 'browser'`); n != 2 {
+	if n := countRows(t, g.d, `SELECT count(*) FROM audit WHERE action = 'gate_reviews.update' AND actor_kind = 'browser'`); n != 2 {
 		t.Errorf("%d audit records, want 2", n)
 	}
 

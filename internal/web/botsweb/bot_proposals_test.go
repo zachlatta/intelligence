@@ -413,10 +413,10 @@ func TestAgentTokenBotEditAndDelete(t *testing.T) {
 		t.Fatalf("bot_delete = %d %s", rec.Code, rec.Body)
 	}
 
-	// Verify audit rows in agent_approval_token_uses (both allowed and refused).
+	// Both the allowed and the refused uses are in audit.
 	var allowedCount, refusedCount int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE allowed), count(*) FILTER (WHERE NOT allowed)
-		FROM agent_approval_token_uses WHERE account_id = $1 AND bot_id = $2`, acct, chief.ID).Scan(&allowedCount, &refusedCount); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE result = 'done'), count(*) FILTER (WHERE result = 'refused')
+		FROM audit WHERE action = 'grant.use' AND account_id = $1 AND bot_id = $2`, acct, chief.ID).Scan(&allowedCount, &refusedCount); err != nil {
 		t.Fatal(err)
 	}
 	if allowedCount < 6 || refusedCount < 6 {
@@ -490,8 +490,8 @@ func TestBotProposalUndoRestoresPreviousPrimary(t *testing.T) {
 	}
 	// Both times the bot nobody named changed too, and its own history says so.
 	var history []string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg((summary->'changed_fields')::text || (summary->'before'->>'primary') || (summary->'after'->>'primary') ORDER BY id)
-		FROM audit_events WHERE action = 'bot.update' AND object_id = $1`, mainBot.ID).Scan(&history); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg((data->'changed_fields')::text || (data->'before'->>'primary') || (data->'after'->>'primary') ORDER BY id)
+		FROM audit WHERE action = 'bot.update' AND object_id = $1`, mainBot.ID).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{`["primary"]truefalse`, `["primary"]falsetrue`}; !slices.Equal(history, want) {

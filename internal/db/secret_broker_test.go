@@ -77,6 +77,9 @@ func TestSecretBrokerRoleWritesOnlyItsTables(t *testing.T) {
 		`INSERT INTO derived_credentials (account_id, run_credential_id, kind, host, delivery) VALUES (2, '` + r.credential + `', 'gateway', 'bob-host', 'exec_env')`,
 		`UPDATE derived_credentials SET revoked_at = now(), revoke_result = 'ok' WHERE kind = 'gateway'`,
 		`UPDATE secret_events SET detail = 'x'`,
+		`SELECT count(*) FROM audit`,
+		// a broker from before audit refuses to start with a right on it: the release that drops secret_events gives it
+		`INSERT INTO audit (account_id, action, actor_kind) VALUES (2, 'secret.mint', 'server')`,
 		`UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'manual'`,
 		`UPDATE workflow_runs SET status = 'failed'`,
 		`SELECT input FROM workflow_runs`,

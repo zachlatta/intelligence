@@ -1087,7 +1087,7 @@ func TestRetryTurnWithResumePermission(t *testing.T) {
 	// The resume, but not the retry, is a change on the proposal record, and can be undone.
 	var prop, was, is string
 	if err := d.Owner.QueryRow(t.Context(), `SELECT p.id::text, p.before_state->>'status', p.after_state->>'status' FROM workflow_proposals p
-		JOIN agent_approval_token_uses u ON u.proposal_id = p.id AND u.action = 'bot_update'
+		JOIN audit u ON u.action = 'grant.use' AND u.request_id = p.id AND u.permission = 'bot_update'
 		WHERE p.bot_id = $1 AND p.operation = 'bot_update' AND p.auto_approved_action = 'bot_edit'`, created.ID).Scan(&prop, &was, &is); err != nil || was != "paused" || is != "active" {
 		t.Fatalf("record of the resume = %q to %q (%v), want paused to active", was, is, err)
 	}

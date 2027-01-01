@@ -150,12 +150,12 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 		}
 	}
 	for _, action := range []string{"bot_alert_key.create", "bot_alert_key.revoke"} {
-		if n := f.scalar(`SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = $2 AND object_id = $3
-			AND summary->>'device_name' = 'garage-ups' AND summary->>'bot_id' = $4`, f.ann, action, key.ID, b.ID); n != 1 {
+		if n := f.scalar(`SELECT count(*) FROM audit WHERE account_id = $1 AND action = $2 AND object_id = $3
+			AND data->>'device_name' = 'garage-ups' AND data->>'bot_id' = $4`, f.ann, action, key.ID, b.ID); n != 1 {
 			t.Errorf("%s is on the audit log %d times, want once", action, n)
 		}
 	}
-	if n := f.scalar(`SELECT count(*) FROM audit_events WHERE position($1 in summary::text) > 0`, key.Key); n != 0 {
+	if n := f.scalar(`SELECT count(*) FROM audit WHERE position($1 in data::text) > 0`, key.Key); n != 0 {
 		t.Errorf("the raw key is in %d audit rows", n)
 	}
 }

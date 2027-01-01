@@ -494,7 +494,7 @@ func TestWhoMaySendAndCollectSessions(t *testing.T) {
 	}
 	refused("no key", 401, good, "", body)
 	refused("a permanent host's key", 403, good, relayHome, body)
-	if n := r.str(`SELECT count(*) FROM audit_events WHERE actor_kind = 'host_key' AND actor_id = $1
+	if n := r.str(`SELECT count(*) FROM audit WHERE actor_kind = 'host_key' AND actor_id = $1
 		AND action = 'request.refused' AND object_id = 'PUT /api/devbox-sessions'`, relayHome); n != "1" {
 		t.Errorf("the refused upload has %s audit records, want one", n)
 	}
@@ -543,7 +543,7 @@ func TestWhoMaySendAndCollectSessions(t *testing.T) {
 		if code, msg := r.do(http.MethodGet, "/api/devbox-sessions/"+id, host, nil, nil); code != 403 || strings.Contains(msg, "words") {
 			t.Errorf("%s reads the copy: %d %s", host, code, msg)
 		}
-		if n := r.str(`SELECT count(*) FROM audit_events WHERE actor_kind = 'host_key' AND actor_id = $1
+		if n := r.str(`SELECT count(*) FROM audit WHERE actor_kind = 'host_key' AND actor_id = $1
 			AND action = 'request.refused' AND object_id = $2`, host, "GET /api/devbox-sessions/"+id); n != "1" {
 			t.Errorf("the refused download by %s has %s audit records, want one", host, n)
 		}

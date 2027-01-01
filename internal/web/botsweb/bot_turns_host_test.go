@@ -40,7 +40,7 @@ func TestAHostIsAllowedToRunBotTurns(t *testing.T) {
 		allowed(on == "true")
 	}
 	var changes int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit_events WHERE action = 'host.update' AND object_id = 'host-1' AND summary->>'field' = 'bot_turns_allowed'`).Scan(&changes); err != nil || changes != 2 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit WHERE action = 'host.update' AND object_id = 'host-1' AND data->>'field' = 'bot_turns_allowed'`).Scan(&changes); err != nil || changes != 2 {
 		t.Fatalf("%d changes audited (%v), want 2", changes, err)
 	}
 
@@ -131,9 +131,9 @@ func TestWhoMaySwitchBotTurns(t *testing.T) {
 				var one, two bool
 				var changes, uses int
 				if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT bot_turns_allowed FROM hosts WHERE name = 'host-1'), (SELECT bot_turns_allowed FROM hosts WHERE name = 'host-2'),
-						(SELECT count(*) FROM audit_events WHERE action = 'host.update' AND result = 'done' AND object_id = 'host-1' AND actor_kind = $1
-							AND summary->>'field' = 'bot_turns_allowed' AND (summary->>'after')::boolean = $2 AND (summary->>'before')::boolean <> $2),
-						(SELECT count(*) FROM agent_approval_token_uses WHERE action = 'bot_host_turns' AND allowed = $3 AND (refusal <> '') <> $3)`,
+						(SELECT count(*) FROM audit WHERE action = 'host.update' AND result = 'done' AND object_id = 'host-1' AND actor_kind = $1
+							AND data->>'field' = 'bot_turns_allowed' AND (data->>'after')::boolean = $2 AND (data->>'before')::boolean <> $2),
+						(SELECT count(*) FROM audit WHERE action = 'grant.use' AND permission = 'bot_host_turns' AND (result = 'done') = $3 AND (data ? 'refusal') <> $3)`,
 					c.actor, step.on, done).Scan(&one, &two, &changes, &uses); err != nil {
 					t.Fatal(err)
 				}

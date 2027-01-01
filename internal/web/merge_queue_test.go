@@ -834,7 +834,7 @@ func TestWhoMayActOnTheMergeQueue(t *testing.T) {
 
 	as("items/00000000-0000-4000-8000-000000000000/remove", `{}`, http.StatusNotFound)
 	as("stop", `{"repo":"github.com/acme/other"}`, http.StatusNotFound)
-	if n := g.count(`SELECT count(*) FROM audit_events WHERE object_type = 'merge_queue' AND result = 'done'`); n != 8 {
+	if n := g.count(`SELECT count(*) FROM audit WHERE object_kind = 'merge_queue' AND result = 'done'`); n != 8 {
 		t.Errorf("%d audit records, want 8", n)
 	}
 	var kinds []string

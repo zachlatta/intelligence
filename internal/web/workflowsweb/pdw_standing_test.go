@@ -89,7 +89,7 @@ func TestPDWStandingReadRoutes(t *testing.T) {
 		t.Fatalf("stale: %d %s", rec.Code, rec.Body)
 	}
 	var n int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM secret_grants WHERE principal_kind = 'v2_workflows' OR superseded_at IS NOT NULL) + (SELECT count(*) FROM secret_policy_events)`).Scan(&n); err != nil || n != 0 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM secret_grants WHERE principal_kind = 'v2_workflows' OR superseded_at IS NOT NULL) + (SELECT count(*) FROM audit WHERE object_kind = 'secret_policy')`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("a refused decision changed %d rows: %v", n, err)
 	}
 
@@ -101,7 +101,7 @@ func TestPDWStandingReadRoutes(t *testing.T) {
 	if got := sqlQuery(t, h, `SELECT covered_by, effective_approval, standing_read FROM workflow_pdw_access WHERE workflow_id = '`+wf+`'`); !strings.Contains(got, "standing") || !strings.Contains(got, "none") {
 		t.Fatalf("the workflow's panel: %s", got)
 	}
-	if got := sqlQuery(t, h, `SELECT action, actor, scope FROM secret_policy_events ORDER BY id`); !strings.Contains(got, "standing_read_enabled") || !strings.Contains(got, "grant_superseded") || !strings.Contains(got, acct.Username) {
+	if got := sqlQuery(t, h, `SELECT action, data->>'actor', data->>'scope' FROM audit WHERE object_kind = 'secret_policy' ORDER BY id`); !strings.Contains(got, "standing_read_enabled") || !strings.Contains(got, "grant.superseded") || !strings.Contains(got, acct.Username) {
 		t.Fatalf("audit: %s", got)
 	}
 	// Again on the same review: it changed, so it is stale.

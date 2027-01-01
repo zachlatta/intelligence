@@ -71,7 +71,7 @@ func (f fixture) standing(t *testing.T, account int64) StandingPDWRead {
 func (f fixture) policyEvents(t *testing.T, account int64, action string) int {
 	t.Helper()
 	var n int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_policy_events WHERE account_id = $1 AND action = $2 AND actor = 'zach'`, account, action).Scan(&n); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE account_id = $1 AND action = 'grant.' || $2::text AND data->>'actor' = 'zach'`, account, action).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -166,7 +166,7 @@ func TestStandingPDWReadPilotTransitionAndRevoke(t *testing.T) {
 	if a := f.access(t, 1, f.otherWF); a.CoveredBy != "workflow" || a.EffectiveApproval != "per_run" {
 		t.Fatalf("the other workflow's panel: %+v", a)
 	}
-	if f.policyEvents(t, 1, "standing_read_enabled") != 1 || f.policyEvents(t, 1, "grant_superseded") != 1 {
+	if f.policyEvents(t, 1, "standing_read_enabled") != 1 || f.policyEvents(t, 1, "superseded") != 1 {
 		t.Fatal("the decision is not in the audit")
 	}
 
@@ -183,7 +183,7 @@ func TestStandingPDWReadPilotTransitionAndRevoke(t *testing.T) {
 	if d := f.decideAs(t, 1, f.runAt(t, 1, later, "container", f.clk.now()), "read"); d.Status != "ungranted" {
 		t.Fatalf("after revoke: %+v", d)
 	}
-	if f.policyEvents(t, 1, "standing_read_revoked") != 1 || f.policyEvents(t, 1, "grant_restored") != 1 {
+	if f.policyEvents(t, 1, "standing_read_revoked") != 1 || f.policyEvents(t, 1, "restored") != 1 {
 		t.Fatal("the revocation is not in the audit")
 	}
 	if _, err := f.admin.RevokeStandingPDWRead(ctx, 1, "zach", "00000000-0000-4000-8000-000000000009"); !errors.Is(err, ErrNotFound) {
@@ -262,7 +262,7 @@ func TestStandingPDWReadRefusesUnsafeAmbiguousAndStaleDecisions(t *testing.T) {
 	// Nothing changed: no standing grant, nothing superseded, no event.
 	var n int
 	if err := f.d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM secret_grants WHERE principal_kind = 'v2_workflows' OR superseded_at IS NOT NULL)
-		+ (SELECT count(*) FROM secret_policy_events)`).Scan(&n); err != nil || n != 0 {
+		+ (SELECT count(*) FROM audit WHERE object_kind = 'secret_policy')`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("a refused decision left %d rows: %v", n, err)
 	}
 

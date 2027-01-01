@@ -163,8 +163,8 @@ func TestRecordRefusalIsRateLimited(t *testing.T) {
 		t.Fatalf("after a minute wrote %d rows, want 1", got)
 	}
 	var rows, left int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*), coalesce(sum((summary->>'left_out_before')::int), 0)
-		FROM audit_events WHERE account_id = $1 AND result = 'refused'`, alice).Scan(&rows, &left); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*), coalesce(sum((data->>'left_out_before')::int), 0)
+		FROM audit WHERE account_id = $1 AND result = 'refused'`, alice).Scan(&rows, &left); err != nil {
 		t.Fatal(err)
 	}
 	if rows != 7 || left != 15 {
@@ -188,7 +188,7 @@ func TestLongTextIsNeverCutThroughACharacter(t *testing.T) {
 				continue
 			}
 			var kept string
-			if err := d.Owner.QueryRow(t.Context(), `SELECT object_id FROM audit_events ORDER BY id DESC LIMIT 1`).Scan(&kept); err != nil {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT object_id FROM audit ORDER BY id DESC LIMIT 1`).Scan(&kept); err != nil {
 				t.Fatal(err)
 			}
 			if body, cut := strings.CutSuffix(kept, "…"); !cut || !strings.HasPrefix(text, body) || len(body) <= 512-len(char) || len(body) > 512 {

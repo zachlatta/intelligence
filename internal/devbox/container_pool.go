@@ -360,7 +360,7 @@ func (d *Detector) proposeContainerPool(ctx context.Context, prov Provider, acco
 // maybeAutoApprove checks whether accountID has opted in to guarded auto-approve and whether prop
 // fits strictly within the account's configured spend limits (monthly headroom covers full
 // spendCapUSD, per-box cap respected) and active-box limit. If every check passes, it marks the
-// proposal auto-approved, records audit_events, and starts provisioning (recording an audit event
+// proposal auto-approved, records audit rows, and starts provisioning (recording an audit event
 // in devbox_instance_events). Otherwise the proposal stays pending for human approval.
 func (d *Detector) maybeAutoApprove(ctx context.Context, accountID int64, prop Proposal, now time.Time) (Proposal, bool, error) {
 	if d.Reconciler == nil {

@@ -510,7 +510,7 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 			}
 			var stored, refused int
 			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE status='stored' AND ciphertext IS NOT NULL),
- (SELECT count(*) FROM signoff_inline_attempts WHERE run_id=$1 AND outcome='refused')
+ (SELECT count(*) FROM audit WHERE action='request.password_try' AND run_id=$1 AND result='refused')
  FROM workflow_run_secrets WHERE run_id=$1`, runID).Scan(&stored, &refused); err != nil || stored != 2 || refused != 1 {
 				t.Fatalf("stored=%d refused=%d err=%v", stored, refused, err)
 			}
@@ -521,7 +521,7 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 			}
 			var said string
 			if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT string_agg(m::text, ' ') FROM bot_messages m) || (SELECT string_agg(i::text, ' ') FROM bot_mcp_app_invocations i) ||
-				(SELECT string_agg(e::text, ' ') FROM transcript_entries e) || (SELECT string_agg(a::text, ' ') FROM signoff_inline_attempts a)`).Scan(&said); err != nil {
+				(SELECT string_agg(e::text, ' ') FROM transcript_entries e) || (SELECT string_agg(a::text, ' ') FROM audit a)`).Scan(&said); err != nil {
 				t.Fatal(err)
 			}
 			webtest.AssertNoLeak(t, d, runID, map[string]string{"the chat, its cards, transcript and attempts": said}, slotToken, "NEVER_LEAK_PEM", webtest.Password)
@@ -927,7 +927,7 @@ func TestBotChatSessionSignoffBrowser(t *testing.T) {
 				if got := webtest.SignoffEvents(t, s.Handler, c.ID); got != want {
 					t.Errorf("got %s, want %s", got, want)
 				}
-				if got := s.SQL(t, "SELECT count(*)::text FROM signoff_inline_attempts WHERE run_id=$1", c.ID); got != "1" {
+				if got := s.SQL(t, "SELECT count(*)::text FROM audit WHERE action='request.password_try' AND run_id=$1", c.ID); got != "1" {
 					t.Errorf("%s %s: %s attempts, want one", c.Kind, c.Action, got)
 				}
 			}
@@ -1003,7 +1003,7 @@ func TestBotsQuestionBrowser(t *testing.T) {
 					t.Errorf("%s sign-offs from answers", got)
 				}
 				webtest.AssertNoLeak(t, s.DB, runs["secret"], map[string]string{
-					"attempts": s.SQL(t, `SELECT coalesce(string_agg(a::text, ' '), '') FROM signoff_inline_attempts a`),
+					"attempts": s.SQL(t, `SELECT coalesce(string_agg(a::text, ' '), '') FROM audit a`),
 					"messages": s.SQL(t, `SELECT string_agg(m::text, ' ') FROM bot_messages m`),
 					"output":   out,
 				}, secret)
@@ -1018,7 +1018,7 @@ func TestBotsQuestionBrowser(t *testing.T) {
 
 			// One reply, its words, who sent it and the ask it answered, and the run no longer waits.
 			const inBots = `SELECT coalesce(string_agg(e.text || '|' || (e.caller->>'kind') || '|' || (e.caller->>'via') || '|' || (e.caller->>'session_id' IS NOT NULL)
-				|| '|' || (SELECT string_agg(a.ask_event_id::text || ':' || a.outcome, ',') FROM signoff_inline_attempts a WHERE a.run_id = e.run_id)
+				|| '|' || (SELECT string_agg((a.data->>'ask_event_id') || ':' || (a.data->>'outcome'), ',') FROM audit a WHERE a.action = 'request.password_try' AND a.run_id = e.run_id)
 				|| '|' || (r.status <> 'waiting'), ';'), '') FROM workflow_run_events e JOIN workflow_runs r ON r.id = e.run_id WHERE e.run_id = $1 AND e.kind = 'reply'`
 			for _, name := range []string{"choice", "moves", "guard", "typed", "secret"} {
 				if got, want := s.SQL(t, inBots, runs[name]), answers[name][0]+"|browser|bots_chat|true|"+asks[name]+":replied|true"; got != want {
@@ -1074,7 +1074,7 @@ func TestBotSignoffSandboxIsolationBrowser(t *testing.T) {
 	if got := webtest.SignoffEvents(t, s.Handler, card.ID); got != "ask,reply,signoff_approved" {
 		t.Fatalf("events after click = %s", got)
 	}
-	if got := s.SQL(t, `SELECT string_agg(outcome, ',') FROM signoff_inline_attempts WHERE run_id=$1`, card.ID); got != "approved" {
+	if got := s.SQL(t, `SELECT string_agg(data->>'outcome', ',') FROM audit WHERE action='request.password_try' AND run_id=$1`, card.ID); got != "approved" {
 		t.Fatalf("attempts after click = %s", got)
 	}
 	if got := s.SQL(t, `SELECT count(*)::text FROM bot_messages WHERE body LIKE '%b1.%' OR body LIKE '%/embed/signoffs/%'`); got != "0" {

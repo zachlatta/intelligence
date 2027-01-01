@@ -37,7 +37,7 @@ func proposeBotRenameForTest(t *testing.T, h http.Handler, hostKey, botID, name 
 // lifecycle: they stay pending in workflow_proposal_status (no workflow to compare), approving one
 // with an agent token needs proposal-approve-privileged and records the token as decider, a bot's
 // agent session never approves one, an agent token may reject one, and human approve, undo,
-// reject and reopen record workflow_proposal_events.
+// reject and reopen are in audit.
 func TestBotProposalsInProposalLifecycle(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -65,8 +65,8 @@ func TestBotProposalsInProposalLifecycle(t *testing.T) {
 	}
 	events := func(id string) []string {
 		t.Helper()
-		rows, err := d.Owner.Query(t.Context(), `SELECT kind || ':' || CASE WHEN on_behalf_of THEN 'token' ELSE 'owner' END
-			FROM workflow_proposal_events WHERE proposal_id = $1 ORDER BY id`, id)
+		rows, err := d.Owner.Query(t.Context(), `SELECT coalesce(data->>'decision', substr(action, 9)) || ':' || CASE WHEN (data->>'on_behalf_of')::boolean THEN 'token' ELSE 'owner' END
+			FROM audit WHERE action LIKE 'request.%' AND request_id = $1 ORDER BY id`, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -127,8 +127,8 @@ func TestBotProposalsInProposalLifecycle(t *testing.T) {
 		t.Fatalf("events after token approve = %v", got)
 	}
 	var useBot string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(bot_id::text, '') FROM agent_approval_token_uses
-		WHERE proposal_id = $1 AND allowed AND action = 'proposal-approve'`, p1).Scan(&useBot); err != nil || useBot != ops.ID {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(bot_id::text, '') FROM audit WHERE action = 'grant.use'
+		AND request_id = $1 AND result = 'done' AND permission = 'proposal-approve'`, p1).Scan(&useBot); err != nil || useBot != ops.ID {
 		t.Fatalf("token use bot_id = %q err=%v, want %q", useBot, err, ops.ID)
 	}
 

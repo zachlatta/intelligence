@@ -361,7 +361,7 @@ func TestRepositorySecretGrantRoutes(t *testing.T) {
 		t.Fatalf("revoked: %v", out)
 	}
 	browser(http.MethodDelete, grants+"/"+grant, "", http.StatusNotFound)
-	if got := fmt.Sprint(rows(`SELECT action FROM audit_events WHERE object_id = '` + grant + `' ORDER BY id`)); got != "[[proxy_secret.grant] [proxy_secret.revoke]]" {
+	if got := fmt.Sprint(rows(`SELECT action FROM audit WHERE object_id = '` + grant + `' ORDER BY id`)); got != "[[proxy_secret.grant] [proxy_secret.revoke]]" {
 		t.Fatalf("audited: %s", got)
 	}
 	audit := call(t, g.h, http.MethodGet, "/audit", "", nil).Body.String()

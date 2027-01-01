@@ -611,7 +611,7 @@ func TestTurningReleasesOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n := g.one(`SELECT ((SELECT count(*) FROM repo_queue_events WHERE strpos(text,'made-up')>0 OR strpos(text,'assword')>0)
-		+(SELECT count(*) FROM audit_events WHERE strpos(summary::text,'made-up')>0))::text`); n != "0" {
+		+(SELECT count(*) FROM audit WHERE strpos(data::text,'made-up')>0))::text`); n != "0" {
 		t.Fatal("the password was kept")
 	}
 	// Saving the bots, with the mode as the form shows it or without, leaves landing on and its start as it was.
@@ -873,10 +873,10 @@ func TestResolveStuckTrain(t *testing.T) {
 			if got != want {
 				t.Fatalf("%s, want %s", got, want)
 			}
-			if g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_stuck' AND result='done' AND strpos(summary::text,'burned down')>0") != "1" {
-				t.Fatal("not audited")
+			if g.one("SELECT (SELECT count(*) FROM audit WHERE action='merge_queue.resolve_stuck' AND result='done' AND strpos(data::text,'burned down')=0)||' '||(SELECT count(*) FROM repo_queue_events WHERE kind='settings' AND strpos(text,'burned down')>0)") != "1 1" {
+				t.Fatal("not audited, or the owner's words are in audit and not in the queue's event")
 			}
-			if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_stuck' AND strpos(summary::text,'Nobody watched')>0"); (n == "1") != unwatched {
+			if n := g.one("SELECT count(*)::text FROM audit WHERE action='merge_queue.resolve_stuck' AND strpos(data::text,'Nobody watched')>0"); (n == "1") != unwatched {
 				t.Fatal("the record does not say whether the deployment was watched")
 			}
 			if g.tip() != g.base || g.one("SELECT count(*)::text FROM repo_merge_train_steps WHERE kind='push'") != "0" {

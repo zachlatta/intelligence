@@ -210,8 +210,8 @@ func (e *Engine) tellRunsBot(ctx context.Context, tx pgx.Tx, b mergeBranch, text
 		return false, nil
 	}
 	var bot, turn string
-	if err := tx.QueryRow(ctx, `SELECT coalesce(r.owner_bot_id::text, ''), coalesce((SELECT u.bot_turn_id::text FROM agent_approval_token_uses u
-			WHERE u.run_id = r.id AND u.action = $2 AND u.allowed AND u.bot_turn_id IS NOT NULL ORDER BY u.id LIMIT 1), '')
+	if err := tx.QueryRow(ctx, `SELECT coalesce(r.owner_bot_id::text, ''), coalesce((SELECT u.turn_id::text FROM audit u
+			WHERE u.run_id = r.id AND u.action = 'grant.use' AND u.permission = $2 AND u.result = 'done' AND u.turn_id IS NOT NULL ORDER BY u.id LIMIT 1), '')
 		FROM workflow_runs r WHERE r.id = $1`, b.Run, AgentTokenLaunch).Scan(&bot, &turn); err != nil || bot == "" {
 		return false, err
 	}

@@ -307,8 +307,8 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 	}
 	// The host's history says who made and ended its key: rows a removed host leaves behind.
 	var history []string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || coalesce(' because ' || (summary->>'reason'), '') ORDER BY id)
-		FROM audit_events WHERE object_type = 'host_key' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || coalesce(' because ' || (data->>'reason'), '') ORDER BY id)
+		FROM audit WHERE object_kind = 'host_key' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"host_key.create by server", "host_key.revoke by server because devbox_deleted"}; !slices.Equal(history, want) {
@@ -318,8 +318,8 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || ' because ' || (summary->>'reason'))
-		FROM audit_events WHERE action = 'host.archive' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || ' because ' || (data->>'reason'))
+		FROM audit WHERE action = 'host.archive' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"host.archive by server because devbox_deleted"}; !slices.Equal(history, want) {

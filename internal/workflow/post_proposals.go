@@ -67,9 +67,7 @@ func (e *Engine) approvePostTx(ctx context.Context, tx pgx.Tx, account int64, us
 		id, after, now, decidedBy); err != nil {
 		return false, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
-		VALUES ($1, $2, 'approved', $3, $4, false, $5, $6)`, id, account, decidedBy, rev, now, audit.Caller(ctx))
-	return false, err
+	return false, audit.RecordRequest(ctx, tx, audit.RequestEvent{At: now, Account: account, ID: id, Kind: "approved", Actor: decidedBy, Revision: rev})
 }
 
 // editPostProposal is EditRunProposal for a channel_post: a new revision, checked as a new proposal is.

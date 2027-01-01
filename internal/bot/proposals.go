@@ -110,11 +110,11 @@ func toWorkflowErr(err error) error {
 		case 404:
 			return workflow.ErrNotFound
 		case 409:
-			return &workflow.Refusal{Conflict: true, Msg: e.Msg}
+			return &workflow.Refusal{Conflict: true, Msg: e.Msg, Reason: e.Reason}
 		case 403:
-			return &workflow.Refusal{Forbidden: true, Msg: e.Msg}
+			return &workflow.Refusal{Forbidden: true, Msg: e.Msg, Reason: e.Reason}
 		default:
-			return &workflow.Refusal{Msg: e.Msg}
+			return &workflow.Refusal{Msg: e.Msg, Reason: e.Reason}
 		}
 	}
 	return err
@@ -974,13 +974,14 @@ func heldGrant(actions []string, what string) (held string) {
 }
 
 // recordDirect keeps a change an agent's token made directly (op, allowed by the token action that grants what) as
-// a proposal that grant pre-approved, so every change is on one record; anyone else's leaves none here. before is nil for
-// a new bot.
+// a proposal that grant pre-approved, so every change is on one record, with the token's use of it; anyone else's leaves
+// none here. before is nil for a new bot.
 func (s *Store) recordDirect(ctx context.Context, tx pgx.Tx, account int64, actor Actor, actions []string, op, what, summary string, before *BotSnapshot, after BotSnapshot) error {
 	if actor.TokenID == "" {
 		return nil
 	}
-	w := workflow.DirectWrite{Account: account, TokenID: actor.TokenID, AgentID: actor.AgentID, Operation: op, Summary: summary, BotID: after.ID}
+	w := workflow.DirectWrite{Account: account, TokenID: actor.TokenID, AgentID: actor.AgentID, Operation: op, Summary: summary, BotID: after.ID,
+		Use: s.tokenUse(account, actor, what, after.ID)}
 	w.Grant = heldGrant(actions, what)
 	w.Before, _ = json.Marshal(before)
 	w.After, _ = json.Marshal(after)

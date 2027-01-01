@@ -105,7 +105,7 @@ func (p requestPanel) post(t *testing.T, h *testServer, action string, want int)
 		// panel's GET address, the signature, or a catalog reference.
 		panelPath := strings.TrimSuffix(strings.Replace(p.path, "/embed/form/", "/embed/", 1), "/")
 		var leaked bool
-		err := h.d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM audit_events e WHERE strpos(to_jsonb(e)::text,$1)>0 OR strpos(to_jsonb(e)::text,'private-fixture-value')>0 OR strpos(to_jsonb(e)::text,$2)>0 OR strpos(to_jsonb(e)::text,'?token=')>0 OR strpos(to_jsonb(e)::text,'embedURL')>0)`, p.fields.Get("token"), panelPath).Scan(&leaked)
+		err := h.d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM audit e WHERE strpos(to_jsonb(e)::text,$1)>0 OR strpos(to_jsonb(e)::text,'private-fixture-value')>0 OR strpos(to_jsonb(e)::text,$2)>0 OR strpos(to_jsonb(e)::text,'?token=')>0 OR strpos(to_jsonb(e)::text,'embedURL')>0)`, p.fields.Get("token"), panelPath).Scan(&leaked)
 		if err != nil || leaked {
 			t.Fatal("private data in audit")
 		}
@@ -126,7 +126,7 @@ func (p requestPanel) refuseForeign(t *testing.T, h *testServer, id, action stri
 		}
 	}
 	var leaked bool
-	if err := h.d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM audit_events WHERE strpos(summary::text,$1)>0 OR strpos(object_id,$1)>0)`, p.fields.Get("token")).Scan(&leaked); err != nil || leaked {
+	if err := h.d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM audit WHERE strpos(data::text,$1)>0 OR strpos(object_id,$1)>0)`, p.fields.Get("token")).Scan(&leaked); err != nil || leaked {
 		t.Fatal("panel data in audit")
 	}
 	other := p
@@ -189,7 +189,7 @@ func TestRentalCard(t *testing.T) {
 	p.post(t, h, "deny", 409)
 	p.post(t, h, "approve", 409)
 	assertSurfaces(t, h, "devbox")
-	code, res := sqlPost(t, h, q(`SELECT summary->>'via' FROM audit_events WHERE action IN ('devbox_proposal.approve','devbox_proposal.deny') AND result='done' ORDER BY action`))
+	code, res := sqlPost(t, h, q(`SELECT data->>'via' FROM audit WHERE action IN ('devbox_proposal.approve','devbox_proposal.deny') AND result='done' ORDER BY action`))
 	if code != 200 || len(res.Rows) != 2 || res.Rows[0][0] != "mcp_card" || res.Rows[1][0] != "bots_chat" {
 		t.Fatal("missing rental surfaces")
 	}

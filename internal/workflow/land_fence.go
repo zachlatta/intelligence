@@ -143,7 +143,7 @@ func (w sharedWait) Error() string { return w.refusal.Msg }
 func (w sharedWait) Unwrap() error { return w.refusal }
 
 func waitShared(format string, a ...any) error {
-	return sharedWait{refusal: &Refusal{Conflict: true, Msg: fmt.Sprintf(format, a...)}}
+	return sharedWait{refusal: Refusal{Conflict: true}.saying(format, a...)}
 }
 
 // sharedWaitEvents are r's waits since it last pushed, moved on or reserved the branch: a report of the push
@@ -524,7 +524,7 @@ func (e *Engine) resolveLandLease(ctx context.Context, actor QueueActor, c Queue
 	if saw := evidence(sampled).saw(c.ObservedTip); saw != "" {
 		text += " (" + saw + ")"
 	}
-	return e.clearLease(ctx, k, actor, text, func(tx pgx.Tx, s queueSettings) error {
+	return e.clearLease(ctx, k, actor, text, withoutWhy(text, why), func(tx pgx.Tx, s queueSettings) error {
 		ctx := sampled
 		// The queue's lock is held, so of two presses at once the second sees what the first did.
 		if err := leaseOver(ctx, tx, k, c.ResolveLease); err != nil {

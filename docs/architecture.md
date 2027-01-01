@@ -295,17 +295,39 @@ The hierarchy is hosts > workspaces > agents:
   addresses waiting for an account (`turn_at`, `next_turn_at`) and when it last signed in from each
   address (`signed_in_at`). An account reads its own rows; no account reads those of
   addresses alone and of usernames nobody has. Accounts and host keys, below.
-- `audit_events` and the unified view `audit_log`: append-only audit trail answering "who did this,
+- `audit` and the unified view `audit_log`: append-only audit trail answering "who did this,
   when, and from where?" across the whole account without touching secrets, tokens, passwords, key
-  hashes, message text or file contents. `audit_events` records state changes not already covered by
-  domain trails (hosts, host keys, browser sign-in/sign-out/failed sign-in/session revocation, agent
+  hashes, message text or file contents. `audit` records every state change that no other trail covers
+  (hosts, host keys, browser sign-in/sign-out/failed sign-in/session revocation, agent
   tokens, connected devices, account and settings changes, bots and routines, Channels'
   settings and new channels, workflows and schedules, broker lease hosts, spending limits,
   devbox images registered and activated, runtime images published, and server cleanups) in the **same transaction** as
-  the change, so a change that cannot be recorded does not happen: who (`actor_kind`, `actor_id`; a
-  browser's session, device and address), what (`action`, `object_type`, `object_id`), names and
-  metadata before and after (`summary`; a field that can hold a secret or text is only named, in
-  `changed_fields`) and how much was deleted (`deleted_counts`). A refused attempt (401, 403, 404, 409,
+  the change, so a change that cannot be recorded does not happen: who (`actor_kind`, `actor_id`; `client` has a
+  browser's session, device and address), under which token or grant (`grant_id`, and for what, `permission`),
+  what (`action`, `object_kind`, `object_id`, and the run, bot, turn or proposal it touched), and in `data` names and
+  metadata before and after (a field that can hold a secret or text is only named, in
+  `changed_fields`) and how much was deleted (`deleted_counts`). It is also the record of:
+  - `grant.use`: each use of an agent approval token or a bot's session, allowed or `refused` (why: `data.refusal`).
+    `permission` is always one of Intelligence's own names (`propose` for a change filed with a token alone that no token
+    makes). An allowed launch or create with an `Idempotency-Key` takes it once (`dedupe_key`, with the key's SHA-256), so
+    a retry finds the first result.
+  - `request.decided` (`data.decision` `approved`, `rejected` or `withdrawn`), `request.edited`, `request.undone` and
+    `request.reopened`: what became of a proposal (`request_id`). Why is on the proposal (`reject_reason`, `withdraw_reason`;
+    `workflow_proposal_reopens.reject_reason` once it was reopened).
+  - `request.password_try`: each decision tried on a card in a chat or another app, with its `data.outcome`.
+  - `secret.mint`, `secret.fetch`, `secret.revoke`, `secret.expose`, `secret.deny`: credentials, by name and id.
+  - `grant.standing_read_enabled` and the like, `grant.superseded`, `grant.restored`: standing PDW access.
+  - `settings.changed`: a spending limit in dollars. `run.secret_fetched`: an agent fetched a run's secret.
+
+  Nothing can be taken out of `audit`, so no text that a person or agent wrote goes in, but for the names they gave
+  things and themselves, and the path of a request that was refused (`request.refused`). Why something was refused
+  (`data.refusal`, `data.detail`) is the refusal's own sentence with `…` in the place of each value that may quote the
+  request; the answer had it in full. `audit.Reason` makes it: it keeps numbers, times and what the code marks as
+  `audit.Words`. A refusal that has no such sentence says only that the answer said why. An owner's note is on the token,
+  and why they settled a held push is in `repo_queue_events`.
+
+  Go writes it through `internal/audit` alone (`RecordTx`; `RecordUse`, `RecordRequest`, `RecordTry` and `RecordSecret` for
+  those above). A refused attempt (401, 403, 404, 409,
   410, 412 or 423, or a sign-in that has to wait, 429) is recorded too, up to 10 at once
   and 6 a minute per caller, and 100 at once and one
   a minute per account, with as much again for callers who are not signed in, so failed sign-ins never
@@ -323,11 +345,11 @@ The hierarchy is hosts > workspaces > agents:
   host or bot leaves its rows. The address is the last `X-Forwarded-For` entry, the one the reverse
   proxy adds. A new `POST`, `PUT`, `PATCH` or `DELETE` route needs an entry in `routeAuditPolicy`
   (`internal/web/audit_coverage_test.go`): its trail, or why it needs none. The `security_invoker`
-  view `audit_log` unions `audit_events` with `workflow_run_events`,
-  `workflow_proposal_events`, `agent_approval_token_uses`, `secret_events`, `secret_policy_events`,
-  `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events`,
-  `gateway_budget_events`, and `devbox_spend_limit_changes`, which are not copied: those a request writes keep who made it in `caller`
-  (some rows from before that column have `actor_kind` `unknown`). Browse it on `/audit` (linked from
+  view `audit_log` unions `audit` (but for `request.password_try` and `run.secret_fetched`) with `workflow_run_events`,
+  `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events` and
+  `gateway_budget_events`, which are not copied: those a request writes keep who made it in `caller`
+  (some rows from before that column have `actor_kind` `unknown`). It has names of its own for some actions
+  (`agent_token.use.launch`, `workflow_proposal.approved`), and `source` is which trail a row is of. Browse it on `/audit` (linked from
   **Account**), or query `audit_log` with `intelligence sql`:
 
   What happened to a host (including who removed it, which browser session/device, and how many saved
@@ -388,19 +410,18 @@ The hierarchy is hosts > workspaces > agents:
   on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
   `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
   when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
-  with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing) and
-  `workflow_run_secret_fetches` (each time an agent fetched one: which, from which host, when; never
-  the value; Temporary secrets, below), with the view
+  with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing; each time an agent fetched
+  one is in `audit`, `run.secret_fetched`: which, from which host, when; Temporary secrets, below), with the view
   `workflow_run_step_visits` (each time a run was on a step, from its moves): Workflows, below.
 - `workflow_fixed_actions` (each CI retry that a bot had made by a run with no agent: the request, who
   asked and by what authority, its times, receipt and outcome): [Fixed actions](workflows.md#fixed-actions). `workflow_runs.fixed_action` names the kind.
 - `agent_approval_tokens` (each agent's request for a temporary approval token: the host and
   agent that asked, why, the scope, actions and lifetime asked for and granted, the decision, when
   it expires, was claimed or revoked, its use count; only SHA-256 hashes of the claim secret and the
-  token), `agent_approval_token_uses` (every use on a run, allowed or refused and why) and the view
+  token), every use of it in `audit` (`grant.use`, allowed or refused and why) and the view
   `agent_approval_token_status` (the same without hashes, with `effective_status` and `active`, and
   a bot agent session's `bot_id`, `bot_slug` and `bot_name`); `agent_approval_tokens.bot_id` and
-  `agent_approval_token_uses.bot_turn_id` name a bot's session and the turn that used it (Bots,
+  `audit.turn_id` name a bot's session and the turn that used it (Bots,
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
@@ -444,7 +465,7 @@ The hierarchy is hosts > workspaces > agents:
   Bots, Steps of a request, below;
   `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions` and `comms_reads`,
   with the views `comms_topic_status`, `comms_channel_status` and
-  `comms_message_refs` (Bots, Channels, below); `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  `comms_message_refs` (Bots, Channels, below); `audit.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -571,9 +592,7 @@ The hierarchy is hosts > workspaces > agents:
   budget, expiry, and `revoked_at` with `revoke_result` (`ok`, `already_expired`, `exposed` for a
   secret that cannot be recalled, or `failed:<why>`); a `gateway` row with no run credential is a
   host-scoped token or, when `bot_turn_id` is set, a Paseo bot turn's gateway token, and a
-  `pdw_token` row with none is a Paseo bot turn's PDW child, named by `bot_turn_id`), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
-  revocation, exposure and refusal, by secret name; append-only: a trigger refuses every update,
-  delete and truncate except the cascade of a deleted account), `gateway_requests` (each request
+  `pdw_token` row with none is a Paseo bot turn's PDW child, named by `bot_turn_id`; each mint, fetch, revocation, exposure and refusal of one is in `audit`, `secret.*`), `gateway_requests` (each request
   through the gateway: run, bot (`bot_id`, `bot_turn_id`, `routine_id` when a bot turn made it on
   either the Paseo or container runtime), host, provider, login, model, path, status, token and byte counts,
   time to first byte and duration, and the request it failed over from), `gateway_login_state`
@@ -693,7 +712,7 @@ The hierarchy is hosts > workspaces > agents:
   | `owner` / `time_zone` | `time_zone`: the one the owner's page last reported with a message, which was sent at `updated_at` | an account |
 
 - The view `devbox_spend_limit_history` has every change of an account's devbox limits (`unit` `usd` or `count`, old
-  and new value, who, when), from `devbox_spend_limit_changes` for the two in dollars and `audit_events` for
+  and new value, who, when), from `audit`: `settings.changed` for the two in dollars, `spending_limit.*` for
   `max_active`. In force is each field of `limits`, else of `server_limits`.
 - Nothing but the work listed in `settings` (scope `devbox_work`) goes to a burst devbox by itself. The
   function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
@@ -758,7 +777,7 @@ make the next ones wait (`internal/accounts/sign_in.go`, table `sign_in_backoffs
   those ahead of it, which can be long, and is given no turn more than a day ahead. Either way an
   address's own failures, by whoever shares it, still make it wait as above before it is given a turn.
 - An attempt before its time is 429 with `Retry-After`, checks no password and does not lengthen the
-  wait. It is recorded in `audit_events` like any refused sign-in (`too_many_attempts`). A day
+  wait. It is recorded in `audit` like any refused sign-in (`too_many_attempts`). A day
   with no failure starts the count again.
 - A username nobody has waits just the same. What was typed is never stored: its failures are
   counted under a hash keyed by the server.
@@ -1048,7 +1067,7 @@ devbox had not taken or not answered for, and inputs, replies and notices that d
 messages and inputs, with their files, become inputs of the run and reach the orchestrator that starts at
 home, one for a worker saying which; replies and notices are in what it starts with. The command of a
 transcript message then reads `succeeded`, with the run's id as its result: the run has it. Its input keeps
-the sender that the message's audit event names (`host.command` in `audit_events`): only one sent in the
+the sender that the message's audit event names (`host.command` in `audit`): only one sent in the
 browser is the owner's own and can pre-approve the run. One with no sender on record, such as Intelligence's
 answer to an agent's ask, has a `caller` of kind `unknown`, pre-approves nothing, and reads as not known to
 be from Zach. A message that looks like a secret is stored as one, like any other input that does; where

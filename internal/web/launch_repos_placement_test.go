@@ -79,7 +79,7 @@ func (f *launchFleet) launched(t *testing.T, id, token, host, dir string, queued
 // uses checks the token's use count, and how many uses of it are recorded as allowed.
 func (f *launchFleet) uses(t *testing.T, id string, count, allowed int) {
 	t.Helper()
-	got := oneRow(t, f.h, `SELECT use_count, (SELECT count(*) FROM agent_approval_token_uses u WHERE u.token_id = t.id AND u.allowed)
+	got := oneRow(t, f.h, `SELECT use_count, (SELECT count(*) FROM audit u WHERE u.action = 'grant.use' AND u.grant_id = t.id AND u.result = 'done')
 		FROM agent_approval_tokens t WHERE id = '`+id+`'`)
 	if fmt.Sprint(got) != fmt.Sprint([]any{count, allowed}) {
 		t.Errorf("use count and allowed uses = %v, want %d and %d", got, count, allowed)

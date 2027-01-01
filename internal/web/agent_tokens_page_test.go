@@ -433,7 +433,7 @@ func TestAgentTokenWordsLeaveStandingRulesToTheOwner(t *testing.T) {
 			t.Errorf("%s does not say the standing rules stay the owner's: %s", action, got)
 		}
 	}
-	needsExec(t, d, `DELETE FROM agent_approval_token_uses WHERE action = 'bot_update'`)
+	dbtest.EditAudit(t, d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND permission = 'bot_update'`)
 	history := shownText(htmlFind(tokenPage(t, h, "/agent-tokens"), "id", "uses"))
 	for _, want := range []string{"Tried to change your standing rules for bots", "Tried to read your standing rules for bots"} {
 		if !strings.Contains(history, want) {
@@ -453,7 +453,7 @@ func TestAgentTokenEveryUseLinksToItsToken(t *testing.T) {
 	h, d := dbServer(t)
 	webtest.SeedAgentTokens(t, h, d)
 	var tokens []string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg(token_id::text ORDER BY at DESC, id DESC) FROM agent_approval_token_uses`).Scan(&tokens); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg(grant_id::text ORDER BY at DESC, id DESC) FROM audit WHERE action = 'grant.use'`).Scan(&tokens); err != nil {
 		t.Fatal(err)
 	}
 	page := tokenPage(t, h, "/agent-tokens")

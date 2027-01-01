@@ -13,7 +13,7 @@ import (
 // SecretBrokerGroup is the role the secret broker's login role belongs to. The migration that
 // makes the secret_* tables grants it exactly what the broker may do: read the catalog, grants,
 // run credentials and a few run and session columns; write only derived_credentials (never a
-// gateway token) and secret_* tables, never a grant or an approval's decision.
+// gateway token), audit (only secret.* rows) and secret_* tables, never a grant or an approval's decision.
 const SecretBrokerGroup = "intelligence_secret_broker"
 
 // EnsureSecretBrokerRole creates or updates the login role `intelligence secret-broker` connects
@@ -65,7 +65,7 @@ func EnsureSecretBrokerRole(ctx context.Context, p *pgxpool.Pool, role, password
 
 // CheckSecretBrokerRole verifies the pool connects as the broker's role and no more: a member of
 // SecretBrokerGroup, not a superuser, not able to create roles or databases or to bypass row-level
-// security, owning no table, and able to write only derived_credentials and secret_* tables. The
+// security, owning no table, and able to write only derived_credentials, audit and secret_* tables. The
 // broker refuses to start otherwise, so it never runs as the server's owner.
 func CheckSecretBrokerRole(ctx context.Context, p *pgxpool.Pool) error {
 	var super, createRole, createDB, bypass, member bool
@@ -122,8 +122,8 @@ func CheckSecretBrokerRole(ctx context.Context, p *pgxpool.Pool) error {
 	return nil
 }
 
-// SecretBrokerWrites is whether the broker's role may write table: derived_credentials and the
+// SecretBrokerWrites is whether the broker's role may write table: derived_credentials, audit and the
 // secret_* tables, and nothing else.
 func SecretBrokerWrites(table string) bool {
-	return table == "derived_credentials" || strings.HasPrefix(table, "secret_")
+	return table == "derived_credentials" || table == "audit" || strings.HasPrefix(table, "secret_")
 }

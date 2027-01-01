@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 func TestRequestAnswerRequiresMoreThanAnAck(t *testing.T) {
@@ -271,7 +272,7 @@ func TestRequestJoinedTurnHasItsOwnWorkBoundary(t *testing.T) {
 			} else {
 				run := f.launched(first, 1)
 				if link == "agent" {
-					f.exec(`UPDATE agent_approval_token_uses SET bot_turn_id=NULL WHERE run_id=$1`, run)
+					dbtest.EditAudit(t, f.d.Owner, `UPDATE audit SET turn_id=NULL WHERE action='grant.use' AND run_id=$1`, run)
 				}
 			}
 			middle := f.joinOwnerTurn(first.TurnID, "Check the time")

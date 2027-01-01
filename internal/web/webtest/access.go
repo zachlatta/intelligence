@@ -226,9 +226,9 @@ func (f *FakeSecretRequests) Of(run string) []secretbroker.Requested {
 
 func AddAudit(t *testing.T, d dbtest.DB, account int64, minutesAgo int, actorKind, actorID, action, objectType, objectID, result, summary, deleted, device string) {
 	t.Helper()
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO audit_events
-		(account_id, created_at, actor_kind, actor_id, action, object_type, object_id, result, summary, deleted_counts, device)
-		VALUES ($1, now() - $2 * interval '1 minute', $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb, $11)`,
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO audit
+		(account_id, at, actor_kind, actor_id, action, object_kind, object_id, result, data, client)
+		VALUES ($1, now() - $2 * interval '1 minute', $3, $4, $5, $6, $7, $8, $9::text::jsonb || jsonb_build_object('deleted_counts', $10::text::jsonb), jsonb_build_object('device', $11::text))`,
 		account, minutesAgo, actorKind, actorID, action, objectType, objectID, result, summary, deleted, device); err != nil {
 		t.Fatal(err)
 	}

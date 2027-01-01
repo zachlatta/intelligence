@@ -378,7 +378,7 @@ behind a reply, marked "Next, after this reply", has **Send now**, **Edit** and 
 - *Edit* keeps the message's files and its place. *Remove* deletes the message, and its turn when that has no other;
   the notice offers to put its words back in the box.
 - *Other pages* hear of it by the stream's `edited` and `removed`; one that was away hears when it is back. These come from
-  `audit_events` (`bot_message.edit`, `bot_message.remove`: which message, never its words), which also keeps
+  `audit` (`bot_message.edit`, `bot_message.remove`: which message, never its words), which also keeps
   a removed message from coming back when a device that never heard it was sent sends it again.
 - *On a server from before this* the messages are as they were changed; a page that is open on it does not hear of changes.
 
@@ -1787,7 +1787,7 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   so a grant for some runs never reaches a bot. Without `bot_edit`, a token cannot make a primary
   bot, and cannot change the files or add routines of the primary bot (403); what it writes is
   `external_untrusted`. Every use, allowed or refused, is in
-  `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`,
+  `audit` (`grant.use`, with `bot_id` and `permission` `bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`,
   `bot_file_put`, `bot_file_delete`, `bot_routine_create`, `bot_routine_update`, `bot_routine_delete`,
   `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`, `bot_reflect`,
   `bot_gate_test`, `bot_gate_test_command` or, with no `bot_id`, `bot_host_turns`);
@@ -2680,7 +2680,7 @@ grants, across turns, with no token to keep:
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval
   and privileged-proposal guards, rate limits, `Idempotency-Key`). The server finds the bot from the turn and the session from the bot; the
   caller names neither. The run page and the orchestrator name the agent as `bot:<slug>`, each use
-  is in `agent_approval_token_uses` with `bot_turn_id`, and a launched run's
+  is in `audit` (`grant.use`) with `turn_id`, and a launched run's
   `workflow_runs.agent_token_id` is the session. Without a live session the routes answer 401.
   `intelligence bot session status` says what it allows and until when.
 - **Repository setup.** Ask a bot to set up `github.com/example/demo`. It launches

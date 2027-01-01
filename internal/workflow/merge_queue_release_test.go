@@ -1257,7 +1257,7 @@ func TestTrainOwnerResolution(t *testing.T) {
 			}
 			if e.SetQueue(ctx, owner, c) == nil || g.one("SELECT count(*)::text FROM repo_land_leases WHERE released_at IS NULL") != "0" ||
 				g.one("SELECT count(*)::text FROM repo_land_requests WHERE status='landing'") != "0" ||
-				g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_lease' AND result='done'") != "1" ||
+				g.one("SELECT count(*)::text FROM audit WHERE action='merge_queue.resolve_lease' AND result='done'") != "1" ||
 				g.one("SELECT count(*)::text FROM repo_queue_events WHERE kind='settings' AND actor='account:owner' AND strpos(text,$1)>0 AND strpos(text,$2)>0", lease, c.ObservedTip) != "1" ||
 				g.one("SELECT stopped::text FROM repo_queue_settings") != "true" || g.tip() != c.ObservedTip {
 				t.Fatal("resolution replayed, unaudited or resumed work")

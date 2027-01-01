@@ -38,7 +38,7 @@ var minted = map[string]string{
 // notSecrets are strings of the same shape in the code that start no secret of ours.
 var notSecrets = map[string]string{
 	"sched_": "a kernel tracepoint", "draft_": "a Paseo creation key", "group_": "a model group's token",
-	"land_": "a run event's kind", "run_": "a firewall chain", "server_": "an audit summary field", "secret_": "a table's name",
+	"land_": "a run event's kind", "run_": "a firewall chain", "server_": "an audit summary field", "devbox_": "an audited limit's id", "secret_": "a table's name",
 	"tmpl_": "a test database", "ro_": "a test role", "_": "a separator",
 	"ghp_": "GitHub's", "gho_": "GitHub's", "ghu_": "GitHub's", "ghs_": "GitHub's", "ghr_": "GitHub's", "github_pat_": "GitHub's",
 	"npm_": "npm's", "hf_": "Hugging Face's", "gsk_": "Groq's", "re_": "Resend's", "whsec_": "Stripe's", "lin_api_": "Linear's",

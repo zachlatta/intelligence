@@ -20,8 +20,8 @@ func TestProposalRouteDecisionTurn(t *testing.T) {
 				for range 2 {
 					r.proposalAction(turn, id, "pass", `{"revision":1,"reason":"Please review first"}`, 200)
 				}
-				if n := needsValue[int](t, r.d, `SELECT count(*) FROM agent_approval_token_uses
-                    WHERE proposal_id=$1 AND action='proposal-pass' AND bot_turn_id=$2`, id, turn); n != 1 {
+				if n := needsValue[int](t, r.d, `SELECT count(*) FROM audit WHERE action = 'grant.use'
+					AND request_id=$1 AND permission='proposal-pass' AND turn_id=$2`, id, turn); n != 1 {
 					t.Fatalf("pass recorded %d times", n)
 				}
 				r.proposalAction(turn, id, "pass", `{"revision":1,"reason":"Different reason"}`, 409)

@@ -390,7 +390,7 @@ func TestUnarchiveNeedsItsOwnPermission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("back = %+v, %v", out, err)
 	}
-	if n := f.scalar(`SELECT count(*) FROM agent_approval_token_uses WHERE bot_id = $1 AND action = 'bot_unarchive' AND allowed`, b.ID); n != 1 {
+	if n := f.scalar(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND bot_id = $1 AND permission = 'bot_unarchive' AND result = 'done'`, b.ID); n != 1 {
 		t.Errorf("%d recorded uses, want 1", n)
 	}
 }
@@ -432,8 +432,8 @@ func TestUnarchiveIsNotToldOfARunThatEndedMeanwhile(t *testing.T) {
 			f.exec(`INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at) VALUES ($1, '00000000-0000-4000-8000-0000000000aa', 1, '{"steps":[]}', now())`, f.ann)
 			f.exec(`INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
 				VALUES ('00000000-0000-4000-8000-0000000000bb', $1, '00000000-0000-4000-8000-0000000000aa', 1, 'host-1', 'Fix the page', 'x', 0, 'running', now(), now())`, f.ann)
-			f.exec(`INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, at, allowed, bot_turn_id)
-				VALUES ($1, $2, '00000000-0000-4000-8000-0000000000bb', 'launch', $3, true, $4)`, f.token(f.ann, "launch"), f.ann, f.clock.Now(), m.TurnID)
+			f.exec(`INSERT INTO audit (grant_id, account_id, run_id, action, permission, at, actor_kind, turn_id)
+				VALUES ($1, $2, '00000000-0000-4000-8000-0000000000bb', 'grant.use', 'launch', $3, 'bot_turn', $4)`, f.token(f.ann, "launch"), f.ann, f.clock.Now(), m.TurnID)
 			ends := func() {
 				f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $1`, f.clock.Now())
 				f.clock.Add(time.Minute)

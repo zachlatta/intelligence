@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/cli"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -115,7 +116,7 @@ func TestAgentTokenUseThatNamesNobodyChangesNothing(t *testing.T) {
 	for _, u := range uses {
 		for _, tr := range tries {
 			before := callerState(t, d)
-			had := needsValue[int](t, d, `SELECT count(*) FROM agent_approval_token_uses`)
+			had := needsValue[int](t, d, `SELECT count(*) FROM audit WHERE action = 'grant.use'`)
 			rec := call(t, anon(h), u.method, u.path, u.body, asCaller(u.token, tr.name, tr.agent))
 			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "nothing was done") || !strings.Contains(rec.Body.String(), workflow.AgentHeader) {
 				t.Errorf("%s by %s = %d %s", u.action, tr.what, rec.Code, rec.Body)
@@ -123,8 +124,8 @@ func TestAgentTokenUseThatNamesNobodyChangesNothing(t *testing.T) {
 			if after := callerState(t, d); after != before {
 				t.Errorf("%s by %s changed\n%s\nto\n%s", u.action, tr.what, before, after)
 			}
-			got := needsValue[string](t, d, `SELECT concat_ws('|', count(*) - $1, (array_agg(action ORDER BY id DESC))[1], (array_agg(allowed ORDER BY id DESC))[1],
-				(array_agg(agent_id ORDER BY id DESC))[1], (array_agg(refusal LIKE '%nothing was done%' ORDER BY id DESC))[1]) FROM agent_approval_token_uses`, had)
+			got := needsValue[string](t, d, `SELECT concat_ws('|', count(*) - $1, (array_agg(permission ORDER BY id DESC))[1], (array_agg(result = 'done' ORDER BY id DESC))[1],
+				(array_agg(agent_id ORDER BY id DESC))[1], (array_agg(data->>'refusal' LIKE '%nothing was done%' ORDER BY id DESC))[1]) FROM audit WHERE action = 'grant.use'`, had)
 			if want := "1|" + u.action + "|f||t"; got != want {
 				t.Errorf("%s by %s is recorded as %s, want %s", u.action, tr.what, got, want)
 			}
@@ -165,14 +166,14 @@ func TestAgentTokenUseIsRecordedByName(t *testing.T) {
 			if rec := call(t, anon(h), u.method, u.path, u.body, hdr); rec.Code/100 != 2 {
 				t.Fatalf("%s as %s = %d %s", u.action, name, rec.Code, rec.Body)
 			}
-			if got := needsValue[string](t, d, `SELECT concat_ws('|', action, agent_id, allowed) FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != u.action+"|"+name+"|t" {
+			if got := needsValue[string](t, d, `SELECT concat_ws('|', permission, agent_id, (result = 'done')) FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`); got != u.action+"|"+name+"|t" {
 				t.Errorf("%s as %s is recorded as %s", u.action, name, got)
 			}
 		}
 	}
 	// a change approved in advance says on its proposal, too, who made it
-	if got := needsValue[string](t, d, `SELECT string_agg(DISTINCT concat_ws('|', p.filed_by_agent_id, p.decided_agent_id, e.actor_agent_id), ' ' ORDER BY concat_ws('|', p.filed_by_agent_id, p.decided_agent_id, e.actor_agent_id))
-		FROM workflow_proposals p JOIN workflow_proposal_events e ON e.proposal_id = p.id WHERE p.auto_approved_action IN ('bot_edit', 'bot_routine_edit') AND p.operation LIKE 'bot\_routine\_%'`); got != thrice(knownFiler)+" "+thrice("claude-session:"+callerSession)+" "+thrice("codex-session:"+callerSession) {
+	if got := needsValue[string](t, d, `SELECT string_agg(DISTINCT concat_ws('|', p.filed_by_agent_id, p.decided_agent_id, e.agent_id), ' ' ORDER BY concat_ws('|', p.filed_by_agent_id, p.decided_agent_id, e.agent_id))
+		FROM workflow_proposals p JOIN audit e ON e.action LIKE 'request.%' AND e.request_id = p.id WHERE p.auto_approved_action IN ('bot_edit', 'bot_routine_edit') AND p.operation LIKE 'bot\_routine\_%'`); got != thrice(knownFiler)+" "+thrice("claude-session:"+callerSession)+" "+thrice("codex-session:"+callerSession) {
 		t.Errorf("the proposals are by %s", got)
 	}
 	// About you: a named token reads it, and its refused edit says whose it was
@@ -184,13 +185,13 @@ func TestAgentTokenUseIsRecordedByName(t *testing.T) {
 			if rec := call(t, anon(h), method, path, `{}`, asCaller(token, name, "")); rec.Code != http.StatusForbidden {
 				t.Errorf("%s %s as %s = %d %s", method, path, name, rec.Code, rec.Body)
 			}
-			if got := needsValue[string](t, d, `SELECT concat_ws('|', action, agent_id, allowed) FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != "bot_owner_rules_edit|"+name+"|f" {
+			if got := needsValue[string](t, d, `SELECT concat_ws('|', permission, agent_id, (result = 'done')) FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`); got != "bot_owner_rules_edit|"+name+"|f" {
 				t.Errorf("%s %s as %s is recorded as %s", method, path, name, got)
 			}
 		}
 	}
 	// what a token changes elsewhere says the name too
-	if got := needsValue[string](t, d, `SELECT summary->>'agent_id' FROM audit_events WHERE action = 'bot.update' ORDER BY id DESC LIMIT 1`); got != "codex-session:"+callerSession {
+	if got := needsValue[string](t, d, `SELECT agent_id FROM audit WHERE action = 'bot.update' ORDER BY id DESC LIMIT 1`); got != "codex-session:"+callerSession {
 		t.Errorf("the bot's change is by %q", got)
 	}
 }
@@ -204,7 +205,7 @@ func TestAgentTokenPassNamesItsCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	const pass = `{"revision":1,"reason":"Check the seedlings"}`
-	const last = `SELECT concat_ws('|', action, agent_id, allowed, bot_turn_id IS NOT NULL) FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`
+	const last = `SELECT concat_ws('|', permission, agent_id, (result = 'done'), turn_id IS NOT NULL) FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`
 
 	r := newPostRig(t)
 	turn := r.reviewer(r.bot, `"scope":"all"`)
@@ -295,7 +296,7 @@ func TestAgentTokenOldCLIUntilTheCutoff(t *testing.T) {
 		}
 	}
 	send("", oldCLI, 200)
-	if got := needsValue[string](t, d, `SELECT string_agg(agent_id || '|' || allowed, ',' ORDER BY id) FROM agent_approval_token_uses`); got != "|true,|true,|false" {
+	if got := needsValue[string](t, d, `SELECT string_agg(agent_id || '|' || (result = 'done'), ',' ORDER BY id) FROM audit WHERE action = 'grant.use'`); got != "|true,|true,|false" {
 		t.Errorf("an old CLI's uses are recorded as %q", got)
 	}
 	send("", "intelligence-cli", 400)
@@ -454,13 +455,13 @@ func TestAgentTokenCLINamesItsSession(t *testing.T) {
 		if name == "" && !strings.Contains(out, "CLAUDE_CODE_SESSION_ID") {
 			t.Errorf("the refusal does not say how to name oneself: %s", out)
 		}
-		if got := needsValue[string](t, d, `SELECT agent_id FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != name {
+		if got := needsValue[string](t, d, `SELECT agent_id FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`); got != name {
 			t.Errorf("used as %q, want %q", got, name)
 		}
 		if code, out := cli("propose", settingsFile(t, home)); code == 0 || strings.Contains(out, "does not say who makes it") != (name == "") {
 			t.Errorf("propose as %q with a token for something else: %d %s", name, code, out)
 		}
-		if got := needsValue[string](t, d, `SELECT concat_ws('|', action, agent_id, allowed) FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != "plan_edit|"+name+"|f" {
+		if got := needsValue[string](t, d, `SELECT concat_ws('|', permission, agent_id, (result = 'done')) FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`); got != "plan_edit|"+name+"|f" {
 			t.Errorf("its proposal as %q is recorded as %s", name, got)
 		}
 		if code, out := cli("revoke"); code != 0 {
@@ -484,13 +485,14 @@ func TestAgentTokenPagesSayWhoInWords(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/runs/"+run+"/input", `{"text":"More"}`, hdr); rec.Code != http.StatusOK {
 		t.Fatalf("a bot's input = %d %s", rec.Code, rec.Body)
 	}
-	if got := needsValue[string](t, d, `SELECT agent_id || '|' || bot_turn_id FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != "bot:garden-bot|"+turn {
+	if got := needsValue[string](t, d, `SELECT agent_id || '|' || turn_id FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`); got != "bot:garden-bot|"+turn {
 		t.Errorf("a bot's use is recorded as %s", got)
 	}
 	id, _ := issueAgentToken(t, h, key, everyTokenUse)
 	for _, name := range []string{"", "agent-7", "claude-session:" + callerSession, "codex-session:" + callerSession} {
-		needsExec(t, d, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed)
-			SELECT id, account_id, $2, 'reply', $3, now(), true FROM agent_approval_tokens WHERE id = $1`, id, run, name)
+		if err := audit.RecordUse(t.Context(), d.Owner, audit.GrantUse{At: time.Now(), Account: h.(*testServer).acct.ID, TokenID: id, Permission: "reply", AgentID: name, RunID: run}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	var who []string
@@ -528,7 +530,7 @@ func TestAgentTokenNamesWhoSwitchesBotTurns(t *testing.T) {
 	sendReport(t, h, wfReport())
 	_, token := issueAgentToken(t, h, keyOf(t, h, "host-1"), everyTokenUse)
 	const path = "/api/hosts/host-1/bot-turns"
-	const last = `SELECT concat_ws('|', count(*) OVER (), action, agent_id, allowed, bot_id IS NULL, refusal LIKE '%nothing was done%') FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`
+	const last = `SELECT concat_ws('|', count(*) OVER (), permission, agent_id, (result = 'done'), bot_id IS NULL, coalesce(data->>'refusal', '') LIKE '%nothing was done%') FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`
 	allowed := func() bool {
 		return needsValue[bool](t, d, `SELECT bot_turns_allowed FROM hosts WHERE name = 'host-1'`)
 	}
@@ -537,13 +539,13 @@ func TestAgentTokenNamesWhoSwitchesBotTurns(t *testing.T) {
 		t.Helper()
 		needsExec(t, d, `UPDATE hosts SET bot_turns_allowed = false`)
 		before := callerState(t, d)
-		audited := needsValue[int](t, d, `SELECT count(*) FROM audit_events`)
+		audited := needsValue[int](t, d, `SELECT count(*) FROM audit WHERE action <> 'grant.use'`)
 		rec := call(t, anon(h), http.MethodPost, path, `{"allowed":true}`, asCaller(token, name, agent))
 		uses++
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "nothing was done") {
 			t.Errorf("%s = %d %s", what, rec.Code, rec.Body)
 		}
-		if allowed() || callerState(t, d) != before || needsValue[int](t, d, `SELECT count(*) FROM audit_events`) != audited {
+		if allowed() || callerState(t, d) != before || needsValue[int](t, d, `SELECT count(*) FROM audit WHERE action <> 'grant.use'`) != audited {
 			t.Errorf("%s changed something", what)
 		}
 		if got, want := needsValue[string](t, d, last), fmt.Sprintf("%d|bot_host_turns||f|t|t", uses); got != want {
@@ -568,7 +570,7 @@ func TestAgentTokenNamesWhoSwitchesBotTurns(t *testing.T) {
 		t.Errorf("an old CLI before the cutoff = %d %s", rec.Code, rec.Body)
 	}
 	clock.Add(time.Minute)
-	needsExec(t, d, `DELETE FROM agent_approval_token_uses WHERE allowed`)
+	dbtest.EditAudit(t, d.Owner, `DELETE FROM audit WHERE action = 'grant.use' AND result = 'done'`)
 	refused("an old CLI at the cutoff", "", oldCLI)
 
 	for name, words := range map[string]string{
@@ -583,7 +585,7 @@ func TestAgentTokenNamesWhoSwitchesBotTurns(t *testing.T) {
 		if got, want := needsValue[string](t, d, last), fmt.Sprintf("%d|bot_host_turns|%s|t|t|f", uses, name); got != want {
 			t.Errorf("on by %s is recorded as %s, want %s", name, got, want)
 		}
-		if got := needsValue[string](t, d, `SELECT concat_ws('|', action, actor_kind, summary->>'agent_id', summary->>'after') FROM audit_events ORDER BY id DESC LIMIT 1`); got != "host.update|agent_token|"+name+"|true" {
+		if got := needsValue[string](t, d, `SELECT concat_ws('|', action, actor_kind, agent_id, data->>'after') FROM audit ORDER BY id DESC LIMIT 1`); got != "host.update|agent_token|"+name+"|true" {
 			t.Errorf("on by %s is audited as %s", name, got)
 		}
 		says := strings.Join(auditSays(t, h, "/audit"), "\n")
@@ -640,14 +642,14 @@ func TestHostsCLINamesItsSession(t *testing.T) {
 		if code, out := cli(set, "on"); code != 0 {
 			t.Fatalf("on as %s = %d %s", name, code, out)
 		}
-		if got := needsValue[string](t, d, `SELECT concat_ws('|', action, agent_id, allowed) FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != "bot_host_turns|"+name+"|t" {
+		if got := needsValue[string](t, d, `SELECT concat_ws('|', permission, agent_id, (result = 'done')) FROM audit WHERE action = 'grant.use' ORDER BY id DESC LIMIT 1`); got != "bot_host_turns|"+name+"|t" {
 			t.Errorf("on as %s is recorded as %s", name, got)
 		}
 	}
 	if code, out := cli(map[string]string{"INTELLIGENCE_AGENT_TOKEN": token}, "on"); code == 0 || !strings.Contains(out, "CLAUDE_CODE_SESSION_ID") {
 		t.Errorf("on with a token and no name = %d %s", code, out)
 	}
-	if n := needsValue[int](t, d, `SELECT count(*) FROM agent_approval_token_uses WHERE allowed`); n != 3 {
+	if n := needsValue[int](t, d, `SELECT count(*) FROM audit WHERE action = 'grant.use' AND result = 'done'`); n != 3 {
 		t.Errorf("%d uses, want the 3 with the token: the host's key uses none", n)
 	}
 	for _, a := range agents {

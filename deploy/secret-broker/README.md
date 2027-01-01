@@ -22,7 +22,7 @@ on the host can connect.
 
 | Variable | What |
 | --- | --- |
-| `BROKER_DATABASE_URL` | The app's database as the broker's own role. Put the same URL in the server's `SECRET_BROKER_DATABASE_URL`: the server creates the role on its next start. The broker refuses the owner's URL, the read-only role, or any role that can write tables beyond `derived_credentials` and `secret_*`. |
+| `BROKER_DATABASE_URL` | The app's database as the broker's own role. Put the same URL in the server's `SECRET_BROKER_DATABASE_URL`: the server creates the role on its next start. The broker refuses the owner's URL, the read-only role, or any role that can write tables beyond `derived_credentials`, `audit` and `secret_*`. |
 | `BROKER_SEALING_KEY` | 32 random bytes in base64 (`openssl rand -base64 32`). Seals the broker's upstream roots. Never the server's `INTELLIGENCE_SECRETS_KEY`, which must not be set here (the broker refuses to start with it). |
 | `BROKER_SOCKET` | Optional; default `/run/intelligence-secret-broker/broker.sock`. |
 | `BROKER_VAULTWARDEN_URL` | `bw serve` on loopback, for example `http://127.0.0.1:8087`. Anything off loopback is refused. |
@@ -36,6 +36,14 @@ on the host can connect.
 Without the `BROKER_VAULTWARDEN_*` variables the broker still starts; catalog fetches answer 503.
 Without `BROKER_PDW_URL`, or without an account's `pdw_issuer` root, PDW calls answer 503.
 Without `BROKER_GITHUB_APP_ID` it starts with no github_app engine; GitHub token requests answer 503.
+
+## The audit
+
+What the broker does is in `audit` (`secret.*`). A broker from before that table writes `secret_events`, and refuses to
+start when its role may write `audit`. So its role gets that right only in the release of the server that drops
+`secret_events`, and that release comes after the one of the broker that knows `audit`:
+`SELECT version, capabilities FROM secret_broker_status` has `audit` in the capabilities of the broker that runs. Until
+then the trigger `bridge_secret_events` copies each row over, and such a broker goes on through the change by itself.
 
 ## Vaultwarden
 

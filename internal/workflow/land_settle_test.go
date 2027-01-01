@@ -279,7 +279,7 @@ func TestSettlingIsOfOneTip(t *testing.T) {
 			g.settle()
 			g.want(tc.status, tc.status == landUncertain)
 			if tc.status == landUncertain {
-				if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.land_settled'"); n != "0" {
+				if n := g.one("SELECT count(*)::text FROM audit WHERE action='merge_queue.land_settled'"); n != "0" {
 					t.Errorf("%s records", n)
 				}
 				// It is one tip again by the next look.
@@ -294,7 +294,7 @@ func TestSettlingIsOfOneTip(t *testing.T) {
 			if detail := g.one("SELECT detail FROM repo_land_requests WHERE id=$1", g.request); !strings.Contains(detail, "read at "+shortSha(tc.second.Tip)) {
 				t.Errorf("it says %s", detail)
 			}
-			if tip := g.one("SELECT summary->>'tip' FROM audit_events WHERE action='merge_queue.land_settled'"); tip != tc.second.Tip {
+			if tip := g.one("SELECT data->>'tip' FROM audit WHERE action='merge_queue.land_settled'"); tip != tc.second.Tip {
 				t.Errorf("the record is of %s", tip)
 			}
 		})
@@ -448,7 +448,7 @@ func TestUncertainLandSettlesFromTheBranch(t *testing.T) {
 			}
 			// Another server, or the next pass, finds nothing to do.
 			g.settle()
-			if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.land_settled'"); n != "1" {
+			if n := g.one("SELECT count(*)::text FROM audit WHERE action='merge_queue.land_settled'"); n != "1" {
 				t.Errorf("settled %s times", n)
 			}
 		})
@@ -623,7 +623,7 @@ func TestTwoServersSettleALandOnce(t *testing.T) {
 		}
 	}
 	g.want(landFailed, false)
-	if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.land_settled'"); n != "1" {
+	if n := g.one("SELECT count(*)::text FROM audit WHERE action='merge_queue.land_settled'"); n != "1" {
 		t.Errorf("settled %s times", n)
 	}
 }
@@ -752,7 +752,7 @@ func TestOwnerClearsAHeldLand(t *testing.T) {
 	if got := g.status(next); got != landLanding {
 		t.Errorf("the next landing is %s", got)
 	}
-	if n := g.one("SELECT count(*)::text FROM audit_events WHERE action='merge_queue.resolve_lease' AND result='done'"); n != "1" {
+	if n := g.one("SELECT count(*)::text FROM audit WHERE action='merge_queue.resolve_lease' AND result='done'"); n != "1" {
 		t.Errorf("%s records", n)
 	}
 	if err := g.e.SetQueue(ctx, owner, c); err == nil {

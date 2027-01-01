@@ -32,7 +32,7 @@ func TestSettingAHostAsItIsAuditsNothing(t *testing.T) {
 		}
 		want += step.changes
 		var got int
-		if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE object_id = 'host-1'`).Scan(&got); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE object_id = 'host-1'`).Scan(&got); err != nil {
 			t.Fatal(err)
 		}
 		if got != want {

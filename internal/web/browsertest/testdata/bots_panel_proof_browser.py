@@ -66,7 +66,7 @@ def sql(query):
 
 
 def undecided(what):
-    rows = sql(f"SELECT p.effective_status, (SELECT count(*) FROM workflow_proposal_events e WHERE e.proposal_id = p.id AND e.kind IN ('approved', 'rejected')) FROM workflow_proposal_status p WHERE p.id = '{kept}'")
+    rows = sql(f"SELECT p.effective_status, (SELECT count(*) FROM audit e WHERE e.request_id = p.id AND e.data->>'decision' IN ('approved', 'rejected')) FROM workflow_proposal_status p WHERE p.id = '{kept}'")
     check(rows == [["pending", 0]], f"{what}: the request is {rows}")
 
 
@@ -283,7 +283,7 @@ with sync_playwright() as p:
     page.locator("[data-chat] iframe.mcp-app-frame").first.content_frame.locator(".decided-line").get_by_text("Approved").first.wait_for()
     # The live chat may draw the decision, and replace the panel, before the panel has its answer. On a busy machine it does.
     check(len(sent) == 1 and answers in ([303], []), f"a double tap sent {sent}, answered {answers}")
-    rows = sql(f"SELECT e.kind, e.caller->>'via' FROM workflow_proposal_events e WHERE e.proposal_id = '{tapped}' AND e.kind IN ('approved', 'rejected')")
+    rows = sql(f"SELECT e.data->>'decision', e.client->>'via' FROM audit e WHERE e.request_id = '{tapped}' AND e.data->>'decision' IN ('approved', 'rejected')")
     check(rows == [["approved", "bots_chat"]], f"recorded {rows}")
     undecided("a tap on another request")
     browser.close()

@@ -105,16 +105,16 @@ const closeSQL = `WITH live AS MATERIALIZED (
  WHERE h.account_id=$1 AND h.closed_at IS NULL AND h.kind<>'topic'
  AND (NOT EXISTS(SELECT 1 FROM live l WHERE h.kind=l.kind AND ` + sameExposureSQL + `)
  OR (h.kind='proposal' AND cardinality(h.member_ids)=1 AND EXISTS (
- SELECT 1 FROM workflow_proposal_events e WHERE e.proposal_id=h.id AND e.account_id=$1 AND e.at>=h.shown_at
- AND e.kind IN ('approved','rejected'))))
+ SELECT 1 FROM audit e WHERE e.object_kind='workflow_proposal' AND e.object_id=h.id::text AND e.account_id=$1 AND e.at>=h.shown_at
+ AND e.action='request.decided' AND e.data->>'decision' IN ('approved','rejected'))))
 ), outcomes(kind,id,revision,at,actor,reason) AS (
  SELECT h.kind,h.id,h.revision,coalesce(change.at,p.decided_at,CASE WHEN p.effective_status='expired' THEN p.expires_at END),
- CASE WHEN change.agent_token_id IS NOT NULL OR change.on_behalf_of THEN 'bot'
-      WHEN change.kind IS NOT NULL THEN 'owner'
+ CASE WHEN change.grant_id IS NOT NULL OR (change.data->>'on_behalf_of')::boolean THEN 'bot'
+      WHEN change.action IS NOT NULL THEN 'owner'
       WHEN p.status='withdrawn' OR p.decided_agent_token_id IS NOT NULL THEN 'bot'
       WHEN p.status IN ('applied','rejected','undone') THEN 'owner' ELSE 'state' END,
- CASE WHEN change.kind='edited' THEN 'revised'
-      WHEN change.kind IN ('approved','rejected') THEN 'decided'
+ CASE WHEN change.action='request.edited' THEN 'revised'
+      WHEN change.action='request.decided' THEN 'decided'
       WHEN cardinality(h.member_ids)=1 AND p.revision>h.revision THEN 'revised'
       WHEN EXISTS(SELECT 1 FROM workflow_proposals x WHERE x.account_id=h.account_id AND x.replaces_id=p.id) THEN 'replaced'
       WHEN p.status='withdrawn' THEN 'withdrawn'
@@ -124,8 +124,9 @@ const closeSQL = `WITH live AS MATERIALIZED (
  SELECT s.* FROM workflow_proposal_status s WHERE s.account_id=h.account_id AND s.id=ANY(h.member_ids)
  ORDER BY s.decided_at DESC NULLS LAST,s.expires_at DESC,s.id LIMIT 1) p ON true
  LEFT JOIN LATERAL (
- SELECT e.* FROM workflow_proposal_events e WHERE e.proposal_id=ANY(h.member_ids) AND e.account_id=h.account_id
- AND ((e.kind='edited' AND cardinality(h.member_ids)=1 AND e.revision=h.revision+1) OR (e.kind IN ('approved','rejected') AND e.at>=h.shown_at))
+ SELECT e.* FROM audit e WHERE e.object_kind='workflow_proposal' AND e.object_id=ANY(h.member_ids::text[]) AND e.account_id=h.account_id
+ AND ((e.action='request.edited' AND cardinality(h.member_ids)=1 AND (e.data->>'revision')::bigint=h.revision+1)
+   OR (e.action='request.decided' AND e.data->>'decision' IN ('approved','rejected') AND e.at>=h.shown_at))
  ORDER BY e.at,e.id LIMIT 1) change ON true
  WHERE h.kind='proposal'
  UNION ALL

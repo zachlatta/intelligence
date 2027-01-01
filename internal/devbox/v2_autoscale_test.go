@@ -272,7 +272,7 @@ func TestGuardedAutoApprove(t *testing.T) {
 		t.Fatalf("proposal = status %q autoApproved=%v, want approved/true", p.Status, p.AutoApproved)
 	}
 
-	// Verify DB proposal, linked instance, audit_events, and devbox_instance_events.
+	// Verify DB proposal, linked instance, audit, and devbox_instance_events.
 	var decidedBy, devboxID string
 	var autoApproved bool
 	if err := f.d.Owner.QueryRow(ctx, `SELECT decided_by, auto_approved, coalesce(devbox_id::text, '') FROM devbox_proposals WHERE id = $1`, p.ID).
@@ -283,12 +283,12 @@ func TestGuardedAutoApprove(t *testing.T) {
 		t.Fatalf("db proposal = decidedBy=%q autoApproved=%v devboxID=%q", decidedBy, autoApproved, devboxID)
 	}
 	var auditCount, eventCount int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = 'devbox_proposal.auto_approve' AND object_id = $2 AND actor_kind = 'server'`,
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE account_id = $1 AND action = 'devbox_proposal.auto_approve' AND object_id = $2 AND actor_kind = 'server'`,
 		f.accountID, p.ID).Scan(&auditCount); err != nil {
 		t.Fatal(err)
 	}
 	if auditCount != 1 {
-		t.Errorf("audit_events count for auto_approve = %d, want 1", auditCount)
+		t.Errorf("audit count for auto_approve = %d, want 1", auditCount)
 	}
 	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM devbox_instance_events WHERE instance_id = $1 AND detail LIKE '%auto-approved%'`,
 		devboxID).Scan(&eventCount); err != nil {

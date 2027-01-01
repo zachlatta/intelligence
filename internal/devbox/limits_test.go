@@ -57,8 +57,8 @@ func TestSpendLimitsSaveClearAndHistory(t *testing.T) {
 		t.Fatalf("limits after clearing the monthly one = %+v, %v; want $75 and $1.25", l, err)
 	}
 
-	rows, err := f.d.Owner.Query(ctx, `SELECT limit_name || ' ' || coalesce(old_usd::text, '-') || ' ' || coalesce(new_usd::text, '-')
-		|| ' ' || server_usd || ' ' || changed_by FROM devbox_spend_limit_changes WHERE account_id = $1 AND changed_at = $2 ORDER BY id`, f.accountID, t0)
+	rows, err := f.d.Owner.Query(ctx, `SELECT concat_ws(' ', data->>'limit', coalesce(data->'before'->>'usd', '-'), coalesce(data->'after'->>'usd', '-'),
+		data->>'server_usd', data->>'changed_by') FROM audit WHERE action = 'settings.changed' AND account_id = $1 AND at = $2 ORDER BY id`, f.accountID, t0)
 	if err != nil {
 		t.Fatal(err)
 	}

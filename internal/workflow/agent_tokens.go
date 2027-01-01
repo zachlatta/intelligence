@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/caller"
 )
 
@@ -104,7 +105,7 @@ const (
 var ErrAgentTokenPending = errors.New("not decided yet: Zach has not approved or denied this agent approval token")
 
 // ErrAgentTokenInvalid is a token that is unknown, not yet claimed, revoked or expired.
-var ErrAgentTokenInvalid = errors.New("bad, expired or revoked agent approval token")
+var ErrAgentTokenInvalid error = audit.Words("bad, expired or revoked agent approval token")
 
 // AgentTokenRequest is an agent's ask: ScopeValue names the repository, workflow or run (empty
 // for all), and TTL counts from Zach's approval, not from the request.
@@ -173,6 +174,9 @@ type AgentToken struct {
 
 // HasAction reports whether the granted token carries action.
 func (t AgentToken) HasAction(action string) bool { return slices.Contains(t.Actions, action) }
+
+// allows is what the token carries, as a refusal names it.
+func (t AgentToken) allows() audit.Words { return audit.Words(strings.Join(t.Actions, ", ")) }
 
 const agentTokenColumns = `id::text, account_id, status, requested_host, requested_agent_id, reason, requested_scope,
 	requested_scope_value, requested_actions, requested_ttl_seconds, created_at, request_expires_at,
@@ -552,7 +556,7 @@ func (e *Engine) revokeAgentToken(ctx context.Context, account int64, id, by, re
 			return err
 		}
 		if t.Status != "approved" {
-			return conflict("only an approved agent approval token can be revoked (this one is %s)", t.Status)
+			return conflict("only an approved agent approval token can be revoked (this one is %s)", audit.Words(t.Status))
 		}
 		if t.RevokedAt != nil {
 			return conflict("this agent approval token is already revoked")
@@ -809,20 +813,11 @@ func agentTokenWho(a agentTokenActor) string {
 // ActWithAgentToken is an agent (agentID) using token t on account's run runID: approve its
 // sign-off, deny what it asked, reply to its ask, or send it more input. It checks, under the
 // token's row lock, that the token is still live, carries the action and covers the run; every
-// attempt, allowed or refused, is recorded in agent_approval_token_uses. An ask that is Zach's alone
+// attempt, allowed or refused, is recorded in audit (grant.use). An ask that is Zach's alone
 // (ownerOnlyAsk) takes no approval, denial or reply from a token: each would end the ask before Zach
 // saw it. storedAsSecret says the text looked like a secret and was stored as one, not sent as text.
 func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, action, text, agentID string) (storedAsSecret bool, _ error) {
-	refuse := func(err error) error {
-		var runRef, wfRef any
-		if uuidRe.MatchString(runID) {
-			var wf string
-			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
-				runRef, wfRef = runID, wf
-			}
-		}
-		return e.recordAgentTokenRefusal(ctx, t, action, agentID, runRef, wfRef, "", err, "no such run in this account")
-	}
+	refuse := func(err error) error { return e.refusedAgentToken(ctx, t, action, agentID, runID, err) }
 	agentID, err := e.tokenCaller(ctx, agentID)
 	if err != nil {
 		return false, refuse(err)
@@ -855,7 +850,7 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 			return bad("unknown action %q: want approve, deny, reply or input", action)
 		}
 		if !cur.HasAction(need) {
-			return forbidden("this agent approval token does not allow %s (it allows %s)", need, strings.Join(cur.Actions, ", "))
+			return forbidden("this agent approval token does not allow %s (it allows %s)", audit.Words(need), cur.allows())
 		}
 		r, err := e.lockQueueAndRun(ctx, tx, cur.Account, runID)
 		if err != nil {
@@ -916,12 +911,7 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, r.ID, r.WorkflowID, action, agentID, e.Now(), botTurnOf(ctx))
-		return err
+		return e.usedAgentToken(ctx, tx, cur, r, action, agentID)
 	})
 	if err != nil {
 		return false, refuse(err)
@@ -956,18 +946,23 @@ func tokenAgentNotInRun(ctx context.Context, tx pgx.Tx, t AgentToken, r run) err
 	return nil
 }
 
-// recordAgentTokenRefusal records that t was refused for action (on runRef and wfRef, when they
-// are the account's), and returns err. notFound says why for ErrNotFound.
-func (e *Engine) recordAgentTokenRefusal(ctx context.Context, t AgentToken, action, agentID string, runRef, wfRef any, idem string, err error, notFound string) error {
-	why := err.Error()
+// usedTokenTx counts and records u, which its token allowed, for the bot turn that ctx acts for.
+func usedTokenTx(ctx context.Context, tx pgx.Tx, u audit.GrantUse) error {
+	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, u.TokenID, u.At); err != nil {
+		return err
+	}
+	u.TurnID = botTurnID(ctx)
+	return audit.RecordUse(ctx, tx, u)
+}
+
+// recordAgentTokenRefusal records that t was refused u (what it names must be the account's), and returns err, which
+// is why. notFound says why for ErrNotFound.
+func (e *Engine) recordAgentTokenRefusal(ctx context.Context, t AgentToken, u audit.GrantUse, err error, notFound audit.Words) error {
+	u.At, u.Account, u.TokenID, u.TurnID, u.Refusal = e.Now(), t.Account, t.ID, botTurnID(ctx), audit.ReasonOf(err)
 	if errors.Is(err, ErrNotFound) {
-		why = notFound
+		u.Refusal = notFound
 	}
-	if len(why) > 500 {
-		why = why[:500]
-	}
-	if _, lerr := e.p.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, refusal, idempotency_key, bot_turn_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8, $9, $10)`, t.ID, t.Account, runRef, wfRef, action, agentID, e.Now(), why, idem, botTurnOf(ctx)); lerr != nil {
+	if lerr := audit.RecordUse(ctx, e.p, u); lerr != nil {
 		return errors.Join(err, lerr)
 	}
 	return err

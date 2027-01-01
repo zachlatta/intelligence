@@ -120,7 +120,7 @@ func TestAnAgentGivesItsRunToABot(t *testing.T) {
 			t.Errorf("%s: %d %s", what, code, msg)
 		}
 	}
-	if got := needsValue[int](t, d, `SELECT count(*) FROM agent_approval_token_uses WHERE action = 'hand' AND allowed`); got != 2 {
+	if got := needsValue[int](t, d, `SELECT count(*) FROM audit WHERE action = 'grant.use' AND permission = 'hand' AND result = 'done'`); got != 2 {
 		t.Errorf("%d uses recorded, want 2", got)
 	}
 }

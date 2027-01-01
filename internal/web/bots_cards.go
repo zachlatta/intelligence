@@ -517,15 +517,15 @@ func (c *botStreamCard) setReviewAddress(address string) {
 // unchecked siblings for matching chat messages and current status for Undo.
 func (a *app) groupResults(r *http.Request, v viewer) ([]botGroupResult, error) {
 	rows, err := v.pool.Query(r.Context(), `WITH receipts AS MATERIALIZED (
-   SELECT e.id,e.account_id,e.caller->'bot_group'->'selected' AS selected,
-     ARRAY(SELECT m.id FROM jsonb_array_elements_text(e.caller->'bot_group'->'members') m(id)
-       WHERE NOT (e.caller->'bot_group'->'selected' ? m.id)
-       OR NOT EXISTS (SELECT 1 FROM workflow_proposal_events later
-         WHERE later.account_id=e.account_id AND later.proposal_id=m.id::uuid
-           AND later.kind='reopened' AND later.id>e.id)) AS members
-   FROM workflow_proposal_events e
-   WHERE e.account_id=$1 AND e.at>now()-interval '1 day' AND e.caller ? 'bot_group'
-     AND e.caller->>'session_id'=$2 AND e.caller->>'via'='bots_chat'
+   SELECT e.id,e.account_id,e.client->'bot_group'->'selected' AS selected,
+     ARRAY(SELECT m.id FROM jsonb_array_elements_text(e.client->'bot_group'->'members') m(id)
+       WHERE NOT (e.client->'bot_group'->'selected' ? m.id)
+       OR NOT EXISTS (SELECT 1 FROM audit later
+         WHERE later.account_id=e.account_id AND later.object_kind='workflow_proposal' AND later.object_id=m.id
+           AND later.action='request.reopened' AND later.id>e.id)) AS members
+   FROM audit e
+   WHERE e.account_id=$1 AND e.at>now()-interval '1 day' AND e.object_kind='workflow_proposal' AND e.client ? 'bot_group'
+     AND e.client->>'session_id'=$2 AND e.client->>'via'='bots_chat'
  )
  SELECT g.id,g.members,p.id::text,p.status
  FROM receipts g CROSS JOIN LATERAL unnest(g.members) m(id)

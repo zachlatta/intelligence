@@ -20,8 +20,8 @@ func TestBotStreamHasTheStepsOfARequest(t *testing.T) {
 	start := func(title string) string {
 		run := c.row(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, created_at, updated_at)
 			SELECT account_id, id, 1, 'host-1', 'private words', $2, 'private words', 'running', now(), now() FROM workflows WHERE id = $1 RETURNING id::text`, wf, title)
-		return c.row(`INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed, bot_turn_id)
-			SELECT $1::uuid, account_id, id, 'launch', 'agent-chief', now(), true, $3::uuid FROM workflow_runs WHERE id = $2 RETURNING run_id::text`, token, run, c.first.TurnID)
+		return c.row(`INSERT INTO audit (grant_id, account_id, run_id, action, permission, agent_id, actor_kind, turn_id)
+			SELECT $1::uuid, account_id, id, 'grant.use', 'launch', 'agent-chief', 'bot_turn', $3::uuid FROM workflow_runs WHERE id = $2 RETURNING run_id::text`, token, run, c.first.TurnID)
 	}
 	runs := []string{start("Fix <b>the</b> **gate**"), start("Oil the hinge"), start("Paint the fence")}
 	goesLive := func(run string) {

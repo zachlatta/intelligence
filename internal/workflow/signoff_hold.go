@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -67,9 +68,9 @@ func parseHold(s string) (kind, ref string, err error) {
 	m := holdRe.FindStringSubmatch(strings.Join(strings.Fields(s), " "))
 	switch {
 	case m == nil && holdTimeRe.MatchString(idRe.ReplaceAllString(s, " ")):
-		return "", "", bad("a hold cannot be a time, a date or a duration (%q): a run waits only for another run. Use %s.", truncate(s, 200), holdForms)
+		return "", "", bad("a hold cannot be a time, a date or a duration (%q): a run waits only for another run. Use %s.", truncate(s, 200), audit.Words(holdForms))
 	case m == nil:
-		return "", "", bad("%q is not a hold: use %s.", truncate(s, 200), holdForms)
+		return "", "", bad("%q is not a hold: use %s.", truncate(s, 200), audit.Words(holdForms))
 	case strings.HasSuffix(strings.ToLower(m[2]), "lands"):
 		return holdLands, strings.ToLower(m[1]), nil
 	}
@@ -184,7 +185,7 @@ func (e *Engine) holdApproval(ctx context.Context, tx pgx.Tx, r run, hold, promp
 		return false, "", err
 	}
 	if r.Status != Waiting && r.Status != ParkedSignoff {
-		return false, "", conflict("a hold goes with the approval of a run that waits on its sign-off ask; this run is %s: approve it with no hold", r.Status)
+		return false, "", conflict("a hold goes with the approval of a run that waits on its sign-off ask; this run is %s: approve it with no hold", audit.Words(r.Status))
 	}
 	pending, err := pendingSecretNames(ctx, tx, r.ID)
 	if err != nil {

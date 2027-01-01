@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/fleet"
@@ -186,20 +187,20 @@ func TestDocumentedAuditQueriesRun(t *testing.T) {
 	}
 }
 
-// failAudits has d refuse every insert into audit_events until the test ends.
+// failAudits has d refuse every insert into audit until the test ends.
 func failAudits(t *testing.T, d dbtest.DB) {
 	t.Helper()
 	if _, err := d.Owner.Exec(t.Context(), `CREATE FUNCTION fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'simulated audit failure'; END $$;
-		CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION fail_audit_insert()`); err != nil {
+		CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit FOR EACH ROW EXECUTE FUNCTION fail_audit_insert()`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Owner.Exec(context.Background(), `DROP TRIGGER IF EXISTS fail_audit_insert ON audit_events; DROP FUNCTION IF EXISTS fail_audit_insert()`)
+		_, _ = d.Owner.Exec(context.Background(), `DROP TRIGGER IF EXISTS fail_audit_insert ON audit; DROP FUNCTION IF EXISTS fail_audit_insert()`)
 	})
 }
 
-// TestAuditTransactionalRollbackOnInsertFailure proves that when inserting into audit_events
+// TestAuditTransactionalRollbackOnInsertFailure proves that when inserting into audit
 // fails, the enclosing state-changing transaction rolls back and the change does not happen.
 func TestAuditTransactionalRollbackOnInsertFailure(t *testing.T) {
 	t.Parallel()
@@ -254,8 +255,8 @@ func TestAuditRecordsRefusedAttemptsUpToALimit(t *testing.T) {
 	}
 	row := func(where string, args ...any) (n int, last string) {
 		t.Helper()
-		if err := d.Owner.QueryRow(ctx, `SELECT count(*), coalesce(max(concat_ws('|', account_id, actor_kind, actor_id, action, object_type, object_id, device, client_addr, summary->>'reason')), '')
-			FROM audit_events WHERE result = 'refused' AND `+where, args...).Scan(&n, &last); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT count(*), coalesce(max(concat_ws('|', account_id, actor_kind, actor_id, action, object_kind, object_id, client->>'device', client->>'client_addr', data->>'reason')), '')
+			FROM audit WHERE result = 'refused' AND `+where, args...).Scan(&n, &last); err != nil {
 			t.Fatal(err)
 		}
 		return n, last
@@ -278,7 +279,7 @@ func TestAuditRecordsRefusedAttemptsUpToALimit(t *testing.T) {
 	// Someone types a password into the username field: it is not kept.
 	phone["X-Forwarded-For"] = "198.51.100.78"
 	call(t, anon(h), http.MethodPost, "/api/session", `{"username":"typed-my-password-here","password":"x"}`, phone)
-	if n, got := row("summary->>'reason' = 'unknown_username'"); n != 1 || strings.Contains(got, "typed-my-password") {
+	if n, got := row("data->>'reason' = 'unknown_username'"); n != 1 || strings.Contains(got, "typed-my-password") {
 		t.Fatalf("sign-in with an unknown username recorded %d times, as %q", n, got)
 	}
 
@@ -316,7 +317,7 @@ func TestAuditRecordsRefusedAttemptsUpToALimit(t *testing.T) {
 	}
 }
 
-// TestAuditLogNamesWhoActedInEveryTrail: the trails that audit_log reads beside audit_events say
+// TestAuditLogNamesWhoActedInEveryTrail: the trails that audit_log reads beside audit say
 // who acted, and a browser's session, device and address.
 func TestAuditLogNamesWhoActedInEveryTrail(t *testing.T) {
 	t.Parallel()
@@ -369,7 +370,7 @@ func TestAuditLogNamesWhoActedInEveryTrail(t *testing.T) {
 }
 
 // TestAuditPoint3ActionsAndNoSecrets exercises every required area in point 3 and verifies:
-// (a) expected audit_events rows exist, (b) deleting bots/hosts preserves audit rows, and
+// (a) expected audit rows exist, (b) deleting bots/hosts preserves audit rows, and
 // (c) no secret, password, token, cookie, hash, push key, or file/message body ever appears.
 func TestAuditPoint3ActionsAndNoSecrets(t *testing.T) {
 	t.Parallel()
@@ -598,8 +599,8 @@ func TestAuditPoint3ActionsAndNoSecrets(t *testing.T) {
 		t.Fatalf("sign out: %d %s", r.Code, r.Body)
 	}
 
-	// Verify all expected actions were recorded in audit_events.
-	rows, err := d.Owner.Query(ctx, `SELECT action, summary::text, deleted_counts::text, device, client_addr FROM audit_events`)
+	// Verify all expected actions were recorded in audit.
+	rows, err := d.Owner.Query(ctx, `SELECT action, data::text, coalesce(data->>'deleted_counts', ''), coalesce(client->>'device', ''), coalesce(client->>'client_addr', '') FROM audit`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -629,11 +630,11 @@ func TestAuditPoint3ActionsAndNoSecrets(t *testing.T) {
 	}
 	for _, want := range wantActions {
 		if actions[want] == 0 {
-			t.Errorf("missing audit_events row for action %q (got actions: %v)", want, actions)
+			t.Errorf("missing audit row for action %q (got actions: %v)", want, actions)
 		}
 	}
 
-	// Also verify secrets / file bodies never appear in audit_events OR audit_log view!
+	// Also verify secrets / file bodies never appear in audit OR audit_log view!
 	var viewBlob string
 	if err := d.Owner.QueryRow(ctx, `SELECT coalesce(string_agg(summary::text || ' ' || object_id || ' ' || actor_id, E'\n'), '') FROM audit_log`).Scan(&viewBlob); err != nil {
 		t.Fatal(err)
@@ -652,7 +653,7 @@ func TestAuditPoint3ActionsAndNoSecrets(t *testing.T) {
 	}
 }
 
-// TestAuditAccountSeparationAndUnifiedView verifies two accounts each see their own audit_events
+// TestAuditAccountSeparationAndUnifiedView verifies two accounts each see their own audit
 // and domain trail rows in audit_log and never each other's.
 func TestAuditAccountSeparationAndUnifiedView(t *testing.T) {
 	t.Parallel()
@@ -664,14 +665,13 @@ func TestAuditAccountSeparationAndUnifiedView(t *testing.T) {
 	asBob := sessionFor(t, ts.store, bob)
 	joinHost(t, ts.store, bob, "bob-only-host")
 
-	// Alice generates an audit_events row and a bot_file_revisions row.
-	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO audit_events (account_id, actor_kind, actor_id, action, object_type, object_id, result)
+	// Alice generates an audit row and a bot_file_revisions row.
+	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO audit (account_id, actor_kind, actor_id, action, object_kind, object_id, result)
 		VALUES ($1, 'browser', $2, 'host.update', 'host', 'alice-only-host', 'done')`, ts.acct.ID, ts.acct.Username); err != nil {
 		t.Fatal(err)
 	}
-	// Bob generates a secret_events row.
-	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, host, secret_name)
-		VALUES ($1, 'mint', 'bob-only-host', 'bob/SECRET')`, bob.ID); err != nil {
+	// Bob's host is given a secret.
+	if err := audit.RecordSecret(ctx, ts.d.Owner, audit.SecretEvent{Account: bob.ID, Kind: "mint", Host: "bob-only-host", Name: "bob/SECRET"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -685,14 +685,14 @@ func TestAuditAccountSeparationAndUnifiedView(t *testing.T) {
 		t.Fatalf("alice saw bob's audit_log rows: %s", aliceOut)
 	}
 
-	// Query audit_log as Bob: sees bob/SECRET (from secret_events) and bob-only-host, never alice-only-host.
+	// Query audit_log as Bob: sees bob/SECRET and bob-only-host, never alice-only-host.
 	bobRec := call(t, h, http.MethodPost, "/api/sql", q(`SELECT source, object_id FROM audit_log ORDER BY created_at DESC LIMIT 100`), sameOriginFetch, asBob)
 	if bobRec.Code != http.StatusOK {
 		t.Fatalf("bob sql: %d %s", bobRec.Code, bobRec.Body)
 	}
 	bobOut := bobRec.Body.String()
 	if !strings.Contains(bobOut, "bob/SECRET") || !strings.Contains(bobOut, "secret_events") {
-		t.Fatalf("bob did not see secret_events in audit_log: %s", bobOut)
+		t.Fatalf("bob did not see his secret in audit_log: %s", bobOut)
 	}
 	if strings.Contains(bobOut, "alice-only-host") {
 		t.Fatalf("bob saw alice's audit_log rows: %s", bobOut)
@@ -712,8 +712,8 @@ func TestAuditRecordsChatsDeletedWithArchivedAgents(t *testing.T) {
 	sendReport(t, h, sampleReport)
 	var rows, chats int
 	var mine bool
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*), sum((deleted_counts->>'transcripts')::int), bool_and(account_id = $1 AND object_id = 'host-1')
-		FROM audit_events WHERE action = 'server_cleanup.remove_chats'`, h.(*testServer).acct.ID).Scan(&rows, &chats, &mine); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*), sum((data->'deleted_counts'->>'transcripts')::int), bool_and(account_id = $1 AND object_id = 'host-1')
+		FROM audit WHERE action = 'server_cleanup.remove_chats'`, h.(*testServer).acct.ID).Scan(&rows, &chats, &mine); err != nil {
 		t.Fatal(err)
 	}
 	if rows != 1 || chats != 1 || !mine {
@@ -765,7 +765,7 @@ func TestAuditKeylessHostReportShowsNothingToOthers(t *testing.T) {
 	// No account can be named: the chats stay, rather than go unrecorded.
 	report()
 	var chats, recorded int
-	if err := d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM transcripts WHERE agent_id = 'gone'), (SELECT count(*) FROM audit_events WHERE action = 'server_cleanup.remove_chats')`).Scan(&chats, &recorded); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM transcripts WHERE agent_id = 'gone'), (SELECT count(*) FROM audit WHERE action = 'server_cleanup.remove_chats')`).Scan(&chats, &recorded); err != nil {
 		t.Fatal(err)
 	}
 	if chats != 1 || recorded != 0 {
@@ -801,7 +801,7 @@ func TestAuditRecordsCommandsSentToAHost(t *testing.T) {
 		}
 	}
 	var sent int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events e JOIN commands c ON c.id::text = e.summary->>'command_id' AND c.kind = e.summary->>'kind'
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit e JOIN commands c ON c.id::text = e.data->>'command_id' AND c.kind = e.data->>'kind'
 		WHERE e.action = 'host.command' AND e.object_id = 'host-1'`).Scan(&sent); err != nil {
 		t.Fatal(err)
 	}
@@ -819,7 +819,7 @@ func TestAuditRecordsCommandsSentToAHost(t *testing.T) {
 	if want := fmt.Sprintf("%d|browser|%s|t|Chrome on Mac|203.0.113.10|a-1", ts.acct.ID, ts.acct.Username); who != want {
 		t.Errorf("after the host is removed, its archive_agent command was by %q, want %q", who, want)
 	}
-	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(e::text, ' ') FROM audit_events e`).Scan(&all); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(e::text, ' ') FROM audit e`).Scan(&all); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(all, said) {
@@ -830,7 +830,7 @@ func TestAuditRecordsCommandsSentToAHost(t *testing.T) {
 	joinHost(t, ts.store, ts.acct, "host-1")
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen) VALUES ('host-1', now());
 		CREATE FUNCTION no_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no audit'; END $$;
-		CREATE TRIGGER no_audit BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION no_audit()`); err != nil {
+		CREATE TRIGGER no_audit BEFORE INSERT ON audit FOR EACH ROW EXECUTE FUNCTION no_audit()`); err != nil {
 		t.Fatal(err)
 	}
 	if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/commands", `{"kind":"archive_agent","args":{"agentId":"a-1"}}`, sameOriginFetch); rec.Code != http.StatusInternalServerError {
@@ -899,10 +899,10 @@ func TestAuditNamesWhoRevokedGatewayTokens(t *testing.T) {
 	// Without a caller, a revocation is the server's sweep, or from before callers were kept: never the host's.
 	for detail, want := range map[string]string{"read token, token expired: already expired upstream": "server|", "gateway token: run gateway revoke": "unknown|"} {
 		var got string
-		if err := d.Owner.QueryRow(ctx, `INSERT INTO secret_events (account_id, kind, host, detail) VALUES ($1, 'revoke', 'host-1', $2) RETURNING id::text`, ts.acct.ID, detail).Scan(&got); err != nil {
+		if err := audit.RecordSecret(ctx, d.Owner, audit.SecretEvent{Account: ts.acct.ID, Kind: "revoke", Host: "host-1", Detail: detail}); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.Owner.QueryRow(ctx, `SELECT actor_kind || '|' || actor_id FROM audit_log WHERE event_id = 'secret_events:' || $1::text`, got).Scan(&got); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT actor_kind || '|' || actor_id FROM audit_log WHERE action = 'secret.revoke' AND summary->>'detail' = $1 ORDER BY created_at DESC LIMIT 1`, detail).Scan(&got); err != nil {
 			t.Fatal(err)
 		}
 		if got != want {
@@ -921,7 +921,7 @@ func TestAuditRefusalsCannotBeHidden(t *testing.T) {
 	added := func(want int, what string, do func()) {
 		t.Helper()
 		count := func() (n int) {
-			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit_events WHERE result = 'refused'`).Scan(&n); err != nil {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit WHERE result = 'refused'`).Scan(&n); err != nil {
 				t.Fatal(err)
 			}
 			return n
@@ -977,8 +977,8 @@ func auditOf(t *testing.T, d dbtest.DB, since int64) ([]string, int64) {
 	t.Helper()
 	var rows []string
 	var last int64
-	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(array_agg(concat_ws(' ', action, object_id, 'by', actor_kind, summary - 'name' - 'before' - 'after') ORDER BY id), '{}'), coalesce(max(id), $1)
-		FROM audit_events WHERE id > $1`, since).Scan(&rows, &last); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(array_agg(concat_ws(' ', action, object_id, 'by', actor_kind, data - 'name' - 'before' - 'after') ORDER BY id), '{}'), coalesce(max(id), $1)
+		FROM audit WHERE id > $1`, since).Scan(&rows, &last); err != nil {
 		t.Fatal(err)
 	}
 	return rows, last
@@ -1077,8 +1077,8 @@ func TestAuditUpdatesSayWhatChanged(t *testing.T) {
 	check := func(action, object, fields, before, after string) {
 		t.Helper()
 		var gotFields, gotBefore, gotAfter, all string
-		if err := d.Owner.QueryRow(t.Context(), `SELECT (summary->'changed_fields')::text, jsonb_strip_nulls(summary->'before')::text, jsonb_strip_nulls(summary->'after')::text, summary::text
-			FROM audit_events WHERE action = $1 AND object_id = $2 ORDER BY id DESC LIMIT 1`, action, object).Scan(&gotFields, &gotBefore, &gotAfter, &all); err != nil {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT (data->'changed_fields')::text, jsonb_strip_nulls(data->'before')::text, jsonb_strip_nulls(data->'after')::text, data::text
+			FROM audit WHERE action = $1 AND object_id = $2 ORDER BY id DESC LIMIT 1`, action, object).Scan(&gotFields, &gotBefore, &gotAfter, &all); err != nil {
 			t.Fatalf("%s: %v", action, err)
 		}
 		if gotFields != fields || gotBefore != before || gotAfter != after {
@@ -1122,8 +1122,8 @@ func TestAuditUpdatesSayWhatChanged(t *testing.T) {
 	do("PUT", "/api/workflows/"+one+"/default", `{"default":true}`)
 	do("PUT", "/api/workflows/"+two+"/default", `{"default":true}`)
 	var history []string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg((summary->>'name') || ' ' || (summary->>'before') || ' ' || (summary->>'after') ORDER BY id)
-		FROM audit_events WHERE action = 'workflow.set_default'`).Scan(&history); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg((data->>'name') || ' ' || (data->>'before') || ' ' || (data->>'after') ORDER BY id)
+		FROM audit WHERE action = 'workflow.set_default'`).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"One false true", "One true false", "Two false true"}; !slices.Equal(history, want) {
@@ -1192,9 +1192,9 @@ func TestAuditRetryIsWhoeverAskedForIt(t *testing.T) {
 
 		_, last := auditOf(t, d, 0)
 		do(c.h, "/api/bots/"+bot+"/turns/"+turn+"/retry", `{"resume":true}`, c.header)
-		got := scan(`SELECT coalesce(string_agg(concat_ws(' ', action, object_id, 'by', actor_kind, actor_id, summary->'changed_fields',
-				coalesce(summary->'before'->>'status', summary->>'before'), coalesce(summary->'after'->>'status', summary->>'after')), E'\n' ORDER BY id), '')
-			FROM audit_events WHERE id > $1`, last)
+		got := scan(`SELECT coalesce(string_agg(concat_ws(' ', action, object_id, 'by', actor_kind, actor_id, data->'changed_fields',
+				coalesce(data->'before'->>'status', data->>'before'), coalesce(data->'after'->>'status', data->>'after')), E'\n' ORDER BY id), '')
+			FROM audit WHERE id > $1 AND action LIKE 'bot%'`, last)
 		want := "bot.update " + bot + " by " + c.who + ` ["status"] paused active` + "\n" + "bot_routine.update " + routine + " by " + c.who + ` ["status"] paused active`
 		if got != want {
 			t.Errorf("%s: the retry recorded\n%s\nwant\n%s", slug, got, want)
@@ -1231,10 +1231,10 @@ func TestAuditRecordsChannelsSettings(t *testing.T) {
 	do("POST", "/api/comms/topics/"+topic+"/reopen", `{}`)
 
 	var got string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(concat_ws(' ', action, object_type, object_id, 'by', actor_kind, actor_id, account_id, summary->>'slug',
-			summary->'changed_fields', summary->'before'->>'paused', summary->'after'->>'paused',
-			summary->'before'->>'comms_wakes_enabled', summary->'after'->>'comms_wakes_enabled'), E'\n' ORDER BY id), '')
-		FROM audit_events WHERE id > $1`, last).Scan(&got); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(concat_ws(' ', action, object_kind, object_id, 'by', actor_kind, actor_id, account_id, data->>'slug',
+			data->'changed_fields', data->'before'->>'paused', data->'after'->>'paused',
+			data->'before'->>'comms_wakes_enabled', data->'after'->>'comms_wakes_enabled'), E'\n' ORDER BY id), '')
+		FROM audit WHERE id > $1`, last).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
 	by := fmt.Sprintf(" by browser %s %d ", ts.acct.Username, ts.acct.ID)
@@ -1247,7 +1247,7 @@ func TestAuditRecordsChannelsSettings(t *testing.T) {
 		t.Errorf("recorded\n%s\nwant\n%s", got, want)
 	}
 	var words int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit_events WHERE summary::text LIKE '%WORDS%'`).Scan(&words); err != nil || words != 0 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit WHERE data::text LIKE '%WORDS%'`).Scan(&words); err != nil || words != 0 {
 		t.Errorf("%d rows hold what was said (%v)", words, err)
 	}
 	page := call(t, h, http.MethodGet, "/audit", "", nil).Body.String()
@@ -1259,7 +1259,7 @@ func TestAuditRecordsChannelsSettings(t *testing.T) {
 
 	// A change that cannot be recorded does not happen.
 	if _, err := d.Owner.Exec(t.Context(), `CREATE FUNCTION no_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit unavailable'; END $$;
-		CREATE TRIGGER no_audit BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION no_audit()`); err != nil {
+		CREATE TRIGGER no_audit BEFORE INSERT ON audit FOR EACH ROW EXECUTE FUNCTION no_audit()`); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range [][3]string{{"PUT", "/api/comms/settings", `{"paused":true}`}, {"POST", "/api/comms/channels", `{"name":"Lost"}`}} {
@@ -1299,7 +1299,7 @@ func TestRevokingASessionIsTheAccountsOwn(t *testing.T) {
 	}
 	var left, refused int
 	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM sessions WHERE id::text = ANY($1)),
-		(SELECT count(*) FROM audit_events WHERE account_id = $2 AND action = 'session.revoke' AND result = 'refused')`, []string{other, bobs}, mine).Scan(&left, &refused); err != nil {
+		(SELECT count(*) FROM audit WHERE account_id = $2 AND action = 'session.revoke' AND result = 'refused')`, []string{other, bobs}, mine).Scan(&left, &refused); err != nil {
 		t.Fatal(err)
 	}
 	if left != 1 || refused != 3 {
@@ -1340,8 +1340,7 @@ func TestAuditDevboxMaxActive(t *testing.T) {
 	}
 }
 
-// TestAuditDevboxSpendLimits proves that devbox spend limit changes reuse
-// devbox_spend_limit_changes in audit_log with who, when, browser session, device, client IP,
+// TestAuditDevboxSpendLimits proves that devbox spend limit changes are in audit_log with who, when, browser session, device, client IP,
 // before/after amounts, plain-English rendering on /audit, account isolation, and refusal auditing.
 func TestAuditDevboxSpendLimits(t *testing.T) {
 	t.Parallel()
@@ -1401,23 +1400,17 @@ func TestAuditDevboxSpendLimits(t *testing.T) {
 		t.Fatalf("Authorization PUT spend-limit = %d %s, want 403", r.Code, r.Body)
 	}
 	var authRefused int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events
-		WHERE action = 'request.refused' AND object_type = 'route' AND object_id = 'PUT /api/devbox/spend-limits/monthly'
-			AND result = 'refused' AND client_addr = '198.51.100.88'`).Scan(&authRefused); err != nil || authRefused != 1 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit
+		WHERE action = 'request.refused' AND object_kind = 'route' AND object_id = 'PUT /api/devbox/spend-limits/monthly'
+			AND result = 'refused' AND client->>'client_addr' = '198.51.100.88'`).Scan(&authRefused); err != nil || authRefused != 1 {
 		t.Fatalf("browserWrite auth refusal rows = %d (%v), want 1", authRefused, err)
 	}
 
-	// Insert a legacy row without caller (as written by an older server) to verify fallback.
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_spend_limit_changes
-		(account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at)
-		VALUES ($1, 'box', 2.5, 4.0, 5.0, 'alice', now() - interval '1 hour')`, aliceAcct.ID); err != nil {
+	// A row from before its caller was kept.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO audit (account_id, at, action, actor_kind, actor_id, object_kind, object_id, data)
+		VALUES ($1, now() - interval '1 hour', 'settings.changed', 'browser', 'alice', 'spending_limit', 'devbox_box',
+			'{"limit": "box", "changed_by": "alice", "server_usd": 5, "before": {"usd": 2.5, "in_force_usd": 2.5}, "after": {"usd": 4, "in_force_usd": 4}}')`, aliceAcct.ID); err != nil {
 		t.Fatalf("insert legacy spend limit change: %v", err)
-	}
-
-	// Verify spend-limit changes are reused from devbox_spend_limit_changes (not duplicated into audit_events).
-	var duplicated int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE object_id IN ('devbox_monthly', 'devbox_box')`).Scan(&duplicated); err != nil || duplicated != 0 {
-		t.Fatalf("spend limits duplicated into audit_events: %d (%v)", duplicated, err)
 	}
 
 	// Query audit_log via /api/sql as Alice.
@@ -1438,7 +1431,7 @@ func TestAuditDevboxSpendLimits(t *testing.T) {
 	if len(res.Rows) != 5 {
 		t.Fatalf("got %d rows, want 5: %v", len(res.Rows), res.Rows)
 	}
-	// Row 0: legacy row without caller -> falls back to browser / alice.
+	// Row 0: the row without a caller.
 	if res.Rows[0][0] != "devbox_spend_limit_changes" || res.Rows[0][1] != "browser" || res.Rows[0][2] != "alice" || res.Rows[0][5] != "devbox_box" || res.Rows[0][7] != "" {
 		t.Errorf("legacy row = %v", res.Rows[0])
 	}

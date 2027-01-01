@@ -95,7 +95,7 @@ func TestPDWMintsAChildLazilyOnTheRunsFirstCall(t *testing.T) {
 		t.Fatalf("expires %v, want 8 hours on", tok.ExpiresAt)
 	}
 	// The token goes nowhere but the response: never a row, never an event.
-	for _, tbl := range []string{"derived_credentials", "secret_events", "secret_requests", "run_credentials"} {
+	for _, tbl := range []string{"derived_credentials", "audit", "secret_requests", "run_credentials"} {
 		var n int
 		if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` x WHERE strpos(to_jsonb(x)::text, $1) > 0`, tok.Token.Reveal()).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("%s holds the token: %d %v", tbl, n, err)
@@ -119,7 +119,7 @@ func TestPDWMintsAChildLazilyOnTheRunsFirstCall(t *testing.T) {
 		t.Fatalf("second call %v: %d mints", err, f.pdw.mintCount())
 	}
 	var detail string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT detail FROM secret_events WHERE kind = 'mint' AND derived_credential_id = $1`, tok.CredentialID).Scan(&detail); err != nil ||
+	if err := f.d.Owner.QueryRow(ctx, `SELECT data->>'detail' FROM audit WHERE action = 'secret.mint' AND data->>'derived_credential_id' = $1`, tok.CredentialID).Scan(&detail); err != nil ||
 		!strings.Contains(detail, "workflow:"+f.wf) {
 		t.Fatalf("mint event %q %v", detail, err)
 	}
@@ -433,7 +433,7 @@ func TestPDWMintsWithoutAPrincipalTheIssuerMayNotAssert(t *testing.T) {
 		t.Fatalf("mint %+v (%d)", m, f.pdw.mintCount())
 	}
 	var detail string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT detail FROM secret_events WHERE kind = 'mint' AND derived_credential_id = $1`, tok.CredentialID).Scan(&detail); err != nil ||
+	if err := f.d.Owner.QueryRow(ctx, `SELECT data->>'detail' FROM audit WHERE action = 'secret.mint' AND data->>'derived_credential_id' = $1`, tok.CredentialID).Scan(&detail); err != nil ||
 		!strings.Contains(detail, "no principal") {
 		t.Fatalf("mint event %q %v", detail, err)
 	}
@@ -477,7 +477,7 @@ func TestPDWCascadeRevokesThroughTheIssuerWithRetry(t *testing.T) {
 		t.Fatalf("third try %d %v %q", n, err, result())
 	}
 	var detail string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT detail FROM secret_events WHERE kind = 'revoke' AND derived_credential_id = $1`, tok.CredentialID).Scan(&detail); err != nil ||
+	if err := f.d.Owner.QueryRow(ctx, `SELECT data->>'detail' FROM audit WHERE action = 'secret.revoke' AND data->>'derived_credential_id' = $1`, tok.CredentialID).Scan(&detail); err != nil ||
 		!strings.Contains(detail, "container_exit") {
 		t.Fatalf("revoke event %q %v", detail, err)
 	}

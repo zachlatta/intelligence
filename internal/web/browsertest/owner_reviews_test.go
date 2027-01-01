@@ -35,7 +35,7 @@ func TestOwnerReviewPagesBrowser(t *testing.T) {
 		}
 	}
 	var n int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit_events WHERE action IN ('devbox_proposal.approve','devbox_proposal.deny') AND result='done' AND actor_kind='browser' AND NOT summary ? 'via'`).Scan(&n); err != nil || n != 2 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit WHERE action IN ('devbox_proposal.approve','devbox_proposal.deny') AND result='done' AND actor_kind='browser' AND NOT data ? 'via'`).Scan(&n); err != nil || n != 2 {
 		t.Fatal("expected two web decisions")
 	}
 }

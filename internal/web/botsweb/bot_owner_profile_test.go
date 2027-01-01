@@ -122,7 +122,7 @@ func TestAboutYouOverTheAPIAndCLI(t *testing.T) {
 			t.Errorf("from another site: %s %s = %d, want 403", w.method, w.path, rec.Code)
 		}
 	}
-	if _, res := sqlPost(t, h, q(`SELECT count(*) FROM agent_approval_token_uses WHERE action = 'bot_owner_rules_edit' AND NOT allowed`)); fmt.Sprint(res.Rows) != "[[3]]" {
+	if _, res := sqlPost(t, h, q(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND permission = 'bot_owner_rules_edit' AND result = 'refused'`)); fmt.Sprint(res.Rows) != "[[3]]" {
 		t.Errorf("%v of the token's attempts are recorded, want 3", res.Rows)
 	}
 	for _, token := range []string{edit, mcp} {

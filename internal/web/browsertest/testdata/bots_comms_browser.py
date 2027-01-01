@@ -402,7 +402,7 @@ def cards(browser):
     expect(approve).to_be_enabled()
     expect(panel.locator('[name="password"]')).to_have_count(0)
     expect(review.locator(".embed-slot.settling")).to_have_count(0)
-    check(sql(f"SELECT count(*)::int FROM signoff_inline_attempts WHERE run_id='{run}'")[0][0] == 0, "pending sign-off")
+    check(sql(f"SELECT count(*)::int FROM audit WHERE action='request.password_try' AND run_id='{run}'")[0][0] == 0, "pending sign-off")
     approve.click()
     expect(review.locator(".decided-line")).to_contain_text("Signed off")
     check(sql(f"SELECT kind FROM workflow_run_events WHERE run_id='{run}' AND caller->>'via'='bots_chat' ORDER BY id")

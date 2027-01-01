@@ -502,7 +502,7 @@ func (u agentTokenUseView) Verb() string {
 // Nothing stands for the name of what a use touched when none is recorded.
 func (u agentTokenUseView) Nothing() string {
 	switch u.Action {
-	case workflow.AgentTokenCreate, bot.ActionBotCreate, bot.ActionBotHostTurns, bot.ActionBotOwnerRulesEdit, bot.ActionBotOwnerRulesRead:
+	case workflow.AgentTokenCreate, workflow.AgentTokenPropose, bot.ActionBotCreate, bot.ActionBotHostTurns, bot.ActionBotOwnerRulesEdit, bot.ActionBotOwnerRulesRead:
 		return ""
 	}
 	return "(no record of which)"
@@ -517,20 +517,20 @@ func nameLine(s string) string {
 	return s
 }
 
-// agentTokenUses are uses u of agent_approval_token_uses, from (a FROM item and what follows it),
+// agentTokenUses are uses u of tokens in audit (grant.use), from (a FROM item and what follows it),
 // with the names of what each touched.
 func agentTokenUses(ctx context.Context, pool *pgxpool.Pool, from string, args ...any) ([]agentTokenUseView, error) {
-	rows, err := pool.Query(ctx, `SELECT u.token_id::text, u.action, u.refusal, u.at, u.allowed,
+	rows, err := pool.Query(ctx, `SELECT u.grant_id::text, u.permission, coalesce(u.data->>'refusal', ''), u.at, u.result = 'done',
 			coalesce(nullif(tb.name, ''), (SELECT a.title FROM recorded_agents a WHERE a.host = t.requested_host AND a.id = nullif(u.agent_id, '') LIMIT 1), ''),
 			u.agent_id, coalesce(u.run_id::text, ''), coalesce(nullif(btrim(r.task_summary), ''), r.title, ''),
-			coalesce(u.workflow_id::text, ''), coalesce(w.name, ''), coalesce(u.proposal_id::text, ''), coalesce(p.summary, ''),
+			coalesce(u.data->>'workflow_id', ''), coalesce(w.name, ''), coalesce(u.request_id::text, ''), coalesce(p.summary, ''),
 			coalesce(u.bot_id::text, ''), coalesce(b.slug, ''), coalesce(b.name, '')
 		FROM `+from+`
-		JOIN agent_approval_tokens t ON t.id = u.token_id
+		JOIN agent_approval_tokens t ON t.id = u.grant_id
 		LEFT JOIN bots tb ON tb.id = t.bot_id
 		LEFT JOIN workflow_runs r ON r.id = u.run_id
-		LEFT JOIN workflows w ON w.id = u.workflow_id
-		LEFT JOIN workflow_proposals p ON p.id = u.proposal_id
+		LEFT JOIN workflows w ON w.id = (u.data->>'workflow_id')::uuid
+		LEFT JOIN workflow_proposals p ON p.id = u.request_id
 		LEFT JOIN bots b ON b.id = u.bot_id
 		ORDER BY u.at DESC, u.id DESC`, args...)
 	if err != nil {
@@ -645,8 +645,8 @@ func agentTokenViews(ctx context.Context, pool *pgxpool.Pool, now time.Time, ope
 		return nil, err
 	}
 
-	uses, err := agentTokenUses(ctx, pool, `unnest($1::uuid[]) k(id) CROSS JOIN LATERAL (SELECT * FROM agent_approval_token_uses x
-		WHERE x.token_id = k.id ORDER BY x.at DESC, x.id DESC LIMIT `+strconv.Itoa(tokenUsesShown)+`) u`, ids)
+	uses, err := agentTokenUses(ctx, pool, `unnest($1::uuid[]) k(id) CROSS JOIN LATERAL (SELECT * FROM audit x
+		WHERE x.grant_id = k.id AND x.action = 'grant.use' ORDER BY x.at DESC, x.id DESC LIMIT `+strconv.Itoa(tokenUsesShown)+`) u`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -655,7 +655,7 @@ func agentTokenViews(ctx context.Context, pool *pgxpool.Pool, now time.Time, ope
 			t.Uses = append(t.Uses, u)
 		}
 	}
-	crows, err := pool.Query(ctx, `SELECT token_id::text, count(*)::int FROM agent_approval_token_uses WHERE token_id = ANY($1::uuid[]) GROUP BY token_id`, ids)
+	crows, err := pool.Query(ctx, `SELECT grant_id::text, count(*)::int FROM audit WHERE grant_id = ANY($1::uuid[]) AND action = 'grant.use' GROUP BY grant_id`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -738,7 +738,7 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 				older = append(older, t)
 			}
 		}
-		uses, err := agentTokenUses(ctx, v.pool, `(SELECT * FROM agent_approval_token_uses ORDER BY at DESC, id DESC LIMIT `+strconv.Itoa(usesShown)+`) u`)
+		uses, err := agentTokenUses(ctx, v.pool, `(SELECT * FROM audit WHERE account_id = $1 AND action = 'grant.use' ORDER BY at DESC, id DESC LIMIT `+strconv.Itoa(usesShown)+`) u`, v.acct.ID)
 		if err != nil {
 			fail(err)
 			return

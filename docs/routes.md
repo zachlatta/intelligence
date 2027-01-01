@@ -154,7 +154,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   named in `RUNTIME_IMAGE_PUBLISHERS` (else 403). Records a pushed runtime image and its catalog in
   `runtime_images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
   for the same manifest again, 400 for one that cannot be published (says why), 409 for another
-  manifest under a published digest. A new image is recorded in `audit_events`
+  manifest under a published digest. A new image is recorded in `audit`
   (`runtime_image.publish`: its digest, version and host) in the same transaction.
 - `POST /api/workflow-proposals/approve-batch` and `/reject-batch` `{"ids": [...]}`: decide up to 10
   pending proposals, or up to 100 changes to bots, at once (browser session only; per-proposal

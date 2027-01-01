@@ -16,7 +16,7 @@ JSON request; a host key cannot make these decisions. A rejected, unexpired prop
 Reopen to its account owner (`POST /api/workflow-proposals/{id}/reopen` with `{}`). Reopening
 returns the exact snapshot to pending review, refuses the same workflow drift as approval,
 and does not apply a change or start a run. `workflow_proposal_reopens` records every reopening,
-its actor and time, the prior rejection time, and any authorizing reviewer question.
+its actor and time, the time and reason of the prior rejection, and any authorizing reviewer question.
 
 `summary` is rendered as safe Markdown at the top of the review. Explain **what changes and why**,
 including tradeoffs or risks, in up to 2000 bytes. Raw HTML is escaped and unsafe links are dropped.
@@ -217,7 +217,7 @@ runs. A one-time routine whose time has passed by then is refused (409).
 routine` in one of its turns, and a proposal for its own routine that it files from there with `intelligence bot
 propose routine`, is applied at once and is on record as a proposal. Both show the turn's key ([Bots](bots.md): Turn keys),
 since the host's key and an agent's name say only which computer asks. The record has `status` `applied`, `pre_approval` `own_routine`,
-an `approved` row in `workflow_proposal_events` with the bot and turn, and the `bot_routine.*` row in `audit_events`.
+an `approved` `request.decided` row in `audit` with the bot and turn, and the `bot_routine.*` row there.
 The response then has `"status": "applied", "preApproval": "own_routine"`. The owner is not asked, sees it in
 Proposals and can undo it. It takes no grant and no check; `"autoApprove": false` has the owner decide it all the same.
 Everything else waits for the owner unless a token covers it (next): a proposal through MCP (its callers share a token),
@@ -447,7 +447,7 @@ or a run's sign-off inline in the chat:
   then). So, as with those panels, whoever holds the MCP result could decide the request through
   `embedURL`; agents leave the decision to the owner and never approve a token for themselves. The
   panel opens with every action asked for checked, `launch` and `create` included. Every try is a
-  row of `agent_token_inline_attempts` (`approved`, `denied` or `refused` with why; `bad_password`
+  `request.password_try` row of `audit` (`data.outcome` `approved`, `denied` or `refused` with why; `bad_password`
   and `locked` rows are from before the panel stopped asking for the password).
 - **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
   approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
@@ -495,8 +495,8 @@ or a run's sign-off inline in the chat:
   link's ask is the one `version` names, and, under the run's lock, that the run still waits on that
   very ask (a re-ask, even in the same words, is a new one and refused as changed), on a sign-off
   step; then it answers as the run page does (`signoff_approved` for an approval; a reply never approves, and on a
-  required or V2 sign-off the orchestrator is told so). The decision and its audit row in
-  `signoff_inline_attempts` commit in one transaction. Refusals after panel verification record
+  required or V2 sign-off the orchestrator is told so). The decision and its `request.password_try` row in
+  `audit` commit in one transaction. Refusals after panel verification record
   `bad_password`, `locked` or `refused` with a reason, never a password or reply. Five wrong passwords
   in 15 minutes pause password-based decisions (`workflow.InlinePasswordFailures`). Signed-in
   Bots sessions can still decide. The owner-input runs query lists runs `waiting` or
@@ -514,8 +514,8 @@ or a run's sign-off inline in the chat:
     `/embed/form/signoffs/{id}/choice/{key}` with no text: the server takes the words from the ask,
     under the run's lock. Each button has its own one-time value. The checks are a sign-off's
     (`panelControls`, `usePanelAction`), and the answer goes through the run page's reply: one `reply`
-    event with `via` `bots_chat` and the session, no `signoff_approved`, and a `reply` row in
-    `signoff_inline_attempts`. Requested secrets have the sign-off panel's masked fields.
+    event with `via` `bots_chat` and the session, no `signoff_approved`, and a `reply` try in
+    `audit`. Requested secrets have the sign-off panel's masked fields.
   - *A tap answers only what it was aimed at.* The buttons' place on the screen is read before
     each frame is drawn (`lib/aim.ts`; the chat and the card tell the panel of moves it cannot see), while the panel
     is there and shown. Before an answer that a pointer gave is sent the panel has them look once more. Without
@@ -550,7 +550,7 @@ or a run's sign-off inline in the chat:
   against the account password hash, including a check with surrounding whitespace trimmed.
   External MCP panels refuse any secret or note containing the password entered for the decision.
   Values travel only in the form's body to Intelligence, never in a URL, the redirect, an error,
-  a log, `signoff_inline_attempts`, an event, a tool result or a `postMessage`, and the panel's script
+  a log, `audit`, an event, a tool result or a `postMessage`, and the panel's script
   does not read them. A refused form comes back empty. A run whose pending secrets belong to another
   ask than the link's is not decided here: it gets no `embedURL` and stays on the run page.
 - **Colours.** The card and panels follow the host's `theme` and CSS variables. Where the host names
@@ -671,20 +671,20 @@ ORDER BY kind, surface
 ```
 
 Decisions record `via` and the browser session ID (`bots_chat`, `session_id`) or the MCP
-token ID (`mcp_card`, `mcp_token_id`) in the event caller or audit summary. To count decisions
+token ID (`mcp_card`, `mcp_token_id`) in the run event's `caller`, or `audit`'s `client` or `data`. To count decisions
 in Bots, including Undo and Revoke, run this read-only query.
 
 ```sql
 -- decisions made in Bots chat
-SELECT 'proposal' AS request, kind AS decision, count(*) AS decisions
-FROM workflow_proposal_events
-WHERE caller->>'via' = 'bots_chat'
-GROUP BY kind
+SELECT 'proposal' AS request, coalesce(data->>'decision', split_part(action, '.', 2)) AS decision, count(*) AS decisions
+FROM audit
+WHERE object_kind = 'workflow_proposal' AND action LIKE 'request.%' AND client->>'via' = 'bots_chat'
+GROUP BY 2
 UNION ALL
-SELECT CASE object_type WHEN 'workflow_schedule' THEN 'schedule' ELSE 'agent token' END,
+SELECT CASE object_kind WHEN 'workflow_schedule' THEN 'schedule' ELSE 'agent token' END,
        CASE split_part(action, '.', 2) WHEN 'approve_model' THEN 'approve' ELSE split_part(action, '.', 2) END, count(*)
-FROM audit_events
-WHERE summary->>'via' = 'bots_chat' AND result = 'done' AND object_type IN ('agent_token', 'workflow_schedule')
+FROM audit
+WHERE data->>'via' = 'bots_chat' AND result = 'done' AND object_kind IN ('agent_token', 'workflow_schedule')
 GROUP BY 1, 2
 UNION ALL
 SELECT CASE WHEN kind = 'signoff_approved' OR (SELECT a.to_step IS NULL AND v.definition->'steps'->a.step->>'kind' = 'signoff'
@@ -2369,7 +2369,7 @@ in its inline card using a signed-in Bots session or the account password in an 
     a person piping it into another command, not for agents).
 
   `<name>` is the name asked for (any case) or the secret's id. Each fetch adds a
-  `workflow_run_secret_fetches` row and a `secret_fetched` event (host, which secret, when).
+  `run.secret_fetched` row to `audit` and a `secret_fetched` event (host, which secret, when).
 - **Secret files in a V2 run container.** A checkpoint takes the checkout's untracked files (Run
   containers (V2), Checkpoints), the work volume (HOME included) outlives the container, and the
   io directory is the host's. So in a container (one with an agent socket) `get --to-file` takes
@@ -2577,7 +2577,7 @@ run, and never cancels another's or Zach's own runs:
 those stay with Zach in Intelligence (a token or bot session with `launch` may cancel only live
 runs it started or its bot owns, with a reason). Every proposal edit records a new revision in `workflow_proposal_revisions` and
 resets any prior approval; every proposal action records which token or session acted, on Zach's
-behalf, in `workflow_proposal_events` and `agent_approval_token_uses`.
+behalf, in `audit` (`request.*` and `grant.use`).
 
 **Who filed a proposal.** An agent token or bot session approves a proposal only when the server's own record says
 who filed it, who edited it and who approves it, and that they are not the same (`internal/workflow/proposal_filer.go`).
@@ -2619,7 +2619,7 @@ or `codex-session:<thread id>`, at most 200 characters. The CLI takes it from `P
 `CLAUDE_CODE_SESSION_ID`, else `CODEX_THREAD_ID` (with both of the last two set, one runs inside the other and
 nothing says which, so Claude Code's is taken), when it uses a token and when it asks for one. The server names a
 bot's session itself, by bot and turn; a caller cannot call itself a bot. A use with no name or a malformed one is
-refused (400) before it does anything, and recorded as refused in `agent_approval_token_uses` and so in `audit_log`.
+refused (400) before it does anything, and recorded as refused in `audit` (`grant.use`) and so in `audit_log`.
 Reading a token's status and revoking it need no name. A name is the caller's own word: it is kept for the record and
 never allows anything. **Agent tokens** and the audit log say it in words; uses from before this rule read "Not
 recorded". CLIs from before it send no session and Go's own `User-Agent` (`Go-http-client/`); until 2027-01-02 00:00
@@ -2663,7 +2663,7 @@ an agent does in work under way is no such change: *Not proposals*, below.
 - *`autoApprove`.* Left out, the proposal is applied when covered and waits otherwise, with why in
   `autoApprovalNote`. `true` claims the approval: without a grant that covers it the request is refused and nothing is
   filed (401 for an expired or revoked token or no live session, 403 out of scope), and the refusal is in
-  `agent_approval_token_uses` when the token is known: for a bot whose session has ended, that session's. `false` has Zach review it all the same.
+  `audit` (`grant.use`) when the token is known: for a bot whose session has ended, that session's. `false` has Zach review it all the same.
 - *With a reviewer bot.* A covered run is applied and assigned to no reviewer. One that is not covered goes to a reviewer
   bot first when one may approve it (Needs you), never to the bot whose turn filed it. A run filed with `ownerNeed`, or that
   replaces one Zach was to decide, is not pre-approved, and a turn woken to decide a request pre-approves nothing of its own.
@@ -2680,8 +2680,8 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `bot_routine_create`, `bot_routine_update` or `bot_routine_delete`, and can be undone. The few from before those operations are a
   `bot_update` with the `routine` in `before_state` and `after_state`, and have no Undo (409).
 - *Not proposals.* What a token does in work under way changes no workflow, bot or routine, and is in
-  `agent_approval_token_uses` only: replies and more input to a run, sign-off decisions, cancels, decisions on others'
-  proposals (also in `workflow_proposal_events`), messages, threads and goals of a bot, canceling or retrying its turn, running a
+  `audit` as a `grant.use` only: replies and more input to a run, sign-off decisions, cancels, decisions on others'
+  proposals (also a `request.*` row), messages, threads and goals of a bot, canceling or retrying its turn, running a
   routine or testing its gate now, and having it reflect. What a bot changes of its files in its turn uses no
   token either, and is in `bot_file_revisions`.
 
@@ -2734,7 +2734,7 @@ role, status, notify policy, quiet hours), `PUT`/`DELETE /api/bots/{id}/files`, 
 (whereas a token with only `create` is refused, 403, on primary bots). With `bot_delete`, a token may call `DELETE /api/bots/{id}` to archive a bot; with
 `bot_unarchive`, `POST /api/bots/{id}/unarchive` to bring one back, which `bot_delete` does not give. A bot's own
 agent session refuses `create`, `bot_edit`, `bot_delete` and `bot_unarchive`. Every allowed and refused bot call is
-audited in `agent_approval_token_uses` with `bot_id` and `action` (`bot_update`, `bot_delete`, `bot_unarchive`,
+audited in `audit` (`grant.use`) with `bot_id` and `permission` (`bot_update`, `bot_delete`, `bot_unarchive`,
 `bot_file_put`, `bot_file_delete`, `bot_routine_update`, `bot_routine_delete`, `bot_host_turns`, which has no `bot_id`, etc.).
 
 **Settings (`bot_routine_edit`, `model_group_edit`, `plan_edit`).** Narrow grants for an agent that only looks after
@@ -2751,7 +2751,7 @@ With scope `all` each covers every bot, group or provider, and `model_group_edit
 `intelligence agent-token request --bot scout --actions bot_routine_edit` (or `--model-group`, `--provider`); the
 owner decides, and it ends and is revoked, as any token. `propose` files a change with it (Proposed workflow
 mutations, Approved in advance); `bot_routine_edit` also works on the routine routes of its bot (`/api/bots/{id}/routines`).
-Every use and refusal is a row of `agent_approval_token_uses` with the action and the proposal. A bot's own session
+Every use and refusal is a `grant.use` row of `audit` with the permission and the proposal. A bot's own session
 takes none of them.
 
 **A bot's own.** A bot asks from one of its turns for an agent session: a token of this kind that
@@ -2900,13 +2900,13 @@ The audit trail is SQL: `agent_approval_token_status` (who asked, what Zach gran
 stands: `pending`, `request_expired`, `denied`, `approved` until claimed, `active`, `expired` or
 `revoked`, with `requested_workflow_ids`, `workflow_ids`, `requested_launch_repos` and
 `launch_repos`), `agent_approval_token_workflows` (each workflow a token names, with its name,
-whether deleted, asked for, granted and `launchable`), `agent_approval_token_uses` (each use:
+whether deleted, asked for, granted and `launchable`), `audit` where `action = 'grant.use'` (each use, by `permission`:
 approve, deny, reply, input, launch or create, allowed or refused and why, with the run, the
-workflow, who used it (`agent_id`; Who used it, above) and a launch's idempotency key; never the token or claim
-secret), `workflow_run_events.agent_token_id` with `actor_agent_id`, `workflow_runs.agent_token_id`
+workflow, who used it (`agent_id`; Who used it, above) and the SHA-256 of a launch's idempotency key; never the token or
+claim secret, or what a refused request said), `workflow_run_events.agent_token_id` with `actor_agent_id`, `workflow_runs.agent_token_id`
 and `workflows.created_by_agent_token_id`. For example:
-`SELECT u.at, u.action, u.allowed, u.refusal, u.run_id, t.scope, t.scope_value FROM
-agent_approval_token_uses u JOIN agent_approval_token_status t ON t.id = u.token_id ORDER BY u.at DESC`.
+`SELECT u.at, u.permission, u.result, u.data->>'refusal' AS refusal, u.run_id, t.scope, t.scope_value FROM
+audit u JOIN agent_approval_token_status t ON t.id = u.grant_id WHERE u.action = 'grant.use' ORDER BY u.at DESC`.
 
 #### Backfill task summaries after deployment
 
@@ -3920,7 +3920,7 @@ shows them on `/queue/releases`: it runs no tests, pushes nothing, writes no `re
   empty until the owner fills them, and only the owner changes them or the mode. A bot
   acts from its turn, with its agent session, which must allow `input` and cover the run or the
   repository: `intelligence bot queue remove|undo|first --run <id>` and `stop|start --repo <repo>`. Each
-  use, a refused one too, is in `agent_approval_token_uses` with the turn. There are no hours at
+  use, a refused one too, is in `audit` (`grant.use`) with the turn. There are no hours at
   which the queue does not run.
 
 SQL: `repo_merge_queue` (each change now: its train and place, or why it stays out),

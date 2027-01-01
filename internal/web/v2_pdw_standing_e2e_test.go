@@ -127,7 +127,7 @@ func TestV2StandingFullPDWEndToEnd(t *testing.T) {
 	if wrote != 2 {
 		t.Errorf("PDW answered %d writes, want the full run's two", wrote)
 	}
-	if n := g.count(`SELECT count(*) FROM secret_events WHERE run_id = $1 AND kind = 'deny' AND secret_name = 'pdw'`, runs["default"]); n != 2 {
+	if n := g.count(`SELECT count(*) FROM audit WHERE run_id = $1 AND action = 'secret.deny' AND object_id = 'pdw'`, runs["default"]); n != 2 {
 		t.Errorf("%d refusals recorded for the run, want the two after it was turned off", n)
 	}
 	if n := g.count(`SELECT count(*) FROM secret_requests WHERE run_id = $1 AND access = 'read' AND admitted_access = 'write'`, runs["default"]); n != 1 {

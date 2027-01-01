@@ -71,6 +71,41 @@ func TestProposalReopen(t *testing.T) {
 	}
 }
 
+// Each rejection keeps its own reason, also after the next one. They are with the proposal, and not in audit, which nobody
+// can take a word out of.
+func TestEachRejectionKeepsItsReason(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	wid := createWorkflow(t, h, workflow.Starting)
+	r := call(t, anon(h), "POST", "/api/workflow-proposals", `{"operation":"delete","workflowId":"`+wid+`","baseVersion":1,"summary":"Remove unused workflow"}`, map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")})
+	var p struct{ ID string }
+	if err := json.Unmarshal(r.Body.Bytes(), &p); err != nil || r.Code != 201 {
+		t.Fatalf("propose: %d %s", r.Code, r.Body)
+	}
+	for _, c := range [][2]string{{"/reject", `{"reason":"Too early"}`}, {"/reopen", `{}`}, {"/reject", `{}`}, {"/reopen", `{}`}, {"/reject", `{"reason":"Still in use"}`}} {
+		if r := call(t, h, "POST", "/api/workflow-proposals/"+p.ID+c[0], c[1], sameOriginFetch); r.Code != 200 {
+			t.Fatalf("%s: %d %s", c[0], r.Code, r.Body)
+		}
+	}
+	var told []string
+	for n := range htmlFind(tokenPage(t, h, "/workflow-proposals/"+p.ID), "class", "review-notes").Descendants() {
+		if class, _ := htmlAttr(n, "class"); class == "meta" {
+			if words := strings.Join(strings.Fields(shownText(n)), " "); !strings.HasPrefix(words, "Reopened") {
+				kind, _, _ := strings.Cut(words, " ")
+				_, why, _ := strings.Cut(words, h.(*testServer).acct.Username+": ")
+				told = append(told, kind+" "+why)
+			}
+		}
+	}
+	if got, want := strings.Join(told, "|"), "rejected Too early|reopened |rejected |reopened |rejected Still in use"; got != want {
+		t.Errorf("the page says %q, want %q", got, want)
+	}
+	if n := needsValue[int](t, d, `SELECT count(*) FROM audit WHERE audit::text ~ 'Too early|Still in use'`); n != 0 {
+		t.Errorf("%d rows of audit have a reason", n)
+	}
+}
+
 func TestProposalOwnerCommentReopenAnswer(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)

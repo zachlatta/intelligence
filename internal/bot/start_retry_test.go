@@ -84,8 +84,8 @@ func (f *engineFixture) post(slug, text string) Message {
 func (f *fixture) moves(id string) []string {
 	f.t.Helper()
 	var moves []string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce(array_agg(replace(action, 'bot_routine.', '') || ': ' || (summary->>'before') || ' to ' || (summary->>'after') ORDER BY id), '{}')
-		FROM audit_events WHERE action LIKE 'bot_routine.auto%' AND object_id = $1 AND actor_kind = 'server' AND account_id = $2`, id, f.ann).Scan(&moves); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce(array_agg(replace(action, 'bot_routine.', '') || ': ' || (data->>'before') || ' to ' || (data->>'after') ORDER BY id), '{}')
+		FROM audit WHERE action LIKE 'bot_routine.auto%' AND object_id = $1 AND actor_kind = 'server' AND account_id = $2`, id, f.ann).Scan(&moves); err != nil {
 		f.t.Fatal(err)
 	}
 	return moves

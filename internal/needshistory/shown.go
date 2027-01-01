@@ -81,9 +81,9 @@ func recordRows(ctx context.Context, tx pgx.Tx, rows pgx.Rows, phone bool) error
 const sameExposureSQL = `h.member_ids && l.group_ids AND CASE
  WHEN h.kind='proposal' AND cardinality(h.member_ids)>1 THEN
    cardinality(l.group_ids)>1 OR NOT EXISTS (
-     SELECT 1 FROM workflow_proposal_events e
-     WHERE e.account_id=h.account_id AND e.proposal_id=l.group_ids[1]
-       AND e.kind IN ('edited','reopened') AND e.at>h.shown_at)
+     SELECT 1 FROM audit e
+     WHERE e.account_id=h.account_id AND e.object_kind='workflow_proposal' AND e.object_id=l.group_ids[1]::text
+       AND e.action IN ('request.edited','request.reopened') AND e.at>h.shown_at)
  ELSE h.revision=l.revision END`
 
 func record(ctx context.Context, tx pgx.Tx, c exposure, phone bool) error {

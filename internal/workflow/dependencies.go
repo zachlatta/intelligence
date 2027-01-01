@@ -508,8 +508,8 @@ func (e *Engine) tellBotBlockedTx(ctx context.Context, tx pgx.Tx, r run, reason 
 		return nil // a server without bots
 	}
 	var botID, turnID string
-	if err := tx.QueryRow(ctx, `SELECT coalesce(r.owner_bot_id::text, ''), coalesce((SELECT u.bot_turn_id::text FROM agent_approval_token_uses u
-			WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = $2 AND u.allowed ORDER BY u.id LIMIT 1), '')
+	if err := tx.QueryRow(ctx, `SELECT coalesce(r.owner_bot_id::text, ''), coalesce((SELECT u.turn_id::text FROM audit u
+			WHERE u.grant_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'grant.use' AND u.permission = $2 AND u.result = 'done' ORDER BY u.id LIMIT 1), '')
 		FROM workflow_runs r WHERE r.id = $1`, r.ID, AgentTokenLaunch).Scan(&botID, &turnID); err != nil {
 		return err
 	}

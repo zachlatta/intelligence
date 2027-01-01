@@ -5,10 +5,11 @@ package caller
 
 import (
 	"context"
-	"errors"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 const (
@@ -69,8 +70,8 @@ const how = "nothing was done. Say who you are: the intelligence CLI takes it fr
 	"a direct HTTP call sends the header " + Header + " with a Paseo agent id, " + claudeSession + "<session id> or " + codexSession + "<thread id>"
 
 var (
-	errNobody = errors.New("this use of an agent approval token does not say who makes it, so " + how)
-	errBad    = errors.New("the name given with this agent approval token is not one Intelligence takes, so " + how)
+	errNobody error = audit.Words("this use of an agent approval token does not say who makes it, so " + how)
+	errBad    error = audit.Words("the name given with this agent approval token is not one Intelligence takes, so " + how)
 )
 
 type oldCLIKey struct{}

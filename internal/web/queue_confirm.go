@@ -44,7 +44,7 @@ func (a *app) confirmPassword(w http.ResponseWriter, r *http.Request, account in
 		return false
 	}
 	var wrong int
-	if err := a.cfg.DB.QueryRow(r.Context(), `SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = $4 AND result = $2 AND created_at > $3`,
+	if err := a.cfg.DB.QueryRow(r.Context(), `SELECT count(*) FROM audit WHERE account_id = $1 AND action = $4 AND result = $2 AND at > $3`,
 		account, audit.ResultRefused, a.cfg.Now().Add(-confirmWindow), action).Scan(&wrong); err != nil {
 		return fail(err)
 	}

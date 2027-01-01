@@ -230,7 +230,7 @@ func TestMachineChangesAreDecidedFromOneList(t *testing.T) {
 	if strings.Contains(get(t, f.h, "/schedules", nil).Body.String(), `id="machine-changes"`) {
 		t.Error("the list stays with nothing waiting")
 	}
-	got := oneRow(t, f.h, `SELECT string_agg(action || ' ' || n, ', ' ORDER BY action) FROM (SELECT action, count(*) n FROM audit_events WHERE action LIKE 'workflow_schedule.%_host' AND result = 'done' GROUP BY action) x`)[0]
+	got := oneRow(t, f.h, `SELECT string_agg(action || ' ' || n, ', ' ORDER BY action) FROM (SELECT action, count(*) n FROM audit WHERE action LIKE 'workflow_schedule.%_host' AND result = 'done' GROUP BY action) x`)[0]
 	if got != "workflow_schedule.approve_host 2, workflow_schedule.ask_host 5, workflow_schedule.keep_host 2" {
 		t.Errorf("audit: %v", got)
 	}

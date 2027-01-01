@@ -315,7 +315,7 @@ func agentTokenText(action, scope string, session bool) string {
 	return ""
 }
 
-// agentTokenUseWords is a recorded use (agent_approval_token_uses.action): what it did, and what it
+// agentTokenUseWords is a recorded use (audit.permission): what it did, and what it
 // tried to do when refused, each before the name of what it touched.
 var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	workflow.AgentTokenApprove:  {"Approved the sign-off of", "approve the sign-off of", "run"},
@@ -334,6 +334,7 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	workflow.AgentTokenProposalEdit:     {"Rewrote the proposal", "rewrite the proposal", "proposal"},
 	workflow.AgentTokenProposalWithdraw: {"Withdrew the proposal", "withdraw the proposal", "proposal"},
 	"proposal-pass":                     {"Passed to you the proposal", "pass to you the proposal", "proposal"},
+	workflow.AgentTokenPropose:          {"", "make a change with its token alone", ""},
 
 	workflow.AgentTokenProposalAutoApprove:           {"Started what it proposed in", "start what it proposed in", "proposal"},
 	workflow.AgentTokenProposalAutoApprovePrivileged: {"Made the change it proposed in", "make the change it proposed in", "proposal"},

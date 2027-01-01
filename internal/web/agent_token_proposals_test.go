@@ -140,11 +140,11 @@ func TestBotSessionProposalRejectAndScope(t *testing.T) {
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "rejected" || res.Rows[0][1] != "Duplicate of an open run" || res.Rows[0][2] != sessID || res.Rows[0][3] != "bot:triage-bot" {
 		t.Fatalf("rejected proposal row = %d %+v", code, res.Rows)
 	}
-	code, res = sqlPost(t, h, q(`SELECT kind, agent_token_id::text, actor_agent_id, on_behalf_of, reason FROM workflow_proposal_events WHERE proposal_id = `+sqlString(pIn)))
-	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "rejected" || res.Rows[0][1] != sessID || res.Rows[0][2] != "bot:triage-bot" || res.Rows[0][3] != true || res.Rows[0][4] != "Duplicate of an open run" {
+	code, res = sqlPost(t, h, q(`SELECT data->>'decision', grant_id::text, agent_id, data->'on_behalf_of' FROM audit WHERE action = 'request.decided' AND request_id = `+sqlString(pIn)))
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "rejected" || res.Rows[0][1] != sessID || res.Rows[0][2] != "bot:triage-bot" || res.Rows[0][3] != true {
 		t.Fatalf("proposal history = %d %+v", code, res.Rows)
 	}
-	code, res = sqlPost(t, h, q(`SELECT count(*) FROM agent_approval_token_uses WHERE token_id = `+sqlString(sessID)+` AND proposal_id = `+sqlString(pIn)+` AND action = 'proposal-reject' AND allowed AND bot_turn_id = `+sqlString(turn)))
+	code, res = sqlPost(t, h, q(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(sessID)+` AND request_id = `+sqlString(pIn)+` AND permission = 'proposal-reject' AND result = 'done' AND turn_id = `+sqlString(turn)))
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != float64(1) {
 		t.Fatalf("token uses = %d %+v", code, res.Rows)
 	}
@@ -222,7 +222,7 @@ func TestProposalApproveRefusesSecretSlots(t *testing.T) {
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "pending" {
 		t.Fatalf("proposal after refused approve = %d %+v, want pending", code, res.Rows)
 	}
-	code, res = sqlPost(t, h, q(`SELECT count(*) FROM agent_approval_token_uses WHERE token_id = `+sqlString(sessID)+` AND proposal_id = `+sqlString(out.ID)+` AND NOT allowed`))
+	code, res = sqlPost(t, h, q(`SELECT count(*) FROM audit WHERE action = 'grant.use' AND grant_id = `+sqlString(sessID)+` AND request_id = `+sqlString(out.ID)+` AND result = 'refused'`))
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != float64(1) {
 		t.Fatalf("refusal uses = %d %+v, want 1", code, res.Rows)
 	}
@@ -681,8 +681,8 @@ func TestHumanRunProposalEditRecordsRevision(t *testing.T) {
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != want {
 		t.Fatalf("revisions = %d %+v, want %q", code, res.Rows, want)
 	}
-	code, res = sqlPost(t, h, q(`SELECT string_agg(concat_ws('|', kind, revision, actor = `+sqlString(owner)+`, on_behalf_of), E'\n' ORDER BY id) FROM workflow_proposal_events WHERE proposal_id = `+sqlString(p)))
-	if want := "edited|2|t|f\nedited|3|f|t"; code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != want {
+	code, res = sqlPost(t, h, q(`SELECT string_agg(concat_ws('|', action, data->>'revision', data->>'actor' = `+sqlString(owner)+`, (data->>'on_behalf_of')::boolean), E'\n' ORDER BY id) FROM audit WHERE action LIKE 'request.%' AND request_id = `+sqlString(p)))
+	if want := "request.edited|2|t|f\nrequest.edited|3|f|t"; code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != want {
 		t.Fatalf("events = %d %+v, want %q", code, res.Rows, want)
 	}
 }

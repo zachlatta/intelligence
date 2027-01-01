@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/schedule"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
@@ -203,7 +204,7 @@ func TestScheduleActionDecisionCounts(t *testing.T) {
 				if action == "delete" {
 					field, want = "waiting", "true"
 				}
-				if !needsValue[bool](t, f.d, `SELECT EXISTS (SELECT FROM audit_events WHERE action=$1 AND summary->>'proposal_id'=$2 AND summary->>$3::text=$4)`, "workflow_schedule."+action, id, field, want) {
+				if !needsValue[bool](t, f.d, `SELECT EXISTS (SELECT FROM audit WHERE action=$1 AND data->>'proposal_id'=$2 AND data->>$3::text=$4)`, "workflow_schedule."+action, id, field, want) {
 					t.Errorf("missing %s=%s on proposal audit", field, want)
 				}
 			}
@@ -333,7 +334,7 @@ func TestApprovalDecisionCounts(t *testing.T) {
 			t.Fatal("unexpected decision count")
 		}
 	}
-	ownerExec(t, h.d, `UPDATE workflow_proposal_events SET at=now()-interval '31 days' WHERE proposal_id=$1`, change.ID)
+	dbtest.EditAudit(t, h.d.Owner, `UPDATE audit SET at=now()-interval '31 days' WHERE action LIKE 'request.%' AND request_id=$1`, change.ID)
 	code, res = sqlPost(t, h, q(countsSQL))
 	if code != 200 || len(res.Rows) != 1 || res.Rows[0][0] != "model_group_create" {
 		t.Fatal("expected only recent decisions")

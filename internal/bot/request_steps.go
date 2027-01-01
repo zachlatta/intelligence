@@ -550,7 +550,7 @@ func (e *Engine) recordRestarts(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT f.id::text, f.finished_at, n.id::text, u.at, f.account_id, CASE WHEN same.title THEN 'title' ELSE 'input' END
 		FROM workflow_runs f CROSS JOIN LATERAL public.bot_run_wake_tree(f.id) x JOIN workflow_runs n ON n.id = x.id AND n.account_id = f.account_id
 		CROSS JOIN LATERAL (SELECT min(z.at) AS at FROM (
-			SELECT a.at FROM agent_approval_token_uses a WHERE a.run_id = n.id AND a.allowed AND a.action = 'launch'
+			SELECT a.at FROM audit a WHERE a.run_id = n.id AND a.action = 'grant.use' AND a.permission = 'launch' AND a.result = 'done'
 			UNION ALL SELECT p.created_at FROM workflow_proposals p WHERE p.started_run_id = n.id) z) u
 		CROSS JOIN LATERAL (SELECT lower(btrim(f.task_summary)) = lower(btrim(n.task_summary)) AND btrim(n.task_summary) <> '' AS title,
 			btrim(f.task_summary) = '' OR btrim(n.task_summary) = '' AS untitled) same

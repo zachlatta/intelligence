@@ -433,13 +433,13 @@ func (s *Store) Unarchive(ctx context.Context, account int64, actor Actor, ref, 
 		if err != nil {
 			return err
 		}
-		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotUnarchive, b.ID)
+		actions, err := s.checkToken(ctx, tx, account, actor, ActionBotUnarchive, b.ID)
 		if err != nil {
 			return err
 		}
 		if !archived {
 			out.Bot, out.Already = b, true
-			return nil
+			return s.recordUse(ctx, tx, account, actor, ActionBotUnarchive, b.ID)
 		}
 		var c comeback
 		if out.Bot, c, err = restoreBot(ctx, tx, b, slug, actor.Name, nil, s.now()); err != nil {

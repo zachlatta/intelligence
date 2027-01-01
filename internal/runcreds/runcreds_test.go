@@ -122,7 +122,7 @@ func TestMintStoresOnlyTheHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No row anywhere holds either token, nor its base64 body.
-	for _, tbl := range []string{"run_credentials", "derived_credentials", "secret_events"} {
+	for _, tbl := range []string{"run_credentials", "derived_credentials", "audit"} {
 		for _, s := range []string{raw, gw.Reveal(), raw[4:], gw.Reveal()[4:]} {
 			var n int
 			if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` x WHERE strpos(to_jsonb(x)::text, $1) > 0`, s).Scan(&n); err != nil {
@@ -134,7 +134,7 @@ func TestMintStoresOnlyTheHash(t *testing.T) {
 		}
 	}
 	var events int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE kind = 'mint' AND run_id = $1`, f.run).Scan(&events); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'secret.mint' AND run_id = $1`, f.run).Scan(&events); err != nil {
 		t.Fatal(err)
 	}
 	if events != 2 {

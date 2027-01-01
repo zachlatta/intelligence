@@ -95,7 +95,7 @@ func TestAWaitingMessageIsEditedAndRemoved(t *testing.T) {
 	if by := f.text(`SELECT status || ' ' || canceled_by FROM bot_turns WHERE id = $1`, second.TurnID); by != "canceled "+waitingRemovedBy {
 		t.Fatalf("its turn is %s", by)
 	}
-	if n := f.count(`SELECT count(*) FROM audit_events WHERE object_type = 'bot_message' AND summary::text LIKE '%Water%'`); n != 0 {
+	if n := f.count(`SELECT count(*) FROM audit WHERE object_kind = 'bot_message' AND data::text LIKE '%Water%'`); n != 0 {
 		t.Fatal("the audit log has the message's words")
 	}
 }

@@ -231,9 +231,9 @@ func TestLaunchSecretsProposalFlowAndFallback(t *testing.T) {
 		t.Fatalf("fetch Deploy key after in-run ask = %d %q %q", code, val, msg)
 	}
 
-	// 12. Audit: workflow_run_secret_fetches has 3 rows, secret_stored and secret_fetched events exist.
+	// 12. Audit: run.secret_fetched has 3 rows, secret_stored and secret_fetched events exist.
 	var fetchCount int
-	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secret_fetches WHERE run_id = $1`, runID).Scan(&fetchCount); err != nil || fetchCount != 3 {
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'run.secret_fetched' AND run_id = $1`, runID).Scan(&fetchCount); err != nil || fetchCount != 3 {
 		t.Fatalf("fetch audit count = %d, err = %v; want 3", fetchCount, err)
 	}
 

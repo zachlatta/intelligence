@@ -283,7 +283,7 @@ func TestImagesActivatedAtOnceAreRecordedOnce(t *testing.T) {
 		t.Errorf("the activations retired %q, want %s once", retired, versions[0])
 	}
 	var n int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE action = 'devbox_image.activate' AND object_id = $1`, versions[1]).Scan(&n); err != nil || n != 1 {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit WHERE action = 'devbox_image.activate' AND object_id = $1`, versions[1]).Scan(&n); err != nil || n != 1 {
 		t.Errorf("%d activations recorded (%v), want 1", n, err)
 	}
 }
@@ -300,7 +300,7 @@ func TestImagesOfSeveralVersionsActivatedAtOnce(t *testing.T) {
 	rig.publish(versions[3])
 	active := versions[1]
 	var last int64
-	if err := rig.imgs.DB.QueryRow(ctx, `SELECT max(id) FROM audit_events`).Scan(&last); err != nil {
+	if err := rig.imgs.DB.QueryRow(ctx, `SELECT max(id) FROM audit`).Scan(&last); err != nil {
 		t.Fatal(err)
 	}
 	for round := range 5 {
@@ -322,7 +322,7 @@ func TestImagesOfSeveralVersionsActivatedAtOnce(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		rows, err := rig.imgs.DB.Query(ctx, `SELECT id, object_id, coalesce(summary->>'retired', '') FROM audit_events
+		rows, err := rig.imgs.DB.Query(ctx, `SELECT id, object_id, coalesce(data->>'retired', '') FROM audit
 			WHERE action = 'devbox_image.activate' AND id > $1 ORDER BY id`, last)
 		if err != nil {
 			t.Fatal(err)

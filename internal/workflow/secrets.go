@@ -27,7 +27,7 @@ import (
 const SecretTTL = 7 * 24 * time.Hour
 
 // ErrSecretsNotConfigured: the server has no INTELLIGENCE_SECRETS_KEY.
-var ErrSecretsNotConfigured = errors.New("secret storage is not configured on this server: set INTELLIGENCE_SECRETS_KEY")
+var ErrSecretsNotConfigured error = audit.Words("secret storage is not configured on this server: set INTELLIGENCE_SECRETS_KEY")
 
 // ErrSecretUnreadable: a stored ciphertext did not open (the key changed or the row was altered).
 var ErrSecretUnreadable = errors.New("the stored secret cannot be opened: INTELLIGENCE_SECRETS_KEY changed? Ask Zach for it again")
@@ -489,7 +489,7 @@ func (e *Engine) submitSecretsTx(ctx context.Context, tx pgx.Tx, account int64, 
 		}
 	}
 	if r.Status != Waiting && r.Status != ParkedSignoff && !ahead.Open {
-		return conflict("this run is not waiting for a reply (%s)", r.Status)
+		return conflict("this run is not waiting for a reply (%s)", audit.Words(r.Status))
 	}
 	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
 	if approve && (!onSignoff || ahead.Open) {
@@ -679,7 +679,7 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 			ORDER BY (status = 'stored') DESC, stored_at DESC NULLS LAST, created_at DESC LIMIT 1 FOR UPDATE`, runID, ref).
 			Scan(&out.ID, &out.Name, &sStatus, &sSource, &sealed, &expires, &reason)
 		if errors.Is(err, pgx.ErrNoRows) {
-			refusal = &Refusal{Msg: fmt.Sprintf("this run has no secret %q: ask Zach for it with `intelligence workflow ask --secret`", ref)}
+			refusal = bad("this run has no secret %q: ask Zach for it with `intelligence workflow ask --secret`", ref)
 			return nil
 		}
 		if err != nil {
@@ -713,8 +713,8 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 			return ErrSecretUnreadable
 		}
 		out.Value = string(plain)
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_secret_fetches (secret_id, run_id, account_id, host, at) VALUES ($1, $2, $3, $4, $5)`,
-			out.ID, r.ID, r.Account, host, now); err != nil {
+		if err := audit.RecordTx(ctx, tx, audit.Entry{CreatedAt: now, AccountID: audit.AccountID(r.Account), Actor: audit.Actor{Kind: audit.ActorHostKey, ID: host},
+			Action: "run.secret_fetched", ObjectType: "run_secret", ObjectID: out.ID, RunID: r.ID, Host: host}); err != nil {
 			return err
 		}
 		return e.event(ctx, tx, r, "secret_fetched", nil, nil, fmt.Sprintf("An agent on %s fetched secret %q", host, out.Name))

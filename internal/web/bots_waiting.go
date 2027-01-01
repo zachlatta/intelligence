@@ -131,11 +131,11 @@ const botStreamChanges = 50
 // sendChanges sends what the owner changed or removed among the messages sent already: to a stream that
 // resumes, first the thread's newest changes, as its page may have been away for them.
 func (s *botPageStreamer) sendChanges(first bool) error {
-	if first && s.cursor.eventID == 0 { // it is sent the messages as they are
-		return s.v.pool.QueryRow(s.ctx, `SELECT coalesce(max(id), 0) FROM audit_events WHERE account_id = $1 AND object_type = $2`, s.v.acct.ID, bot.MessageAuditType).Scan(&s.changed)
+	if first && s.cursor.eventID == 0 { // it is sent the messages as they are. OFFSET 0: not by reading every newer row of another kind
+		return s.v.pool.QueryRow(s.ctx, `SELECT coalesce(max(id), 0) FROM (SELECT id FROM audit WHERE account_id = $1 AND object_kind = $2 OFFSET 0) x`, s.v.acct.ID, bot.MessageAuditType).Scan(&s.changed)
 	}
-	rows, err := s.v.pool.Query(s.ctx, `SELECT id, action = $4, object_id, coalesce(summary->>'client_id', '') FROM audit_events
-		WHERE account_id = $6 AND object_type = $1 AND summary->>'thread_id' = $2 AND id > $3 ORDER BY id DESC LIMIT $5`,
+	rows, err := s.v.pool.Query(s.ctx, `SELECT id, action = $4, object_id, coalesce(data->>'client_id', '') FROM audit
+		WHERE account_id = $6 AND object_kind = $1 AND data->>'thread_id' = $2 AND id > $3 ORDER BY id DESC LIMIT $5`,
 		bot.MessageAuditType, s.ref.Thread, s.changed, bot.MessageAuditRemove, botStreamChanges, s.v.acct.ID)
 	if err != nil {
 		return err

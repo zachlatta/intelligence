@@ -57,9 +57,9 @@ func (j ownJob) String() string {
 func ownJobsTx(ctx context.Context, tx pgx.Tx, account int64, turn string, now time.Time) ([]ownJob, error) {
 	rows, err := tx.Query(ctx, `WITH me AS (SELECT * FROM bot_turns WHERE id = $1::uuid AND account_id = $2),
 		jobs AS (
-			SELECT u.action, u.run_id::text AS ref, left(coalesce(r.title, ''), 100) AS title, u.at, u.bot_turn_id AS turn
-			FROM agent_approval_token_uses u JOIN bot_turns t ON t.id = u.bot_turn_id JOIN me ON me.bot_id = t.bot_id JOIN workflow_runs r ON r.id = u.run_id
-			WHERE u.account_id = $2 AND u.allowed AND u.action IN ('launch', 'proposal-auto-approve', 'input') AND u.at > $3
+			SELECT u.permission AS action, u.run_id::text AS ref, left(coalesce(r.title, ''), 100) AS title, u.at, u.turn_id AS turn
+			FROM audit u JOIN bot_turns t ON t.id = u.turn_id JOIN me ON me.bot_id = t.bot_id JOIN workflow_runs r ON r.id = u.run_id
+			WHERE u.account_id = $2 AND u.action = 'grant.use' AND u.result = 'done' AND u.permission IN ('launch', 'proposal-auto-approve', 'input') AND u.at > $3
 			UNION ALL
 			SELECT 'turn', t.id::text, left(h.title, 100), coalesce(t.started_at, t.created_at), t.id
 			FROM bot_turns t JOIN me ON me.bot_id = t.bot_id AND me.id <> t.id JOIN bot_threads h ON h.id = t.thread_id

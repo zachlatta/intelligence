@@ -201,7 +201,7 @@ func TestOwnerProxySecretAllowAndDeny(t *testing.T) {
 	if err := f.d.Owner.QueryRow(ctx, `SELECT concat_ws(' ',
 			(SELECT string_agg(row_to_json(x)::text, ' ') FROM secret_catalog x),
 			(SELECT string_agg(row_to_json(x)::text, ' ') FROM secret_grants x),
-			(SELECT string_agg(row_to_json(x)::text, ' ') FROM secret_events x),
+			(SELECT string_agg(row_to_json(x)::text, ' ') FROM audit x),
 			(SELECT string_agg(row_to_json(x)::text, ' ') FROM derived_credentials x),
 			(SELECT string_agg(row_to_json(x)::text, ' ') FROM proxy_secret_workflow_access x),
 			(SELECT string_agg(row_to_json(x)::text, ' ') FROM proxy_secret_policy x))`).Scan(&dump); err != nil {
