@@ -110,7 +110,7 @@ func runPersonal(ctx context.Context, c *Config) error {
 	if err := bridge(ctx, filepath.Join(c.IO, PaseoSockName), func() (string, string, error) { return paseoUpstream(home) }); err != nil {
 		return err
 	}
-	pool := terminalPool{ctx: ctx, dir: dir, env: env, wrapper: c.RuntimeEnv}
+	pool := terminalPool{daemonHome: home, ctx: ctx, dir: dir, env: env, wrapper: c.RuntimeEnv}
 	l, err := net.Listen("unix", filepath.Join(c.IO, "display.sock"))
 	if err != nil {
 		return err

@@ -40,6 +40,13 @@ func TestBoxLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(25 * time.Hour)
+	if err := s.Report(ctx, a, b.Key, "running", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if active, err := s.Status(ctx, a, b.ID); err != nil || active.Phase != "running" {
+		t.Fatalf("background job stopped: %+v %v", active, err)
+	}
+	now = now.Add(24 * time.Hour)
 	if err := s.Report(ctx, a, b.Key, "running", false, ""); err != nil {
 		t.Fatal(err)
 	}

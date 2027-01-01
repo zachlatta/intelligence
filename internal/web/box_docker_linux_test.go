@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +65,11 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatal("no assignment")
 	}
 	a := jobs[0]
+	removed := false
 	defer func() {
+		if removed {
+			return
+		}
 		if _, err := h.Stop(t.Context(), a); err != nil {
 			t.Error(err)
 		}
@@ -75,6 +81,25 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatal(err)
 	}
 	api("/report", boxwire.Report{ID: b.ID, Generation: 1, Phase: "running"}, nil)
+	first, _ := runner.ContainerName(a.ID, 1)
+	activity := filepath.Join(g.cfg.StateDir, "boxes", a.ID, "1", "io", "activity")
+	waitActivity := func(want string) {
+		t.Helper()
+		for until := time.Now().Add(15 * time.Second); time.Now().Before(until); {
+			if data, err := os.ReadFile(activity); err == nil && string(data) == want {
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		info, _ := docker(ctx, "exec", first, "ps", "-eo", "pid,ppid,comm")
+		t.Fatalf("guest never reported %s: %s", want, info)
+	}
+	waitActivity("idle")
+	if _, err := docker(ctx, "exec", "-d", first, "sleep", "8"); err != nil {
+		t.Fatal(err)
+	}
+	waitActivity("busy")
+	waitActivity("idle")
 	var ticket boxwire.Ticket
 	api("/"+b.ID+"/exec", boxwire.Action{Generation: 1, Args: []string{"bash", "-ec", `test "$PASEO_HOME" = /work/.paseo
  test ! -e /run/intelligence/sock/gateway.json
@@ -134,4 +159,32 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	if err != nil || strings.TrimSpace(out) != "saved" {
 		t.Fatal("disk not preserved")
 	}
+
+	api("/report", boxwire.Report{ID: b.ID, Generation: 2, Phase: "running"}, nil)
+	if _, err := docker(ctx, "exec", name, "sh", "-ec", "mkdir -p /work/go/pkg/mod/x; touch /work/go/pkg/mod/x/go.mod; chmod 444 /work/go/pkg/mod/x/go.mod; chmod 555 /work/go/pkg/mod/x"); err != nil {
+		t.Fatal(err)
+	}
+	api("/"+b.ID+"/stop", boxwire.Action{Generation: 2}, nil)
+	hash, err = h.Stop(ctx, a)
+	if err != nil || hash == "" {
+		t.Fatalf("stop: %v", err)
+	}
+	api("/report", boxwire.Report{ID: b.ID, Generation: 2, Phase: "stopped", Manifest: hash}, nil)
+	path := "/" + b.ID + "/remove"
+	if r := call(t, g.h, http.MethodPost, "/api/boxes"+path, `{"Generation":2}`, hostJSON(g.key)); r.Code != 409 {
+		t.Fatal("unconfirmed discard")
+	}
+	api(path, boxwire.Action{Generation: 2, Manifest: hash}, nil)
+	if g.count("SELECT count(*) FROM box_bookings WHERE host='host-a'") != 1 {
+		t.Fatal("released booking before discard")
+	}
+	api("/sync", struct{}{}, &jobs)
+	if len(jobs) != 1 || jobs[0].Phase != "removing" {
+		t.Fatalf("no discard assignment")
+	}
+	h.Reconcile(ctx, jobs[0])
+	if g.count("SELECT count(*) FROM box_bookings WHERE host='host-a'") != 0 {
+		t.Fatal("discard retained booking")
+	}
+	removed = true
 }

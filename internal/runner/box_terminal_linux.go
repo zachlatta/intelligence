@@ -11,6 +11,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,12 +21,14 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/zachlatta/intelligence/internal/boxwire"
+	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
 type terminalPool struct {
 	ctx          context.Context
 	env          []string
 	dir, wrapper string
+	daemonHome   string
 	mu           sync.Mutex
 	sessions     map[string]*boxTerminal
 }
@@ -33,7 +38,7 @@ type boxTerminal struct {
 	input     io.WriteCloser
 	master    *os.File
 	pid       int
-	output    chan []byte
+	output    *boxDisplay
 	history   [][]byte
 	bytes     int
 	done      bool
@@ -43,19 +48,98 @@ type boxTerminal struct {
 func (p *terminalPool) busy() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	idle := map[int]bool{1: true, os.Getpid(): true}
 	for _, t := range p.sessions {
 		t.mu.Lock()
 		active := !t.done
-		if active && t.master != nil {
-			group, err := unix.IoctlGetInt(int(t.master.Fd()), unix.TIOCGPGRP)
-			active = err != nil || group != t.pid
+		if active && t.master != nil && t.output == nil {
+			active = !idleShell(t.pid)
+			idle[t.pid] = true
 		}
 		t.mu.Unlock()
 		if active {
 			return true
 		}
 	}
+	// Only a guest with its own PID namespace can enumerate the entire
+	// box. This also finds jobs reparented to init (tmux, setsid, etc.).
+	if p.daemonHome == "" {
+		return false
+	}
+	supervisor, err := paseo.DaemonPID(p.daemonHome)
+	if err != nil {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(p.daemonHome, "worker-owner-endpoint.json"))
+	var worker struct{ PID, SupervisorPID int }
+	if err != nil || json.Unmarshal(data, &worker) != nil || worker.SupervisorPID != supervisor || worker.PID <= 1 || worker.PID == supervisor {
+		return true
+	}
+	idle[supervisor], idle[worker.PID] = true, true
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		if !idle[pid] && !paseoHelper(e.Name(), worker.PID, p.daemonHome) {
+			return true
+		}
+		delete(idle, pid)
+	}
+	return len(idle) != 0
+}
+
+// The runtime starts a detached terminal service and a child process
+// launcher even with zero agents. Match those helpers only, never their jobs.
+func paseoHelper(pid string, daemon int, home string) bool {
+	dir := filepath.Join("/proc", pid)
+	stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return false
+	}
+	s := string(stat)
+	i := strings.LastIndexByte(s, ')')
+	fields := strings.Fields(s[i+1:])
+	if i < 0 || len(fields) < 2 {
+		return false
+	}
+	cmd, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+	if err != nil {
+		return false
+	}
+	args := strings.Split(string(cmd), "\x00")
+	if len(args) < 4 || filepath.Base(args[0]) != "node" {
+		return false
+	}
+	switch fields[1] {
+	case "1":
+		return strings.HasPrefix(args[1], filepath.Join(home, "terminal-worker")+"/") && filepath.Base(args[1]) == "terminal-worker.mjs" && args[2] == "--paseo-terminal-worker"
+	case strconv.Itoa(daemon):
+		return args[1] == "-e" && strings.Contains(args[2], "Process launcher helper is not ready") && strings.Contains(args[2], "pruneDeadDetachedGroups")
+	}
 	return false
+}
+
+// Ignore only sleeping login shells with no children and control of
+// their own terminal. Read stat after the last ')' as comm can contain spaces.
+func idleShell(pid int) bool {
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return false
+	}
+	rest := string(stat)
+	end := strings.LastIndexByte(rest, ')')
+	fields := strings.Fields(rest[end+1:])
+	if end < 0 || len(fields) < 6 || fields[0] != "S" || fields[5] != strconv.Itoa(pid) {
+		return false
+	}
+	children, err := os.ReadFile(filepath.Join(dir, "task", strconv.Itoa(pid), "children"))
+	return err == nil && len(children) == 0
 }
 
 func (p *terminalPool) serve(c net.Conn) {
@@ -67,27 +151,17 @@ func (p *terminalPool) serve(c net.Conn) {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	t, err := p.session(r)
+	display := &boxDisplay{frames: make(chan []byte, 32), gone: make(chan struct{})}
+	t, err := p.session(r, display)
 	if err != nil {
 		_ = boxwire.Write(c, boxwire.Frame(boxwire.Stderr, []byte("Cannot start command\n")))
 		_ = boxwire.Write(c, boxwire.Number(boxwire.Exit, 126))
 		return
 	}
-	t.mu.Lock()
-	if t.output != nil {
-		close(t.output)
-	}
-	out := make(chan []byte, len(t.history)+32)
-	t.output = out
-	for _, f := range t.history {
-		out <- f
-	}
-	t.mu.Unlock()
-	gone := make(chan struct{})
 	go func() {
-		defer close(gone)
+		defer close(display.gone)
 		defer c.Close()
-		for f := range out {
+		for f := range display.frames {
 			_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if boxwire.Write(c, f) != nil {
 				return
@@ -101,14 +175,14 @@ func (p *terminalPool) serve(c net.Conn) {
 		}
 	}()
 	defer func() {
+		_ = c.Close()
 		t.mu.Lock()
-		if t.output == out {
-			close(out)
+		if t.output == display {
+			close(display.frames)
 			t.output = nil
 		}
 		t.mu.Unlock()
-		_ = c.Close()
-		<-gone
+		<-display.gone
 	}()
 	for {
 		frame, err := boxwire.Read(c)
@@ -117,9 +191,8 @@ func (p *terminalPool) serve(c net.Conn) {
 		}
 		switch frame[1] {
 		case boxwire.Input:
-			if _, err = t.input.Write(frame[2:]); err != nil {
-				return
-			}
+			// An early stdin close must not truncate stdout or the exit frame.
+			_, _ = t.input.Write(frame[2:])
 		case boxwire.Resize:
 			if t.master != nil {
 				n := boxwire.Code(frame)
@@ -138,13 +211,28 @@ func (p *terminalPool) serve(c net.Conn) {
 	}
 }
 
-func (p *terminalPool) session(r boxwire.Request) (*boxTerminal, error) {
+type boxDisplay struct {
+	frames chan []byte
+	gone   chan struct{}
+}
+
+func (p *terminalPool) session(r boxwire.Request, display *boxDisplay) (*boxTerminal, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sessions == nil {
 		p.sessions = make(map[string]*boxTerminal)
 	}
 	if t := p.sessions[r.ID]; t != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.output != nil {
+			close(t.output.frames)
+		}
+		display.frames = make(chan []byte, len(t.history)+32)
+		for _, f := range t.history {
+			display.frames <- f
+		}
+		t.output = display
 		return t, nil
 	}
 	if r.Resume {
@@ -176,7 +264,7 @@ func (p *terminalPool) session(r boxwire.Request) (*boxTerminal, error) {
 	}
 	cmd := exec.CommandContext(p.ctx, argv[0], argv[1:]...)
 	cmd.Dir, cmd.Env = p.dir, p.env
-	t := new(boxTerminal)
+	t := &boxTerminal{output: display}
 	var err error
 	if tty {
 		master, slave, err := openBoxPTY()
@@ -202,8 +290,12 @@ func (p *terminalPool) session(r boxwire.Request) (*boxTerminal, error) {
 	t.pid = cmd.Process.Pid
 	p.sessions[r.ID] = t
 	go func() {
+		drained := make(chan struct{})
 		if t.master != nil {
-			_, _ = io.Copy(terminalWriter{t, boxwire.Output}, t.master)
+			go func() {
+				defer close(drained)
+				_, _ = io.Copy(terminalWriter{t, boxwire.Output}, t.master)
+			}()
 		}
 		code := 0
 		if err := cmd.Wait(); err != nil {
@@ -212,6 +304,14 @@ func (p *terminalPool) session(r boxwire.Request) (*boxTerminal, error) {
 			if errors.As(err, &ee) {
 				code = exitStatus(ee)
 			}
+		}
+		// A descendant can hold the slave open after bash exits. Drain
+		// the tail, but never let that descendant own the shell's exit.
+		if t.master != nil {
+			if err := t.master.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+				_ = t.master.Close()
+			}
+			<-drained
 		}
 		t.mu.Lock()
 		t.done = true
@@ -222,8 +322,8 @@ func (p *terminalPool) session(r boxwire.Request) (*boxTerminal, error) {
 	return t, nil
 }
 
-// A blocked display never blocks the foreground process. Replay only the
-// newest 128 KiB, also bounding allocations from one-byte writes.
+// Replay is bounded. Live output instead waits for the writer, whose
+// socket deadline releases the producer even if the display stops reading.
 func (t *boxTerminal) append(f []byte) {
 	for len(t.history) > 0 && (t.bytes+len(f) > 128<<10 || len(t.history) >= 256) {
 		t.bytes -= len(t.history[0])
@@ -234,9 +334,8 @@ func (t *boxTerminal) append(f []byte) {
 	t.bytes += len(f)
 	if t.output != nil {
 		select {
-		case t.output <- f:
-		default:
-			close(t.output)
+		case t.output.frames <- f:
+		case <-t.output.gone:
 			t.output = nil
 		}
 	}
@@ -260,7 +359,7 @@ func (w terminalWriter) Write(b []byte) (int, error) {
 }
 
 func openBoxPTY() (*os.File, *os.File, error) {
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
 	}
