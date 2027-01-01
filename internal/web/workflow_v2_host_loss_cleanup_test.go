@@ -757,7 +757,7 @@ func TestV2HostLossLateReportsAndAccountIsolation(t *testing.T) {
 
 	gen0, _ := runner.ContainerName(run, 0)
 	var digest string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT digest FROM runtime_images LIMIT 1`).Scan(&digest); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id FROM images WHERE kind = 'runtime'`).Scan(&digest); err != nil {
 		t.Fatal(err)
 	}
 	// Late reports from host-a must all be refused (403/409) and never overwrite host-b's state.
@@ -958,7 +958,7 @@ func TestV2HostLossMintedGenNeverStartedCleansLiveGen0(t *testing.T) {
 	// Host-a mints gen 1's credential, then loses connectivity before gen 1 container starts.
 	c1, _ := runner.ContainerName(run, 1)
 	var digest string
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT digest FROM runtime_images LIMIT 1`).Scan(&digest); err != nil {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id FROM images WHERE kind = 'runtime'`).Scan(&digest); err != nil {
 		t.Fatal(err)
 	}
 	rec := call(t, anon(g.h), http.MethodPost, "/api/v2/runs/"+run+"/credentials",

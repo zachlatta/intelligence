@@ -194,9 +194,8 @@ func TestV2CheckReleaseLoginAndQueueConfirmFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := "sha256:" + strings.Repeat("a", 64)
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions, gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
-		VALUES ($1, 'ghcr.io/acme/runtime', $2, 'v1', $3, 'linux/amd64', '{}'::jsonb, $4, '[]'::jsonb, $5, '{}'::jsonb, 'devbox-1', $5)`,
-		digest, "ghcr.io/acme/runtime@"+digest, strings.Repeat("c", 40), strings.Repeat("a", 64), now); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO images (id, kind, ref, version, sha256, manifest, status, published_by, published_at)
+		VALUES ($1, 'runtime', 'ghcr.io/acme/runtime@' || $1, 'v1', substr($1, 8), '{}', 'published', 'devbox-1', $2)`, digest, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO repo_queue_settings (account_id, repo, mode, file_mode)
@@ -350,9 +349,8 @@ func TestV2TrainHostRoutesEndToEnd(t *testing.T) {
 		ON CONFLICT (name) DO UPDATE SET stream_id = excluded.stream_id, last_seen = excluded.last_seen, connected = true, runtime = 'container', client_version = 'v', mem_total = excluded.mem_total, cpus = excluded.cpus, disk_free = excluded.disk_free, capacity_at = excluded.capacity_at, system_reserved = excluded.system_reserved`, now, host); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions, gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
-		VALUES ($1, 'ghcr.io/acme/intelligence-runtime', $2, 'v1', $3, 'linux/amd64', '{}'::jsonb, $4, '[]'::jsonb, $5, '{}'::jsonb, $6, $5)`,
-		digest, imageRef, strings.Repeat("c", 40), strings.Repeat("a", 64), now, host); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO images (id, kind, ref, version, sha256, manifest, status, published_by, published_at)
+		VALUES ($1, 'runtime', $2, 'v1', substr($1, 8), '{}', 'published', $3, $4)`, digest, imageRef, host, now); err != nil {
 		t.Fatal(err)
 	}
 

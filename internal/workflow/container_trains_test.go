@@ -73,9 +73,9 @@ func newContainerTrainRig(t *testing.T) *containerTrainRig {
 
 	r.exec(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'owner', 'x', 'reader') ON CONFLICT DO NOTHING`)
 	r.addHost("worker-a", false, 8, 16<<30, 8, 12<<30)
-	r.exec(`INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions, gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
-		VALUES ($1, 'ghcr.io/acme/intelligence-runtime', $2, 'v1', $3, 'linux/amd64', '{}'::jsonb, $4, '[]'::jsonb, $5, '{}'::jsonb, 'worker-a', $5)`,
-		r.digest, r.image, strings.Repeat("c", 40), strings.Repeat("a", 64), now.Add(-time.Hour))
+	r.exec(`INSERT INTO images (id, kind, ref, version, sha256, manifest, status, published_by, published_at)
+		VALUES ($1, 'runtime', $2, 'v1', substr($1, 8), '{}', 'published', 'worker-a', $3),
+			('v1', 'devbox', 'devbox/v1', 'v1', substr($1, 8), '{}', 'active', 'worker-a', $4)`, r.digest, r.image, now.Add(-time.Hour), now) // newer, but a devbox's
 	r.wf = r.one(`INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES (1, 'v2-task', 1, $1, $1) RETURNING id::text`, now)
 	r.exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
 		VALUES ($1, 1, 1, '{"runtime":"v2","steps":[{"id":"build","kind":"step"},{"id":"sign","kind":"signoff"},{"id":"land","kind":"step"}]}', $2)`, r.wf, now)

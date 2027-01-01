@@ -16,7 +16,7 @@ func (a *app) runtimeImageRoutes(mux *http.ServeMux) {
 }
 
 // runtimeImagePublish records a pushed intelligence-runtime build from its manifest.json (the
-// body) in runtime_images, with the provider catalog captured from it. Only a permanent host
+// body) in images, with the provider catalog captured from it. Only a permanent host
 // named in RUNTIME_IMAGE_PUBLISHERS may: a burst devbox never picks what runs run in.
 func (a *app) runtimeImagePublish(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -1250,7 +1250,7 @@ func (p *RobotProvider) image(ctx context.Context) (RobotImage, error) {
 		}
 	}
 	if !hexSHA.MatchString(img.SHA256) || img.Key == "" {
-		return RobotImage{}, errors.New("no devbox image: none is active in devbox_images and DEVBOXES_IMAGE_KEY/DEVBOXES_IMAGE_SHA256 are not set")
+		return RobotImage{}, errors.New("no devbox image: none is active in images and DEVBOXES_IMAGE_KEY/DEVBOXES_IMAGE_SHA256 are not set")
 	}
 	return img, nil
 }
@@ -1667,7 +1667,7 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 //	DEVBOXES_S3_REGION                               default the endpoint's first label
 //	DEVBOXES_S3_ACCESS_KEY_ID, DEVBOXES_S3_SECRET_ACCESS_KEY   (required)
 //	DEVBOXES_IMAGE_KEY, DEVBOXES_IMAGE_SHA256        the image object and its sha256, used while no image
-//	                                                 is active in devbox_images (both or neither)
+//	                                                 is active in images (both or neither)
 //	DEVBOXES_SERVER_URL                              the server's HTTPS origin on the tailnet, which
 //	                                                 a box's host client and probe use; default PUBLIC_URL
 //	                                                 (one of the two is required)

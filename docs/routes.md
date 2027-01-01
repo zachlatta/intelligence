@@ -149,7 +149,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   Create marks the box `failed` and removes its ephemeral `hosts` and `host_keys` rows.
 - `POST /api/runtime-images` (the build's manifest.json): host key only, from a permanent host
   named in `RUNTIME_IMAGE_PUBLISHERS` (else 403). Records a pushed runtime image and its catalog in
-  `runtime_images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
+  `images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
   for the same manifest again, 400 for one that cannot be published (says why), 409 for another
   manifest under a published digest. A new image is recorded in `audit`
   (`runtime_image.publish`: its digest, version and host) in the same transaction.
@@ -700,7 +700,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",
   "hard_expires_at", "idle_timeout_seconds", "account_id"}` (`Cache-Control: no-store`); 403 when `image_digest`
-  is not a published runtime image (`runtime_images.digest`: the container-image allowlist, checked
+  is not a published runtime image (`images` of `kind = 'runtime'`: the container-image allowlist, checked
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
 - `intelligence shell`'s routes (Shell sessions (V2) in `docs/runtime-and-security.md`), each with the host key:

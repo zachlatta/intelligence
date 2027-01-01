@@ -17,12 +17,12 @@ func (f *engineFixture) containerHost(account int64, name string) {
 	f.exec(`UPDATE hosts SET runtime = 'container', stream_id = gen_random_uuid() WHERE name = $1`, name)
 }
 
+// publishImage publishes a runtime image. A newer image of a devbox is there too, which no container starts from.
 func (f *engineFixture) publishImage() {
 	f.t.Helper()
-	f.exec(`INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions,
-		gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
-		VALUES ($1, 'ghcr.io/acme/intelligence-runtime', 'ghcr.io/acme/intelligence-runtime@' || $1, 'test', 'abc', 'linux/amd64',
-			'{}'::jsonb, $2, '[]'::jsonb, now(), '{}'::jsonb, 'builder', now())`, "sha256:"+strings.Repeat("b", 64), strings.Repeat("a", 64))
+	f.exec(`INSERT INTO images (id, kind, ref, version, sha256, manifest, status, published_by, published_at)
+		VALUES ('sha256:' || $1, 'runtime', 'ghcr.io/acme/intelligence-runtime@sha256:' || $1, 'test', $1, '{}', 'published', 'builder', now()),
+			('v1', 'devbox', 'devbox/v1', 'v1', $1, '{}', 'active', 'builder', now() + interval '1 hour')`, strings.Repeat("b", 64))
 }
 
 // A container bot's turn goes to a ready container host as a bot_turn_start with its container:

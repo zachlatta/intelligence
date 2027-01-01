@@ -1583,8 +1583,8 @@ section above describes; and it trusts the gateway's interception CA. `deploy/ru
 builds it, runs the devbox secret scan on it, and captures its **provider model catalog** by
 running its own Paseo daemon with no login and no network. With `RUNTIME_PUSH=1` it pushes it to a
 private GHCR package (`ghcr.io/zachlatta/intelligence-runtime`), and `intelligence runtime-image
-publish` records it in `runtime_images` by registry digest, with its pins, the CA's sha256 and the
-catalog in the `hosts.providers` shape, so a run's models are a property of its image rather
+publish` records it in `images` (`kind = 'runtime'`, by registry digest) with its manifest: its pins, the CA's
+sha256 and the catalog in the `hosts.providers` shape, so a run's models are a property of its image rather
 than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
 from its backend, so it is recorded unavailable. A host with `HOST_RUNNER=on` runs it as a run
 container (Run containers (V2)), from the newest published image; V1 hosts and devboxes
@@ -1749,7 +1749,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   turn gets them the same way. The field goes only to a host whose client is the server's version
   (`hosts.client_version`): an older one refuses a field it does not know, so its containers have the
   image's models alone until it updates (always, with `HOST_AUTOUPDATE=off` on another version). With
-  no such models, no field and no config is written. `runtime_images.catalog` stays what the image
+  no such models, no field and no config is written. The catalog in `images.manifest` stays what the image
   itself listed when it was built; nothing refuses a run for a model missing from it.
 - **Tools and PDW.** With `HOST_RUNNER_TOOLS_DIR`, the host's tools directory is mounted read-only
   at `/opt/intelligence/tools` (its `bin/` is on the image's `PATH`): tools the image does not bake,

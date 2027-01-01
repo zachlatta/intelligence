@@ -37,7 +37,7 @@ check-ca checks that a file holds exactly one CA certificate and no key, and pri
 
 manifest writes the build's manifest: its pins, inputs, gateway CA, digest and catalog.
 
-publish records a pushed build in runtime_images (POST /api/runtime-images), with this host's
+publish records a pushed build in images (POST /api/runtime-images), with this host's
 key; the server takes it only from a host named in RUNTIME_IMAGE_PUBLISHERS.
 `
 

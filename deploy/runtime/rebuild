@@ -9,7 +9,7 @@
 #   3. ask again, and stop unless the Paseo inside the image is that version: one machine may have
 #      proven a newer one, or a rollback held this one, while the image was built;
 #   4. publish it (intelligence runtime-image publish): the server checks the manifest again and
-#      records it in runtime_images, where the newest published image is the one new run
+#      records it in images, where the newest published runtime image is the one new run
 #      containers start from.
 #
 # Run it on a permanent host named in the server's RUNTIME_IMAGE_PUBLISHERS, from a clean checkout

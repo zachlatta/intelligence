@@ -16,8 +16,8 @@ func TestMain(m *testing.M) {
 	os.Exit(dbtest.RunWithTemplate(m))
 }
 
-// TestPublishStoresTheCatalogUnderTheDigest: a published image is a runtime_images row keyed by
-// its digest, and every account's read-only role reads the models in its catalog.
+// TestPublishStoresTheCatalogUnderTheDigest: a published image is a row of images keyed by its
+// digest, and every account's read-only role reads the models in its catalog.
 func TestPublishStoresTheCatalogUnderTheDigest(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -60,16 +60,16 @@ func TestPublishStoresTheCatalogUnderTheDigest(t *testing.T) {
 	r := dbtest.Reader(t, d, "some-host")
 	var ref, version, by, ca, claude string
 	var at time.Time
-	if err := r.QueryRow(ctx, `SELECT image_ref, version, published_by, gateway_ca_sha256, published_at, versions->>'CLAUDE_VERSION'
-		FROM runtime_images WHERE digest = $1`, m.Digest).Scan(&ref, &version, &by, &ca, &at, &claude); err != nil {
+	if err := r.QueryRow(ctx, `SELECT ref, version, published_by, manifest->>'gateway_ca_sha256', published_at, manifest->'versions'->>'CLAUDE_VERSION'
+		FROM images WHERE kind = 'runtime' AND id = $1 AND 'sha256:' || sha256 = id`, m.Digest).Scan(&ref, &version, &by, &ca, &at, &claude); err != nil {
 		t.Fatal(err)
 	}
 	if ref != m.Ref() || version != m.Version || by != "builder-1" || ca != m.GatewayCA || !at.Equal(s.Now()) || claude != "2.1.332" {
 		t.Errorf("row = %s %s %s %s %s %s", ref, version, by, ca, at, claude)
 	}
 	rows, err := r.Query(ctx, `SELECT p ->> 'name', m ->> 'id', ARRAY(SELECT jsonb_array_elements_text(m -> 'thinking')), coalesce(m ->> 'defaultThinking', '')
-		FROM runtime_images, jsonb_array_elements(catalog) p, jsonb_array_elements(p -> 'models') m
-		WHERE digest = $1 ORDER BY 1`, m.Digest)
+		FROM images i, jsonb_array_elements(i.manifest -> 'catalog') p, jsonb_array_elements(p -> 'models') m
+		WHERE i.id = $1 ORDER BY 1`, m.Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestPublishStoresTheCatalogUnderTheDigest(t *testing.T) {
 	if strings.Join(lines, " ") != want {
 		t.Errorf("the catalog's models = %v, want %s", lines, want)
 	}
-	if _, err := r.Exec(ctx, `DELETE FROM runtime_images`); err == nil {
-		t.Error("the read-only role deleted runtime_images")
+	if _, err := r.Exec(ctx, `DELETE FROM images`); err == nil {
+		t.Error("the read-only role deleted an image")
 	}
 }

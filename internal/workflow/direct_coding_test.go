@@ -164,9 +164,9 @@ func newDirectHarness(t *testing.T) *directHarness {
 		t.Fatal(err)
 	}
 	digest := "sha256:" + strings.Repeat("a", 64)
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions, gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
-		VALUES ($1, 'example.com/runtime', 'example.com/runtime@'||$1, 'v1', $2, 'linux/amd64', '{}'::jsonb, $3, '[]'::jsonb, $4, '{}'::jsonb, $5, $4)
-		ON CONFLICT DO NOTHING`, digest, strings.Repeat("c", 40), strings.Repeat("b", 64), h.now, h.host); err != nil {
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO images (id, kind, ref, version, sha256, manifest, status, published_by, published_at)
+		VALUES ($1, 'runtime', 'example.com/runtime@'||$1, 'v1', substr($1, 8), '{}', 'published', $2, $3)
+		ON CONFLICT DO NOTHING`, digest, h.host, h.now); err != nil {
 		t.Fatal(err)
 	}
 	return h

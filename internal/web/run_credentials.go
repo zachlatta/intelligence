@@ -182,7 +182,7 @@ func (s gatewaySpecJSON) spec() runcreds.GatewaySpec {
 
 // mintRunCredential is POST /api/v2/runs/{id}/credentials:
 // {"container_id", "generation", "image_digest"} → a new irt_ for the container. image_digest is
-// the allowlist: the container must come from a published runtime image (runtime_images), else
+// the allowlist: the container must come from a published runtime image (images), else
 // 403 before anything is minted.
 func (a *app) mintRunCredential(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

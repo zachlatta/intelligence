@@ -156,6 +156,9 @@ largest tables is not, nor is anything the check cannot judge. Add a mark, on a 
   Everything pending then goes in as one transaction (`db.MigrateTogether`): when one migration fails, or a
   dump holds one up, none stays, and the old server goes on with its tables as they were. So several that each
   copy a table can be one release, and the next try copies what the old server wrote meanwhile.
+  The gateway and the secret broker go on beside it. So the first migration of a release takes every table that any of them
+  locks and those two programs use, all at once (`NOWAIT`) or none. Taken one by one, they let a statement of the gateway that
+  has one table and waits for another keep a later migration from its locks, for minutes.
 - `-- deploy: overlap (why)`: the check is wrong about this one, and the old server can live with it.
 
 `make preflight` refuses a new migration that breaks the rule and has no mark

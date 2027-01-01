@@ -1,14 +1,16 @@
 package db_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-// frozenTables are the tables that settings, audit and notices took the place of. They are there, as a copy to look
-// back at, until the next release drops them.
+// frozenTables are the tables that settings, audit, notices and images took the place of. They are there, as a copy to
+// look back at, until a later release drops them. Those from images on are called old_<name>, and nothing may use the name
+// that they had either.
 var frozenTables = []string{
 	// settings
 	"bot_comms_settings", "devbox_allowed_work", "devbox_quote_defaults", "devbox_spend_limit_server", "devbox_spend_limits",
@@ -19,6 +21,8 @@ var frozenTables = []string{
 	// notices
 	"notification_events", "bot_alert_deliveries", "devbox_budget_alerts", "ended_run_digests", "gateway_health_alerts", "host_silence_alerts",
 	"model_quota_alerts", "signoff_digests", "whats_new", "whats_new_seen", "workflow_run_dependency_alerts", "workflow_run_failure_alerts",
+	// images
+	"old_devbox_images", "old_runtime_images",
 }
 
 // Nothing in the database reads, writes or points at a frozen table, and no comment sends anyone to one. Left out: what is a
@@ -29,6 +33,12 @@ func TestNothingUsesAFrozenTable(t *testing.T) {
 	var n int
 	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($1)`, frozenTables).Scan(&n); err != nil || n != len(frozenTables) {
 		t.Fatalf("%d of the %d frozen tables are there (%v)", n, len(frozenTables), err)
+	}
+	names := slices.Clone(frozenTables)
+	for _, name := range frozenTables {
+		if was, ok := strings.CutPrefix(name, "old_"); ok {
+			names = append(names, was)
+		}
 	}
 	var used string
 	if err := d.Owner.QueryRow(ctx, `WITH frozen AS (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname = ANY($2))
@@ -41,7 +51,7 @@ func TestNothingUsesAFrozenTable(t *testing.T) {
 			UNION ALL SELECT 'policy ' || policyname || ' on ' || tablename FROM pg_policies WHERE concat(qual, with_check) ~ $1 AND NOT tablename = ANY($2)
 			UNION ALL SELECT 'comment on ' || coalesce(objoid::regclass::text, '') || ': ' || description FROM pg_description
 				WHERE classoid = 'pg_class'::regclass AND description ~ $1 AND objoid NOT IN (SELECT oid FROM frozen)
-		) used`, `\m(`+strings.Join(frozenTables, "|")+`)\M`, frozenTables).Scan(&used); err != nil || used != "" {
+		) used`, `\m(`+strings.Join(names, "|")+`)\M`, frozenTables).Scan(&used); err != nil || used != "" {
 		t.Errorf("still used by %s (%v)", used, err)
 	}
 }

@@ -147,7 +147,7 @@ func TestDevboxImageRoutes(t *testing.T) {
 		t.Fatalf("activation = %+v (%v)", act, err)
 	}
 	var state, by string
-	if err := f.d.Owner.QueryRow(t.Context(), `SELECT state, published_by FROM devbox_images WHERE version = $1`, version).Scan(&state, &by); err != nil {
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT status, published_by FROM images WHERE id = $1`, version).Scan(&state, &by); err != nil {
 		t.Fatal(err)
 	}
 	if state != "active" || by != "builder-host" {
@@ -185,8 +185,8 @@ func TestDevboxImageActivationAnswersBeforeDeleting(t *testing.T) {
 	f.rec.Images = &devbox.Images{DB: f.d.Owner, Keep: 1, Publishers: []string{"builder-host"},
 		Store: devbox.ObjectStore{Endpoint: s3.URL, Region: "fsn1", Bucket: "devboxes", AccessKeyID: "id", SecretAccessKey: "secret", HTTP: s3.Client()}}
 	for i, v := range []string{old, "ubuntu-26.04-20240103-bbbbbbbbbbbb", active} {
-		f.exec(t, `INSERT INTO devbox_images (version, object_key, sha256, compressed_bytes, manifest, state, created_at, retired_at)
-			VALUES ($1, 'devbox/devbox-' || $1 || '.tar.zst', $2, 5, '{}', CASE WHEN $1 = $4 THEN 'uploading' ELSE 'retired' END, now(), now() - interval '10 days' + $3 * interval '1 day')`, v, sha, i, active)
+		f.exec(t, `INSERT INTO images (id, kind, version, ref, sha256, bytes, manifest, status, published_at, retired_at)
+			VALUES ($1, 'devbox', $1, 'devbox/devbox-' || $1 || '.tar.zst', $2, 5, '{}', CASE WHEN $1 = $4 THEN 'uploading' ELSE 'retired' END, now(), now() - interval '10 days' + $3 * interval '1 day')`, v, sha, i, active)
 	}
 	ctx, gone := context.WithCancel(t.Context())
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/devbox-images/"+active+"/activate", strings.NewReader("{}"))
@@ -210,7 +210,7 @@ func TestDevboxImageActivationAnswersBeforeDeleting(t *testing.T) {
 	release()
 	eventually(t, "the old image to be pruned", func() bool {
 		var state string
-		if err := f.d.Owner.QueryRow(t.Context(), `SELECT state FROM devbox_images WHERE version = $1`, old).Scan(&state); err != nil {
+		if err := f.d.Owner.QueryRow(t.Context(), `SELECT status FROM images WHERE id = $1`, old).Scan(&state); err != nil {
 			t.Fatal(err)
 		}
 		return state == "pruned"
@@ -275,7 +275,7 @@ func TestDevboxImageChangesAreAudited(t *testing.T) {
 	row := func(version, wantRow string) {
 		t.Helper()
 		var got string
-		if err := f.d.Owner.QueryRow(t.Context(), `SELECT concat_ws(' ', state, published_by, activated_by) FROM devbox_images WHERE version = $1`, version).Scan(&got); err != nil || got != wantRow {
+		if err := f.d.Owner.QueryRow(t.Context(), `SELECT concat_ws(' ', status, published_by, activated_by) FROM images WHERE id = $1`, version).Scan(&got); err != nil || got != wantRow {
 			t.Fatalf("%s is %q (%v), want %q", version, got, err, wantRow)
 		}
 	}
@@ -321,7 +321,7 @@ func TestDevboxImageChangesAreAudited(t *testing.T) {
 	shas[v3] = strings.Repeat("c3", 32)
 	failAudits(t, f.d)
 	post("builder-a", "", manifest(v3), http.StatusInternalServerError)
-	if n := countRows(t, f.d, `SELECT count(*) FROM devbox_images WHERE version = $1`, v3); n != 0 {
+	if n := countRows(t, f.d, `SELECT count(*) FROM images WHERE id = $1`, v3); n != 0 {
 		t.Error("an image was registered with no record")
 	}
 	post("builder-b", "/"+v2+"/activate", `{}`, http.StatusInternalServerError)

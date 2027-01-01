@@ -173,7 +173,7 @@ now; `journalctl --user -u devbox-image-rebuild` has its log.
 
 ## The image catalog
 
-`devbox_images` (readable with `/api/sql`) holds every published build and which one is active;
+`images` (readable with `/api/sql`; those of `kind = 'devbox'`) holds every published build and which one is active (`status`);
 new boxes install the active image, and `DEVBOXES_IMAGE_KEY`/`DEVBOXES_IMAGE_SHA256` only while none
 is. Publishing never moves the pointer before the upload checks out:
 

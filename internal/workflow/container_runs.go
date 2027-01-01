@@ -459,7 +459,7 @@ func (e *Engine) createContainer(ctx context.Context, tx pgx.Tx, r run, cpus flo
 
 func (e *Engine) createContainerAfter(ctx context.Context, tx pgx.Tx, r run, cpus float64, mem int64, afterCommand *string) error {
 	var image string
-	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
+	err := tx.QueryRow(ctx, `SELECT ref FROM images WHERE kind = 'runtime' ORDER BY published_at DESC, id LIMIT 1`).Scan(&image)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errors.New("no runtime image is published yet (intelligence runtime-image publish)")
 	}

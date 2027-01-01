@@ -649,7 +649,7 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 	if err != nil {
 		return nil, nil, err
 	}
-	// The image catalog (devbox_images): the image builder publishes through it with presigned
+	// The image catalog (images): the image builder publishes through it with presigned
 	// URLs, and new boxes install its active image (the env image while none is active).
 	images := &devbox.Images{
 		Store:      prov.Image.Store,

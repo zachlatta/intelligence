@@ -142,14 +142,15 @@ func (f *FakeGitCreds) GitHubCredential(_ context.Context, req secretbroker.GitH
 // TestImageDigest is the runtime image digest tests publish so a host may mint a run credential.
 var TestImageDigest = "sha256:" + strings.Repeat("1", 64)
 
-// PublishTestImage records a runtime image by digest; a second call for the same digest is a no-op.
+// PublishTestImage records a runtime image by digest; a second call for the same digest is a no-op. A newer
+// image of a devbox is there too, which no container starts from.
 func PublishTestImage(t *testing.T, d dbtest.DB, digest string) string {
 	t.Helper()
 	ref := "ghcr.io/acme/intelligence-runtime@" + digest
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions,
-		gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
-		VALUES ($1, 'ghcr.io/acme/intelligence-runtime', $2, 'test', 'abc', 'linux/amd64', '{}'::jsonb, $3, '[]'::jsonb, now(), '{}'::jsonb, 'builder', now())
-		ON CONFLICT (digest) DO NOTHING`, digest, ref, strings.Repeat("a", 64)); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO images (id, kind, ref, version, sha256, manifest, status, published_by, published_at)
+		VALUES ($1, 'runtime', $2, 'test', substr($1, 8), '{}', 'published', 'builder', now()),
+			('v1', 'devbox', 'devbox/v1', 'v1', substr($1, 8), '{}', 'active', 'builder', now() + interval '1 hour')
+		ON CONFLICT DO NOTHING`, digest, ref); err != nil {
 		t.Fatal(err)
 	}
 	return ref

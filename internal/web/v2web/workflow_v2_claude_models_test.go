@@ -35,7 +35,7 @@ func (g *v2Rig) paseoConfig(run string) string {
 }
 
 // A V2 run's container offers the Claude models the account's permanent hosts do, so an
-// orchestrator on one the runtime image's own catalog (runtime_images.catalog) lacks starts: nothing
+// orchestrator on one the runtime image's own catalog (images.manifest) lacks starts: nothing
 // refuses it for the image's catalog, and the container's Paseo finds it in its config.
 func TestV2ContainerGetsThePermanentHostsClaudeModels(t *testing.T) {
 	t.Parallel()
@@ -52,7 +52,7 @@ func TestV2ContainerGetsThePermanentHostsClaudeModels(t *testing.T) {
 	def.Orchestrator.Model = "claude-opus-5-6"
 	run := g.start(g.workflow("Newer model", def), "Add a feature")
 	var listed int
-	if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM runtime_images WHERE catalog::text LIKE '%claude-opus-5-6%'`).Scan(&listed); err != nil || listed != 0 {
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM images WHERE kind = 'runtime' AND (manifest -> 'catalog')::text LIKE '%claude-opus-5-6%'`).Scan(&listed); err != nil || listed != 0 {
 		t.Fatalf("the image lists the model (%d, %v): this test needs one it lacks", listed, err)
 	}
 	g.pass()

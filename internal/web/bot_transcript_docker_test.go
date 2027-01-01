@@ -54,7 +54,7 @@ func TestBotTranscriptOnDocker(t *testing.T) {
 	g.w.BotsDir = t.TempDir()
 	_, digest, _ := strings.Cut(image, "@")
 	publishTestImage(t, g.d, digest)
-	needsExec(t, g.d, "UPDATE runtime_images SET image=split_part($1,'@',1),image_ref=$1 WHERE digest=$2", image, digest)
+	needsExec(t, g.d, "UPDATE images SET ref=$1 WHERE id=$2", image, digest)
 	g.transcriptBot()
 	var first string
 	for _, fruit := range []string{"pear", "plum"} {
