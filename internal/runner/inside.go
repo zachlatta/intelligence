@@ -1510,6 +1510,12 @@ func mainWith(ctx context.Context, args []string, getenv func(string) string, en
 		}
 	}
 	switch {
+	case len(args) == 1 && args[0] == "box":
+		if err := runPersonal(ctx, &c); err != nil {
+			c.report(Status{Phase: PhaseFailed, Error: "personal box startup failed"})
+			return 1
+		}
+		return 0
 	case len(args) == 0:
 		if err := keepMemoryPrivate(); err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner: "+err.Error())

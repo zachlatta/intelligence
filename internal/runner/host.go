@@ -237,6 +237,7 @@ type RemoveResult struct {
 
 // state is a run's host-side record, in <run dir>/run.json (0600, never mounted).
 type state struct {
+	personal       string    // server-issued personal epoch, never a workflow ID
 	RunID          string    `json:"run_id"`
 	Container      string    `json:"container"`
 	Generation     int       `json:"generation"`
@@ -281,6 +282,9 @@ type state struct {
 
 // owner is the server path of the run (or bot turn, or shell) the container belongs to.
 func (s state) owner() string {
+	if s.personal != "" {
+		return "/api/v2/shells/" + s.personal
+	}
 	if s.Shell {
 		return "/api/v2/shells/" + s.RunID
 	}
@@ -293,15 +297,16 @@ func (s state) owner() string {
 // run is a live run on this host. mu serializes what changes it (checkpoints, renewals,
 // teardown); its agent socket reads only root, which never waits on them.
 type run struct {
-	mu     sync.Mutex
-	root   atomic.Pointer[string] // st.Root, as last set
-	st     state
-	spare  standbyKey // Docker settings for a session turn's next container
-	dir    string
-	sock   *agentSock
-	paseo  *paseo.Client
-	cancel context.CancelFunc // the renewal loop
-	done   chan struct{}
+	personalGateway atomic.Pointer[GatewayToken]
+	mu              sync.Mutex
+	root            atomic.Pointer[string] // st.Root, as last set
+	st              state
+	spare           standbyKey // Docker settings for a session turn's next container
+	dir             string
+	sock            *agentSock
+	paseo           *paseo.Client
+	cancel          context.CancelFunc // the renewal loop
+	done            chan struct{}
 	// removed is set by the run's removal: a start still waiting for this container stops, and
 	// leaves the removal's outcome as it is.
 	removed atomic.Bool
@@ -1212,6 +1217,11 @@ func (m *Manager) renewGateway(ctx context.Context, r *run) error {
 	g, err := derive()
 	if err != nil {
 		return err
+	}
+	if r.st.personal != "" {
+		r.personalGateway.Store(&g)
+		r.st.GatewayExpires = g.ExpiresAt
+		return nil
 	}
 	b, err := json.Marshal(g)
 	if err != nil {

@@ -1,0 +1,352 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/boxwire"
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
+	"github.com/zachlatta/intelligence/internal/paseo"
+)
+
+// PersonalHost uses the Manager's identity locks, network, image, credential
+// renewals and container builder. Workflow recovery never scans its mounts.
+type PersonalHost struct {
+	m    *Manager
+	mu   sync.Mutex
+	live map[string]*personalInstance
+}
+type personalInstance struct {
+	r     *run
+	relay *http.Server
+}
+
+func (m *Manager) PersonalBoxes() *PersonalHost {
+	return &PersonalHost{m: m, live: make(map[string]*personalInstance)}
+}
+
+func (h *PersonalHost) instance(id string) *personalInstance {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.live[id]
+}
+
+func (h *PersonalHost) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, p := range h.live {
+		_ = p.relay.Close()
+		delete(h.live, id)
+	}
+}
+
+func (h *PersonalHost) root(id string) string {
+	return filepath.Join(h.m.cfg.StateDir, "boxes", id)
+}
+
+// Start is also recovery after a host update. The current epoch must mint
+// successfully before touching any guest state. Never recreate a lost disk.
+func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
+	if !runIDRE.MatchString(a.ID) || !runIDRE.MatchString(a.Session) || a.Generation < 1 || !imageRE.MatchString(a.Image) {
+		return ErrNoRun
+	}
+	m := h.m
+	defer m.lockRun(a.ID)()
+	if live := h.instance(a.ID); live != nil {
+		if live.r.st.Generation != a.Generation || live.r.st.personal != a.Session {
+			return ErrNoRun
+		}
+		return nil
+	}
+	name, err := ContainerName(a.ID, a.Generation)
+	if err != nil {
+		return err
+	}
+	eng, ok := m.cfg.Engine.(ShellEngine)
+	if !ok {
+		return ErrNoRun
+	}
+	running, err := eng.Running(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !running {
+		if a.Phase != "starting" {
+			return ErrNoRun
+		}
+		if err = eng.EnsureImage(ctx, a.Image); err != nil {
+			return err
+		}
+	}
+	root := h.root(a.ID)
+	dir := filepath.Join(root, fmt.Sprint(a.Generation))
+	r := &run{dir: dir, st: state{Shell: true, personal: a.Session, RunID: a.ID, Generation: a.Generation, Container: name, Image: a.Image, Providers: a.Providers,
+		Routes: []string{"git", "pdw", "secrets"}, Branch: "main", Base: a.Branch}}
+	if a.Repo != "" {
+		r.st.Repo = "https://" + a.Repo
+	}
+	cred, err := m.api.mintRoot(ctx, r.st.owner(), name, a.Generation, a.Image)
+	if err != nil {
+		return err
+	}
+	r.setRoot(cred)
+	if err = m.renewGateway(ctx, r); err != nil {
+		return err
+	}
+	work := filepath.Join(root, "work")
+	if !running && a.Generation == 1 {
+		if err = os.MkdirAll(work, 0700); err != nil {
+			return err
+		}
+	}
+	if st, err := os.Stat(work); err != nil || !st.IsDir() {
+		return errors.New("box storage missing")
+	}
+	ioDir := filepath.Join(dir, "io")
+	if err = os.MkdirAll(ioDir, 0700); err != nil {
+		return err
+	}
+	target, err := url.Parse(m.cfg.GatewayURL)
+	if err != nil || target.Host == "" {
+		return errors.New("missing gateway")
+	}
+	sock := filepath.Join(ioDir, "relay.sock")
+	_ = os.Remove(sock)
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		return err
+	}
+	relay := &gatewayrelay.Relay{Gateway: target, Proxy: m.cfg.GatewayProxy, Token: func(context.Context) (string, error) {
+		g := r.personalGateway.Load()
+		if g == nil || !m.now().Before(g.ExpiresAt) {
+			return "", errNoGatewayToken
+		}
+		return g.Token, nil
+	}, Logf: func(string, ...any) {}}
+	server := &http.Server{Handler: relay, ReadHeaderTimeout: 15 * time.Second}
+	go func() { _ = server.Serve(l) }()
+	success := false
+	defer func() {
+		if !success {
+			_ = server.Close()
+		}
+	}()
+	if !running {
+		env := m.runnerEnv(r.st)
+		env[EnvPDW] = "on"
+		cs, err := m.containerSpec(r, env, 365*24*time.Hour, 2, 4096, 0)
+		if err != nil {
+			return err
+		}
+		cs.Mounts[0].Source = work
+		cs.Cmd = []string{"runner", "box"}
+		if _, err = m.cfg.Network.Create(ctx, a.ID, m.cfg.Policy); err != nil {
+			return err
+		}
+		if err = eng.Run(ctx, cs); err != nil {
+			return err
+		}
+	}
+	h.mu.Lock()
+	h.live[a.ID] = &personalInstance{r, server}
+	h.mu.Unlock()
+	success = true
+	return nil
+}
+
+func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, error) {
+	if !runIDRE.MatchString(a.ID) || a.Generation < 1 {
+		return "", ErrNoRun
+	}
+	m := h.m
+	defer m.lockRun(a.ID)()
+	name, err := ContainerName(a.ID, a.Generation)
+	if err != nil {
+		return "", err
+	}
+	if p := h.instance(a.ID); p != nil {
+		if p.r.st.Generation != a.Generation {
+			return "", ErrNoRun
+		}
+		_ = p.relay.Close()
+		h.mu.Lock()
+		delete(h.live, a.ID)
+		h.mu.Unlock()
+	}
+	eng, ok := m.cfg.Engine.(ContainerRemover)
+	if !ok {
+		return "", ErrNoRun
+	}
+	if err = m.cfg.Engine.Stop(ctx, name, m.cfg.StopGrace); err != nil {
+		return "", err
+	}
+	if err = eng.RemoveContainer(ctx, name); err != nil {
+		return "", err
+	}
+	if err = m.cfg.Network.Remove(ctx, a.ID); err != nil {
+		return "", err
+	}
+	return boxManifest(filepath.Join(h.root(a.ID), "work"))
+}
+
+func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
+	if !runIDRE.MatchString(a.ID) || a.Generation < 1 || a.Manifest == "" {
+		return "", ErrNoRun
+	}
+	defer h.m.lockRun(a.ID)()
+	if h.instance(a.ID) != nil {
+		return "", ErrNoRun
+	}
+	root := h.root(a.ID)
+	hash, err := boxManifest(filepath.Join(root, "work"))
+	if err != nil {
+		return "", err
+	}
+	if hash != a.Manifest {
+		return hash, nil
+	}
+	return hash, os.RemoveAll(root)
+}
+
+func (p *personalInstance) busy(ctx context.Context) bool {
+	dir := filepath.Join(p.r.dir, "io")
+	busy, err := readGuest(dir, "activity", 16)
+	if err != nil || string(busy) != "idle" {
+		return true
+	}
+	f, err := openGuest(dir, "activity")
+	if err != nil {
+		return true
+	}
+	st, err := f.Stat()
+	_ = f.Close()
+	if err != nil || time.Since(st.ModTime()) > 10*time.Second {
+		return true
+	}
+	c, err := dialBoxPaseo(ctx, dir)
+	if err != nil {
+		return true
+	}
+	defer c.Close()
+	agents, err := c.Agents(ctx)
+	if err != nil {
+		return true
+	}
+	for _, a := range agents {
+		if a.Status == "running" || a.WaitCount() > 0 || len(a.PendingPermissions) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func dialBoxPaseo(ctx context.Context, dir string) (*paseo.Client, error) {
+	b, err := readGuest(dir, PaseoCredName, 4096)
+	if err != nil {
+		return nil, err
+	}
+	path, closeFile, err := guestSocket(filepath.Join(dir, PaseoSockName))
+	if err != nil {
+		return nil, err
+	}
+	defer closeFile()
+	return paseo.Dial(ctx, paseo.Target{URL: PaseoSockURL, Socket: path, ClientID: "intelligence-box", Token: strings.TrimSpace(string(b))})
+}
+
+// Watch announces runner capability only from a configured, connected
+// host. The server returns desired state, so a lost response is retried.
+func (h *PersonalHost) Watch(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	var pending sync.Map
+	for {
+		var jobs []boxwire.Assignment
+		if err := h.m.api.post(ctx, "/api/boxes/sync", "", struct{}{}, &jobs); err == nil {
+			for _, job := range jobs {
+				if _, busy := pending.LoadOrStore(job.ID, true); busy {
+					continue
+				}
+				wg.Go(func() {
+					defer pending.Delete(job.ID)
+					h.reconcile(ctx, job)
+				})
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
+	result := boxwire.Report{ID: a.ID, Generation: a.Generation}
+	var err error
+	switch a.Phase {
+	case "removing":
+		result.Manifest, err = h.remove(a)
+		if err != nil {
+			return
+		}
+		result.Phase = "deleted"
+		if result.Manifest != a.Manifest {
+			result.Phase = "stopped"
+		}
+	case "stopping":
+		result.Manifest, err = h.Stop(ctx, a)
+		if err != nil {
+			return
+		}
+		result.Phase = "stopped"
+	case "starting", "running":
+		result.Phase = "failed"
+		if err = h.Start(ctx, a); err != nil {
+			if serverAway(err) {
+				return
+			}
+			break
+		}
+		p := h.instance(a.ID)
+		if p == nil {
+			return
+		}
+		r := p.r
+		if a.Phase == "starting" {
+			st, err := ReadStatus(filepath.Join(r.dir, "io"))
+			if err != nil || st.Phase != PhaseReady {
+				if st.Phase != PhaseFailed && time.Since(a.Placed) < h.m.cfg.ReadyTimeout {
+					return
+				}
+				break
+			}
+		}
+		if ok, err := h.m.cfg.Engine.Running(ctx, r.st.Container); err != nil || !ok {
+			break
+		}
+		if err = h.m.renew(ctx, r); err != nil {
+			if serverAway(err) {
+				return
+			}
+			break
+		}
+		probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+		result.Active = p.busy(probe)
+		cancel()
+		result.Phase = "running"
+	default:
+		return
+	}
+	_ = h.m.api.post(ctx, "/api/boxes/report", "", result, nil)
+}
