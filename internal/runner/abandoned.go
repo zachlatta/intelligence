@@ -334,8 +334,8 @@ func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, contai
 	dstWork := filepath.Join(dstRoot, recoveredWorkSubdir)
 
 	workDir := filepath.Join(runDir, "work")
-	if err := dropAttachments(workDir); err != nil {
-		return recoveryInfo{}, err
+	if err := dropAttachments(workDir); err != nil { // the work matters more: it is kept with what is left of them
+		m.cfg.Logf("runner: run %s: removing its attachments: %v", runID, err)
 	}
 	entries, err := os.ReadDir(workDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

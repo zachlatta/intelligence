@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/paseo"
@@ -1757,10 +1759,32 @@ func dropAttachments(work string) error {
 	for _, e := range entries {
 		scratch := filepath.Join(e.Name(), filepath.Dir(attachment.Dir))
 		if st, err := root.Lstat(scratch); e.IsDir() && err == nil && st.IsDir() {
-			errs = append(errs, root.RemoveAll(filepath.Join(e.Name(), attachment.Dir)))
+			_ = root.Chmod(scratch, st.Mode().Perm()|0o700) // one that refuses its owner; what this cannot do fails below
+			errs = append(errs, removeTreeIn(root, filepath.Join(e.Name(), attachment.Dir)))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeTreeIn is removeTree for p in root, where a container that still runs can change a directory for a link
+// meanwhile: nothing outside root is removed.
+func removeTreeIn(root *os.Root, p string) error {
+	fi, err := root.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return root.Remove(p)
+	}
+	parent, err := root.OpenFile(filepath.Dir(p), os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	return removeDirIn(int(parent.Fd()), filepath.Join(root.Name(), p))
 }
 
 // keepOnlyCheckout removes all of the run directory dir but its work directory, and from that the

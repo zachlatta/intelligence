@@ -65,6 +65,11 @@ func removeRunDir(dir string) error {
 		return fmt.Errorf("opening the run directory's parent: %w", err)
 	}
 	defer func() { _ = unix.Close(parent) }()
+	return removeDirIn(parent, dir)
+}
+
+// removeDirIn is removeRunDir for dir in parent, its open parent directory.
+func removeDirIn(parent int, dir string) error {
 	pid, _, err := identify(parent)
 	if err != nil {
 		return err
