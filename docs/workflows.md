@@ -3384,11 +3384,11 @@ The routes are `POST /api/workflow-runs/{id}/moves` (`{"move":"landed","by"}` or
 
 #### Fixed actions
 
-One retry of a failed CI job, one start of a GitHub workflow, or one reviewed edit of a shared skill, needs no agent. A bot asks for it
-with its agent session, and it is a run of a workflow that session may launch, on that workflow's host,
-whose one step is fixed (`internal/workflow/fixed_action.go`, `internal/hostclient/fixed_action.go`, `fixed_start.go`). No
-project finder, orchestrator, builder, reviewer or worktree starts, and the run takes no place in its
-host's queue.
+One retry of a failed CI job needs no agent. A bot asks for it with its agent session, and it is a run of a
+workflow that session may launch, on that workflow's host, whose one step is fixed
+(`internal/workflow/fixed_action.go`, `internal/hostclient/fixed_action.go`). No project finder, orchestrator,
+builder, reviewer or worktree starts, and the run takes no place in its host's queue. It is the one
+fixed action there is: a request of another kind is refused (400), and is told to use a Factory Task.
 
 ```sh
 intelligence bot runs action --workflow <id> --input @request.json
@@ -3401,62 +3401,33 @@ intelligence bot runs action --workflow <id> --input @request.json
  "ci": {"repo": "acme/app", "commit": "<40 hex>", "run": 900, "attempt": 1, "job": 2}}
 ```
 
-```json
-{"kind": "workflow_start", "reason": "The branch is ready for its slow tests.",
- "start": {"repo": "acme/app", "workflow": "test.yml", "branch": "topic", "commit": "<40 hex>", "inputs": {"suite": "slow"}}}
-```
-
-```json
-{"kind": "skill_edit", "reason": "Carried results are no runs.",
- "skill": {"name": "example-skill", "version": 5,
-           "edits": [{"oldText": "Count every job.", "newText": "Count only jobs that ran."}]}}
-```
-
 The command answers with the run at once. The run's end wakes the bot with what came of it ([Runs wake their bot](bots.md)), so it ends its turn, and neither polls nor does the thing itself meanwhile.
 
 - **In what order.** The run, its record (`workflow_fixed_actions`), its claim (Parallel runs on one
   deliverable) and the use of the session are written in one transaction, which also queues the host's
-  command `fixed_action`. The host reads the provider with the login it already has (`gh`, `pdw`): no
+  command `fixed_action`. The host reads GitHub with the login it already has (`gh`): no
   credential passes through the server. If all is as the request says, it asks the server to act
   (`POST /api/fixed-actions/{run}/grant`), which says yes once for a run, ever, and only then sends one thing.
 - **Who may.** Checked when the bot asks, and again as the host is about to act, against the session the bot
-  has then: the bot is active, its session launches this workflow, and it reaches the target. For a retry the
-  repository is one that the workflow works in, its host reports, and the session's launch repositories allow.
-  For an edit the bot maintains that skill (`skill_maintainers`): being allowed to launch gives nothing
-  over a skill. `intelligence bot maintains <bot> <skill> on|off` says who does (`POST /api/bots/{id}/maintains`):
-  the owner signed in, or an agent approval token that may edit bots, never a bot's own session. A refusal
-  names the bots that do, so that the edit can go to them. For a start the repository is checked as for a retry, and the
-  bot is listed for that workflow file and every input it names (`startable_workflows`). The same people say so:
-  `intelligence bot starts <bot> <owner/repo> <workflow file> on|off [--inputs <name>,...]` (`POST /api/bots/{id}/starts`). Said
-  again, the inputs are replaced. With none listed the request may give none.
+  has then: the bot is active, its session launches this workflow, and the repository is one that the workflow
+  works in, its host reports, and the session's launch repositories allow.
 - **A CI retry** is refused unless the run is of that commit, its latest attempt is the one named and has
   finished, and that job failed in it (or timed out). A job has one retry in all: one that failed in an earlier
   attempt and was run again since is refused, whoever ran it again. GitHub also runs again whatever depends on the
   job; the outcome names those jobs. Its next attempt lists every job under a new id, so a job counts as run
   again only when its times are new, and the rest as carried over. The run succeeds only if the whole attempt did.
-- **A workflow start** (`workflow_dispatch`) is refused unless the workflow is active and the branch is at the commit named. GitHub
-  starts a branch, not a commit, so when the branch moves in the moment between, the run fails and says at which commit the
-  workflow runs. The host follows the GitHub run that the answer names. When the answer was lost, that is the one run started by hand on that branch and
-  commit since the grant; of two, nobody can tell which, and the outcome is `unknown`. The run succeeds only if the
-  workflow did. The same workflow, branch, commit and inputs are the same request, so a job that failed in it is a `ci_retry`.
-- **A skill edit** replaces exact text, there exactly once, in the body or the description of the version
-  named. It is refused for another version, a router, or edits that replace more than half of the body. Files,
-  tags, new skills and deletions need an ordinary run. PDW checks the version again as it saves. The host then
-  reads the new version back: its history must name this run, and it must differ from the base by exactly the
-  edit. An edit that changes nothing sends nothing (`unchanged`), and the run succeeds.
 - **Once.** The same request, from any bot and after any restart, answers with the run it has
   (`workflow_fixed_actions_once`), unless that run ended with nothing sent.
 - **When an answer is lost.** Once a run was let act, only reads follow, whatever happened: the host restarted, the
-  command came twice or expired, or the provider's answer never came. The host looks for the attempt that began
-  after the grant, the version whose history names the run, or the new build. If nothing shows what came of it the outcome is
-  `unknown`, the run fails and nothing is sent again. A retry or a start is followed for 6 hours, an edit for 15 minutes,
-  a build for 1 hour and then its watch.
+  command came twice or expired, or GitHub's answer never came. The host looks for the attempt that began
+  after the grant. If nothing shows what came of it the outcome is `unknown`, the run fails and nothing is sent
+  again. A retry is followed for 6 hours.
 - **Off.** `WORKFLOW_FIXED_ACTIONS=off` ([Configuration](configuration-and-deploy.md#configuration)) starts none and lets none act that has not yet. What
   was sent is followed to its end, every record stays, and ordinary launches go on.
 - **Its run** takes no moves, input, follow-ups or retries (409), and saving its workflow does not start it
   again. Canceling it before the grant ends it with nothing sent, and frees its claim and the request. After the grant a
-  cancel is refused (409), as it could not take back what was sent: the run keeps its claim, ends by itself within the
-  times above and wakes its bot with the outcome.
+  cancel is refused (409), as it could not take back what was sent: the run keeps its claim, ends by itself within
+  that time and wakes its bot with the outcome.
 - **On a burst devbox** that is torn down, it is not moved to another host, as it has no agent or work to move. Nothing is
   sent if it had not been let act, and the outcome is `unknown` if it had and no look shows what came of it.
 - **Secrets.** A request that holds what looks like one is refused, and what a provider printed is cleaned on the host
@@ -3473,44 +3444,6 @@ WHERE a.requested_at > now() - interval '7 days' ORDER BY a.requested_at DESC;
 ```
 
 A bot whose turn runs in a container cannot ask for one yet: its agent socket does not serve the route.
-
-##### Production rebuilds
-
-The third kind builds a failed deployment once more (`internal/workflow/fixed_production.go`,
-`internal/hostclient/fixed_production.go`). The shortcut does the work; it does not give the word. A rebuild needs a
-clearance on record, and there is no way round one.
-
-```json
-{"kind": "production_retry", "reason": "One unrelated test failed.",
- "production": {"app": "example-app", "release": "<approved release>", "commit": "<40 hex>", "deployment": "<failed deployment id>"}}
-```
-
-- **The app** has a row in `production_apps`: its id at the provider (Coolify), repository, branch, health page,
-  deploy claim, watch, and the one bot that clears its rebuilds. `intelligence bot clears <bot> --input @app.json`
-  sets it (`POST /api/bots/{id}/clears`), as the owner or with an agent token that may edit bots.
-- **The clearance.** That bot, in a turn of its own, clears one release, commit and failed deployment for the bot
-  that owns the release: `intelligence bot runs clear --input @clearance.json`
-  (`POST /api/bot-turns/{id}/production-clearances`), a row of `production_clearances`. It lasts 2 hours, can be
-  taken back until it is used, and is never for the clearing bot itself. The request must match it in every field.
-- **The claim.** The run takes the app's deploy claim, and holds it until the watch is over: once the build was let go,
-  nobody cancels the run. When a live run of the
-  release owner holds it already, both do. Anybody else's refuses the request.
-- **The last look.** Just before it asks to act the host checks that the commit is the branch's newest and its CI passed,
-  that production is healthy on another version, that the app's newest deployment is the failed one and the commit's only
-  build ever, and that no deployment of any app is queued or running. The server then checks the clearance and authority
-  again, the claim, that no release of the repository is on its way and that no dev box is being set up.
-  A host or container train blocks the rebuild as soon as it enters `releasing` in `repo_merge_trains`,
-  even during checks before it has a push lease. A stopped or finished train leaves the rebuild free to proceed.
-  A failed check or unreadable result ends the run with nothing sent and the clearance unused.
-- **One retry.** The grant uses the clearance up. A commit is never cleared or built again after that,
-  whatever came of it, and a build that was started some other way counts too, as the provider's count shows it.
-- **Afterwards** the host follows the build, then checks that the health page names exactly that commit, then watches it
-  for the app's `watch_minutes` (`live_at` is when that began). A build that failed, a watch that failed (3 bad looks in a
-  row, another version included) and an outcome nobody can tell, such as a watch with a gap of over 20 minutes, are told
-  apart in `outcome`, `summary` and `receipt`. Each goes back to the release owner. Nothing is pushed, rolled back, forced or
-  built again.
-- **The host** needs `HOST_PRODUCTION_TOOLS` ([Configuration](configuration-and-deploy.md#configuration)): the directory of the owner's own `coolify-sql` and
-  `coolify-tinker`, which hold the way to the provider. A host without it refuses.
 
 #### Approved changes and holds
 

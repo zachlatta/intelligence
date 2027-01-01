@@ -18,7 +18,7 @@ type Kind string
 const (
 	None       Kind = ""
 	CIRetry    Kind = "ci_retry"
-	Workflow   Kind = "workflow_start"
+	Workflow   Kind = "workflow"
 	GitHub     Kind = "github"
 	Service    Kind = "service"
 	Container  Kind = "container"
@@ -43,7 +43,7 @@ func (k Kind) Refusal() string {
 	case CIRetry:
 		return "a bot turn never reruns a GitHub job by hand: use the fixed action ci_retry instead (intelligence bot runs action)"
 	case Workflow:
-		return "a bot turn never starts a GitHub workflow by hand: use the fixed action workflow_start instead (intelligence bot runs action)"
+		return "a bot turn never starts a GitHub workflow by hand: use a Factory Task instead" + urgent
 	case GitHub:
 		return "a bot turn never changes GitHub by hand: use a Factory Task instead" + urgent
 	case Service:

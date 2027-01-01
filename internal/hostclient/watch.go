@@ -24,7 +24,7 @@ type Watcher struct {
 	Train *TrainEndpoint
 	// QueuePlanner plans merge queues' trains (queueplan.go); nil: this host plans none.
 	QueuePlanner *QueuePlanner
-	// FixedActions makes a workflow run's one retry or skill edit (fixed_action.go); nil: this host makes none.
+	// FixedActions makes a workflow run's one retry of a CI job (fixed_action.go); nil: this host makes none.
 	FixedActions *FixedActions
 	// BotGuard is the intelligence binary that a bot turn's agent asks before each shell command (bot_guard.go); "": none.
 	BotGuard    string

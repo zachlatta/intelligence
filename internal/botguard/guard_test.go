@@ -145,6 +145,15 @@ func short(s string) string {
 
 func quoted(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
+// A refusal names something that the turn can use: a rerun alone has a fixed action.
+func TestOnlyARerunIsSentToAFixedAction(t *testing.T) {
+	for _, k := range Kinds {
+		if s := k.Refusal(); strings.Contains(s, "fixed action") != (k == CIRetry) || strings.Contains(s, "Factory Task") == (k == CIRetry) {
+			t.Errorf("%s says %q", k, s)
+		}
+	}
+}
+
 // Each command is refused as it is typed, over ssh, and in the ways agents wrap one.
 func TestARefusedCommandIsRefusedHoweverItIsRun(t *testing.T) {
 	for want, list := range refused {

@@ -1,8 +1,8 @@
 {
   "id": "one-retry-without-an-agent",
   "released": "2026-12-28",
-  "title": "Bots retry a failed check or fix a shared skill without starting an agent",
-  "summary": "A bot can now ask for one retry of a failed CI job, or one exact edit of a shared skill it maintains, as a workflow run with no agent. The run checks first, acts once and wakes the bot with what came of it. Asking again gives the same run. A failed production build can be started once more the same way, but only after the bot that clears it has cleared exactly that build. Bots do it with intelligence bot runs action. You see it as a run on Workflows, with its history of what was checked, sent and answered.",
+  "title": "Bots retry a failed check without starting an agent",
+  "summary": "A bot can now ask for one retry of a failed CI job as a workflow run with no agent. The run checks first, acts once and wakes the bot with what came of it. Asking again gives the same run. Bots do it with intelligence bot runs action. You see it as a run on Workflows, with its history of what was checked, sent and answered.",
   "media": "one-retry-without-an-agent.png",
   "mediaAlt": "A finished workflow run's page on a local instance with throwaway data, titled Retry one failed CI job of acme/app. Beside its status it says one fixed step, no agent. Its history shows when it started, the GitHub Actions run it claimed, and that attempt 2 ended as success: one job and the job that depends on it ran again, and 8 earlier successes were carried over."
 }

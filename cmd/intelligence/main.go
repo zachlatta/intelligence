@@ -225,7 +225,7 @@ type serverSettings struct {
 	// WORKFLOW_CONTAINER_RUNTIME=on lets a workflow with runtime v2 start runs, each in its own run
 	// container placed by the pool scheduler; unset or off, such a run is refused (V1 is untouched).
 	WorkflowContainerRuntime bool
-	// WORKFLOW_FIXED_ACTIONS (default on; "off"): whether a bot may have one CI retry or one skill edit made by a
+	// WORKFLOW_FIXED_ACTIONS (default on; "off"): whether a bot may have one CI retry made by a
 	// run with no agent. Off, none starts and none acts that has not yet; what was sent is still followed.
 	FixedActionsOff bool
 	// BOT_REPLY_LENGTH_CHECK=off posts every reply of a bot at once; unset or on, one to the owner that is
@@ -978,9 +978,6 @@ type hostSettings struct {
 	Interval   time.Duration // HOST_INTERVAL: how often to re-read the daemon's status; default 15s
 	PaseoHome  string        // HOST_PASEO_HOME: the Paseo daemon's home; default ~/.paseo
 	AutoUpdate bool          // HOST_AUTOUPDATE: "off" keeps this binary; default on
-	// HOST_PRODUCTION_TOOLS: the directory of the owner's coolify-sql and coolify-tinker scripts, for production
-	// rebuilds as fixed actions; default none, and this host rebuilds nothing
-	ProductionTools string
 	// HOST_PROBE_SOCKET: the eBPF probe's socket; default /run/intelligence/probe.sock ("off": none)
 	ProbeSocket string
 	// HOST_BROKER_SECRETS_DIR: the RAM-only directory for credentials leased from the
@@ -1125,9 +1122,6 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 		Interval: 15 * time.Second, PaseoHome: getenv("HOST_PASEO_HOME"), AutoUpdate: getenv("HOST_AUTOUPDATE") != "off",
 		ProbeSocket: getenv("HOST_PROBE_SOCKET"), BrokerDir: getenv("HOST_BROKER_SECRETS_DIR"),
 		SyncKnownHosts: getenv("HOST_SYNC_KNOWN_HOSTS") != "off"}
-	if c.ProductionTools = getenv("HOST_PRODUCTION_TOOLS"); c.ProductionTools != "" && !filepath.IsAbs(c.ProductionTools) {
-		return c, fmt.Errorf("HOST_PRODUCTION_TOOLS %q: want an absolute directory", c.ProductionTools)
-	}
 	switch v := getenv("HOST_DEVBOX_WIPE"); v {
 	case "", "off":
 	case "on":
@@ -1377,9 +1371,8 @@ func runHost(ctx context.Context) error {
 		b.Watcher.QueuePlanner = &hostclient.QueuePlanner{Dir: filepath.Join(home, ".local", "state", "intelligence-merge-queue"),
 			BundleURL: hostclient.PlanBundleURL(nil, c.Server, b.Link.Keys.Key)}
 	}
-	// fixed_action: one retry or skill edit of a workflow run, with this user's own gh and pdw
+	// fixed_action: one retry of a CI job by a workflow run, with this user's own gh
 	b.Watcher.FixedActions = &hostclient.FixedActions{Exec: hostclient.ProviderExec,
-		Health: hostclient.ReadHealth, ProductionTools: c.ProductionTools,
 		Grant: hostclient.FixedActionGrant(nil, c.Server, b.Link.Keys.Key)}
 	members := hostclient.ReleaseMemberOptions{Dir: b.Watcher.WorkspaceDir}
 	// HOST_RUNNER=on: this host runs V2 run containers (run_container_* commands)

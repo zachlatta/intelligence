@@ -89,12 +89,6 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       Brings an archived (deleted) bot back as it was: its chat, files, settings, status and routines. Not its
       goals and access. Name it by its id, or by its slug when only one archived bot had it. --slug gives it
       a new one, for when a live bot has its own.
-  intelligence bot maintains <bot> <shared skill> on|off      whether it may edit that skill with runs action   (needs bot_edit)
-  intelligence bot starts <bot> <owner/repo> <workflow file> on|off [--inputs <name>[,<name>...]]                (needs bot_edit)
-      whether it may start that GitHub workflow with runs action, and with which inputs
-  intelligence bot clears <bot> --input @<file>      an app whose failed deployment may be built again when <bot> clears it   (needs bot_edit)
-      {"name": "example-app", "providerId": "<app id>", "repo": "acme/app", "branch": "main", "healthUrl": "https://example.com/healthz",
-       "claim": "acme/app deploy", "watchMinutes": 30}, or {"name": "example-app", "remove": true}
   intelligence bot reflect <bot>      have it reflect now, also with --reflect=false       (needs input or bot_edit)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
       From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
@@ -267,17 +261,9 @@ approval link, and once they approve it every later turn of this bot manages run
       When another turn of yours did so, or is at work, for the same request (one turn of a bot sent both, or both come
       from one message), no run starts (exit 1) unless you say with --separate-job that this is another job.
   intelligence bot runs action --turn <id> --workflow <id> --input @<file>|-
-      One retry of a failed CI job, one start of a GitHub workflow the owner lets you start, or one reviewed edit of a
-      shared skill you maintain, as a run with no agent: use it instead of doing any of them in your turn. It answers at once, checks, acts once and wakes you with what came of it.
-      The same request again is the same run. The file is one of:
+      One retry of a failed CI job, as a run with no agent: use it instead of rerunning the job in your turn. It answers at
+      once, checks, acts once and wakes you with what came of it. The same request again is the same run. The file is:
         {"kind": "ci_retry", "reason": "<why>", "ci": {"repo": "acme/app", "commit": "<40 hex>", "run": <run id>, "attempt": 1, "job": <failed job id>}}
-        {"kind": "workflow_start", "reason": "<why>", "start": {"repo": "acme/app", "workflow": "test.yml", "branch": "main", "commit": "<40 hex, where the branch is>", "inputs": {"<name>": "<value>"}}}
-        {"kind": "skill_edit", "reason": "<why>", "skill": {"name": "example-skill", "version": 5, "edits": [{"oldText": "<exact>", "newText": "<exact>"}]}}
-        {"kind": "production_retry", "reason": "<why>", "production": {"app": "example-app", "release": "<approved release>", "commit": "<40 hex>", "deployment": "<failed deployment id>"}}
-      The last builds a failed deployment once more, and only with a clearance for exactly that:
-  intelligence bot runs clear --turn <id> --input @<file>|-
-      Only from the bot that clears the app: {"app", "release", "commit", "deployment", "owner": "<slug of the release owner, who asks>", "reason"}.
-      It starts nothing, lasts 2 hours and is good for one build. "withdraw": true takes it back.
   intelligence bot queue remove|undo --turn <id> --run <id or prefix> [--why <text>|@<file>|-]
       Takes the change of a run of this bot's own out of its repository's merge queue, or puts it back (/queue).
   intelligence bot queue first --turn <id> --run <id or prefix>          put a change first
@@ -380,8 +366,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
-	if cmd == "maintains" || cmd == "clears" || cmd == "starts" || cmd == "runs" && len(rest) > 0 && (rest[0] == "action" || rest[0] == "clear") {
-		return fixedActionCLI(c, cmd, rest, inContainer, stdin, usage)
+	if cmd == "runs" && len(rest) > 0 && rest[0] == "action" {
+		return fixedActionCLI(c, rest, inContainer, stdin, usage)
 	}
 	if cmd == "comms" || cmd == "page" {
 		return botCommsCLI(c, cmd, rest, inContainer, stdin, usage)
