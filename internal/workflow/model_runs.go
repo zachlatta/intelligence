@@ -48,6 +48,13 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 // FixedModelLimitReason checks only explicit plan limits. Pinned bots can
 // start without a reported catalog, but still need this check.
 func FixedModelLimitReason(ctx context.Context, tx pgx.Tx, account int64, host, provider, model string) (string, error) {
+	// A pinned start must not wait on optional usage data while holding
+	// the bot lock. A fee without a custom limit needs no meter at all.
+	var configured bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM plan_fees
+ WHERE account_id=$1 AND provider=$2 AND limit_pct IS NOT NULL)`, account, provider).Scan(&configured); err != nil || !configured {
+		return "", err
+	}
 	return loginRefusal(ctx, tx, account, host, provider, model, false, true)
 }
 

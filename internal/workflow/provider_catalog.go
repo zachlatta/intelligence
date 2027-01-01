@@ -131,7 +131,7 @@ func hostModelReason(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (
 	// Group candidates already check each login's windows. A capped
 	// active login must not rule out the same model on a standby slot.
 	if limitedAccount != 0 && n.Group == "" {
-		return FixedModelLimitReason(ctx, tx, limitedAccount, host, n.Provider, n.Model)
+		return loginRefusal(ctx, tx, limitedAccount, host, n.Provider, n.Model, false, true)
 	}
 	return "", nil
 }
