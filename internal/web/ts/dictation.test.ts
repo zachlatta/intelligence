@@ -11,7 +11,6 @@ interface DictationOpts {
   label: () => string;
   send: () => void;
   warn: (m: string) => void;
-  insertOnly?: boolean;
   large?: boolean;
 }
 
@@ -134,7 +133,6 @@ describe("dictation.js", () => {
         label: () => "Send",
         send: () => {},
         warn: (m) => warnings.push(m),
-        insertOnly: true,
       });
 
       // 1. Model rejection before Begin triggers seamless fallback with replayed audio chunks.
@@ -195,8 +193,8 @@ describe("dictation.js", () => {
     }
   });
 
-  test("insertOnly uses Done append mode, hides Edit, and never calls send", async () => {
-    const runCase = async (insertOnly: boolean) => {
+  test("a box that holds text uses Done append mode, hides Edit, and never calls send", async () => {
+    const runCase = async (draft: string) => {
       const dom = installDom({
         html: `<body><div id="row"><textarea id="text"></textarea><button id="mic" type="button">Mic</button></div></body>`,
       });
@@ -213,6 +211,7 @@ describe("dictation.js", () => {
         const text = dom.document.getElementById("text") as unknown as HTMLTextAreaElement;
         const mic = dom.document.getElementById("mic") as unknown as HTMLButtonElement;
         const row = dom.document.getElementById("row") as unknown as HTMLElement;
+        text.value = draft;
 
         getDictation()({
           text,
@@ -224,7 +223,6 @@ describe("dictation.js", () => {
             sent++;
           },
           warn: () => {},
-          insertOnly,
         });
         mic.click();
         await tick(5);
@@ -242,14 +240,14 @@ describe("dictation.js", () => {
       }
     };
 
-    const ins = await runCase(true);
-    expect(ins.sendLabel).toBe("Done");
-    expect(ins.editHidden).toBe(true);
-    expect(ins.sent).toBe(0);
+    const append = await runCase("Draft");
+    expect(append.sendLabel).toBe("Done");
+    expect(append.editHidden).toBe(true);
+    expect(append.sent).toBe(0);
 
-    const normal = await runCase(false);
-    expect(normal.sendLabel).toBe("Save");
-    expect(normal.editHidden).toBe(false);
+    const empty = await runCase("");
+    expect(empty.sendLabel).toBe("Save");
+    expect(empty.editHidden).toBe(false);
   });
 
   test("missing mediaDevices warns cleanly and dictation.js parses", async () => {
@@ -305,7 +303,7 @@ describe("dictation.js large bar", () => {
     closeWith(code: number, reason: string): void;
   }
 
-  async function setup(opts: { draft?: string; getUserMedia?: () => Promise<unknown>; level?: number; insertOnly?: boolean } = {}) {
+  async function setup(opts: { draft?: string; getUserMedia?: () => Promise<unknown>; level?: number; large?: boolean } = {}) {
     const dom = installDom({
       html: `<body><div id="box"><textarea id="text"></textarea><div id="row"><button id="mic" type="button">Mic</button></div></div></body>`,
     });
@@ -390,7 +388,7 @@ describe("dictation.js large bar", () => {
     let sent = 0;
     getDictation()({
       text, tokenPath: "/t", mic, row, label: () => "Send",
-      send: () => { sent++; }, warn: (m) => warnings.push(m), large: true, insertOnly: opts.insertOnly,
+      send: () => { sent++; }, warn: (m) => warnings.push(m), large: opts.large ?? true,
     });
     const bar = () => row.nextElementSibling as HTMLElement;
     const btn = (act: string) => bar().querySelector(`[data-act=${act}]`) as HTMLButtonElement;
@@ -659,8 +657,8 @@ describe("dictation.js large bar", () => {
       await tSend.dom.cleanup();
     }
 
-    // 2. Done (insertOnly / append mode): still focuses text so the user can keep editing.
-    const tDone = await setup({ insertOnly: true });
+    // 2. Done (append mode): still focuses text so the user can keep editing.
+    const tDone = await setup({ draft: "Draft", large: false });
     try {
       tDone.mic.click();
       await tick(15);
@@ -671,7 +669,7 @@ describe("dictation.js large bar", () => {
       tDone.sockets[0]!.message({ type: "Termination" });
       await tick(10);
       expect(tDone.sent()).toBe(0);
-      expect(tDone.text.value).toBe("appended");
+      expect(tDone.text.value).toBe("Draft appended");
       expect(tDone.dom.document.activeElement).toBe(tDone.text as unknown as Element);
     } finally {
       await tDone.dom.cleanup();

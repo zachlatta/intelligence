@@ -26,9 +26,6 @@ var hostResourcesJS []byte
 //go:embed dist/proposals.js
 var proposalsJS []byte
 
-//go:embed dist/schedules.js
-var schedulesJS []byte
-
 //go:embed dist/spawn.js
 var spawnJS []byte
 
@@ -55,7 +52,6 @@ var (
 	hostResourcesScript     = asset("hostresources.js", "text/javascript; charset=utf-8", hostResourcesJS)
 	accountScript           = asset("account.js", "text/javascript; charset=utf-8", accountJS)
 	proposalsScript         = asset("proposals.js", "text/javascript; charset=utf-8", proposalsJS)
-	schedulesScript         = asset("schedules.js", "text/javascript; charset=utf-8", schedulesJS)
 	spawnScript             = asset("spawn.js", "text/javascript; charset=utf-8", spawnJS)
 	transcriptScript        = asset("transcript.js", "text/javascript; charset=utf-8", transcriptJS)
 	workflowsListScript     = asset("workflows_list.js", "text/javascript; charset=utf-8", workflowsListJS)
@@ -72,7 +68,6 @@ func pageScriptRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /hostresources.js", hostResourcesScript)
 	mux.HandleFunc("GET /account.js", accountScript)
 	mux.HandleFunc("GET /proposals.js", proposalsScript)
-	mux.HandleFunc("GET /schedules.js", schedulesScript)
 	mux.HandleFunc("GET /spawn.js", spawnScript)
 	mux.HandleFunc("GET /transcript.js", transcriptScript)
 	mux.HandleFunc("GET /workflows_list.js", workflowsListScript)

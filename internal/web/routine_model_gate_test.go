@@ -378,10 +378,8 @@ func TestAPlanTurnedOffStopsWaitingLaunches(t *testing.T) {
 	ts := h.(*testServer)
 	_, token := mintMCP(t, h)
 	modelsForTest(t, h)
-	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen) VALUES ('attic', now() - interval '1 hour')`); err != nil { // which is away
-		t.Fatal(err)
-	}
-	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO schedules (host, id, name, prompt, status, target, provider, received_at) VALUES ('attic', 's1', 'Nightly', 'Go', 'active', 'new-agent', 'claude', now())`); err != nil {
+	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, engine_schedules) VALUES ('attic', now() - interval '1 hour',
+		'[{"id": "s1", "name": "Nightly", "status": "active", "provider": "claude"}, {"id": "s2", "name": "Weekly", "status": "active", "provider": "codex"}]')`); err != nil { // which is away
 		t.Fatal(err)
 	}
 	reg := fleet.New(ts.d.Owner)
@@ -398,14 +396,14 @@ func TestAPlanTurnedOffStopsWaitingLaunches(t *testing.T) {
 	}
 	launch := `{"cwd":"/srv/app","provider":"claude","model":"claude-opus-5-5","prompt":"Go"}`
 	waits, sent, runs := queue(hostclient.CreateAgentKind, launch, "queued"), queue(hostclient.CreateAgentKind, launch, "sent"), queue(hostclient.CreateAgentKind, launch, "running")
-	resume, stays := queue(hostclient.ResumeScheduleKind, `{"scheduleId":"s1"}`, "queued"), queue(hostclient.CreateAgentKind, strings.ReplaceAll(launch, "claude", "codex"), "queued")
+	stays := queue(hostclient.CreateAgentKind, strings.ReplaceAll(launch, "claude", "codex"), "queued")
 
 	off := fileMCP(t, h, token, map[string]any{"operation": "plan_update", "summary": "Stop", "plan": map[string]any{"provider": "claude", "enabled": false}})
 	mustDecide(t, h, off.ID, "approve")
 	status := func(id string) string {
 		return ts.oneText(t, `SELECT status || ' ' || error FROM commands WHERE id = $1`, id)
 	}
-	for id, want := range map[string]string{waits: "failed provider claude is disabled", resume: "failed provider claude is disabled", sent: "sent ", runs: "running ", stays: "queued "} {
+	for id, want := range map[string]string{waits: "failed provider claude is disabled", sent: "sent ", runs: "running ", stays: "queued "} {
 		if got := status(id); got != want {
 			t.Errorf("turned off, a command is %q, want %q", got, want)
 		}
@@ -419,15 +417,16 @@ func TestAPlanTurnedOffStopsWaitingLaunches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var kinds []string
+	var delivered string
 	for _, c := range got {
-		kinds = append(kinds, c.Kind)
-		if c.ID == late || c.ID == sent || c.ID == resume {
+		delivered += c.Kind + string(c.Args) + " "
+		if c.ID == late || c.ID == sent {
 			t.Errorf("delivered %s %s", c.Kind, c.ID)
 		}
 	}
-	if status(late) != "failed provider claude is disabled" || status(runs) != "running " || !strings.Contains(strings.Join(kinds, " "), "pause_schedule") {
-		t.Errorf("late %q, running %q, delivered %v", status(late), status(runs), kinds)
+	if status(late) != "failed provider claude is disabled" || status(runs) != "running " ||
+		!strings.Contains(delivered, `pause_schedule{"scheduleId": "s1"}`) || strings.Contains(delivered, "s2") {
+		t.Errorf("late %q, running %q, delivered %s", status(late), status(runs), delivered)
 	}
 	// a host that had it all along still reports
 	if err := reg.UpdateCommand(t.Context(), "attic", hostclient.CommandUpdate{ID: sent, Status: hostclient.CommandSucceeded}, time.Now()); err != nil || !strings.HasPrefix(status(sent), "succeeded") {

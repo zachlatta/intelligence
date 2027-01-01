@@ -332,9 +332,8 @@ func TestSpawnFormsKnowEachProvidersModels(t *testing.T) {
 			Models: agyModels,
 			Modes:  []hostclient.Mode{{ID: "full-access"}}}}
 	sendReport(t, h, rep)
-	sendSchedules(t, h, sampleSchedules)
 	c := signInAs(t, h)
-	for _, path := range []string{"/hosts/host-1/workspaces/new", newAgentPath, "/hosts/host-1/schedules/new", "/hosts/host-1/schedules/sch-nightly"} {
+	for _, path := range []string{"/hosts/host-1/workspaces/new", newAgentPath} {
 		rec := call(t, h, http.MethodGet, path, "", nil, c)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
@@ -356,9 +355,7 @@ func TestSpawnFormsKnowEachProvidersModels(t *testing.T) {
 		if _, ok := cat["copilot"]; ok {
 			t.Errorf("%s: an unavailable provider's catalog is offered", path)
 		}
-		hasSpawn := strings.Contains(page, `src="/spawn.js"`) && strings.Contains(string(spawnJS), "providerPickers(")
-		hasSched := strings.Contains(page, `src="/schedules.js"`) && strings.Contains(string(schedulesJS), "providerPickers(")
-		if !hasSpawn && !hasSched {
+		if !strings.Contains(page, `src="/spawn.js"`) || !strings.Contains(string(spawnJS), "providerPickers(") {
 			t.Errorf("%s: the form does not turn its fields into pickers", path)
 		}
 	}

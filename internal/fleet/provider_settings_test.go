@@ -65,7 +65,6 @@ func TestUnsubscribedLaunchCommandsAreRefused(t *testing.T) {
 			for kind, args := range map[string]string{
 				"create_agent":     `{"provider":"` + provider + `","cwd":"/w"}`,
 				"create_workspace": `{"cwd":"/w","agent":{"provider":"` + provider + `"}}`,
-				"create_schedule":  `{"prompt":"test","every":"1h","agent":{"provider":"` + provider + `","cwd":"/w"}}`,
 			} {
 				_, err := r.Enqueue(ctx, "host-1", kind, json.RawMessage(args), time.Minute, t1)
 				if err == nil || !strings.Contains(err.Error(), "disabled") {
@@ -81,16 +80,19 @@ func TestUnsubscribedSchedulesArePausedOnReport(t *testing.T) {
 	for _, provider := range []string{usage.Muse, "gemini"} {
 		t.Run(provider, func(t *testing.T) {
 			r := commandRig(t)
-			err := r.RecordSchedules(ctx, "host-1", hostclient.ScheduleReport{Schedules: []hostclient.Schedule{{ID: "old", Provider: provider, Status: "active", Target: "new-agent"}}}, t1)
-			if err != nil {
+			for range 2 { // once: the pause has not reached the host as it reports again
+				if err := r.RecordSchedules(ctx, "host-1", hostclient.ScheduleReport{Schedules: []hostclient.Schedule{
+					{ID: "old", Provider: provider, Status: "active"}, {ID: "stopped", Provider: provider, Status: "paused"},
+					{ID: "fine", Provider: "claude", Status: "active"}, {ID: "in-agent", Status: "active"}}}, t1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var paused string
+			if err := r.p.QueryRow(ctx, `SELECT string_agg(host || ' ' || (args->>'scheduleId'), ', ') FROM commands WHERE kind='pause_schedule'`).Scan(&paused); err != nil {
 				t.Fatal(err)
 			}
-			var n int
-			if err := r.p.QueryRow(ctx, `SELECT count(*) FROM commands WHERE kind='pause_schedule' AND args->>'scheduleId'='old'`).Scan(&n); err != nil {
-				t.Fatal(err)
-			}
-			if n != 1 {
-				t.Fatalf("pause commands: %d", n)
+			if paused != "host-1 old" {
+				t.Fatalf("paused: %s", paused)
 			}
 		})
 	}

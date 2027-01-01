@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
@@ -36,6 +37,7 @@ type WorkspaceDiff struct {
 const (
 	maxDiffBytes = 2 << 20 // a workspace's files, as JSON; the biggest lose their hunks past this
 	maxDiffLine  = 4 << 10 // a line is cut after this many bytes
+	cutMark      = "\n[cut]"
 )
 
 // DiffSync sends each git workspace's diff when it changes.
@@ -207,4 +209,16 @@ func (w *Watcher) CheckoutDiff(ctx context.Context, cwd string) (paseo.CheckoutD
 		return paseo.CheckoutDiff{}, errNoDaemon
 	}
 	return c.CheckoutDiff(ctx, cwd)
+}
+
+// cutAt is s cut after n bytes (at a character boundary), marked as cut.
+func cutAt(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	i := n
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i] + cutMark
 }

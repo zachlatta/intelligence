@@ -66,7 +66,6 @@ func TestPageScriptsAreServed(t *testing.T) {
 		"/hosts.js",
 		"/account.js",
 		"/proposals.js",
-		"/schedules.js",
 		"/spawn.js",
 		"/transcript.js",
 		"/workflows_list.js",

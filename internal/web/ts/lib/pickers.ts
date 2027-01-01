@@ -1,8 +1,8 @@
 // providerPickers turns a form's model and mode fields into choices from the host's provider
 // catalog (#provider-catalog), each with "other…" for a name the catalog does not list, and offers
 // the chosen model's thinking levels. A provider whose catalog has no models (or modes) keeps free
-// text. The text inputs stay the fields' values: a choice writes its id into them. blank names the
-// empty choice ("default" adds which one it is).
+// text. The text inputs stay the fields' values: a choice writes its id into them. The empty choice
+// is "default", with which one it is.
 
 interface CatalogItem {
   id: string;
@@ -21,12 +21,11 @@ interface ProviderEntry {
 
 type ProviderCatalog = Record<string, ProviderEntry>;
 
-export function providerPickers(form: HTMLFormElement, blank: string): void {
+export function providerPickers(form: HTMLFormElement): void {
   const catalogEl = document.getElementById("provider-catalog");
   const catalog: ProviderCatalog = (JSON.parse(catalogEl?.textContent || "null") as ProviderCatalog | null) || {};
   const OTHER = "\u0000other";
   const { defaultProvider, defaultModel, defaultMode } = form.dataset;
-  const named = blank === "default";
 
   const providerSelect = form.elements.namedItem("provider") as HTMLSelectElement;
   const thinkingSelect = form.elements.namedItem("thinking") as HTMLSelectElement;
@@ -79,7 +78,7 @@ export function providerPickers(form: HTMLFormElement, blank: string): void {
     if (label) label.htmlFor = select.id;
     select.replaceChildren();
     const d = items.find((i) => i.id === def);
-    option(select, "", named && d ? blank + " · " + (d.label || d.id) : blank);
+    option(select, "", d ? "default · " + (d.label || d.id) : "default");
     for (const i of items) {
       option(select, i.id, i.label || i.id, [i.id, i.description].filter(Boolean).join(" · "));
     }
@@ -102,7 +101,7 @@ export function providerPickers(form: HTMLFormElement, blank: string): void {
     const levels = m && m.thinking && m.thinking.length ? m.thinking : genericThinking;
     const current = thinkingSelect.value;
     thinkingSelect.replaceChildren();
-    option(thinkingSelect, "", named && m && m.defaultThinking ? blank + " · " + m.defaultThinking : blank);
+    option(thinkingSelect, "", m && m.defaultThinking ? "default · " + m.defaultThinking : "default");
     for (const l of levels) option(thinkingSelect, l, l);
     thinkingSelect.value = levels.includes(current) ? current : "";
   }

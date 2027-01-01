@@ -184,11 +184,11 @@ func TestChatBoxOffersDictationOnlyWithAKey(t *testing.T) {
 	}
 }
 
-// TestDictationCanOnlyInsert: with insertOnly, an empty box does not choose sending: dictation
-// always appends at the cursor, and stopping it never calls send.
-func TestDictationCanOnlyInsert(t *testing.T) {
+// TestDictationAppendsToABoxWithText: dictation into a box that holds text appends at the cursor, and
+// stopping it never calls send.
+func TestDictationAppendsToABoxWithText(t *testing.T) {
 	t.Parallel()
-	runBunTest(t, "ts/dictation.test.ts", "insertOnly uses Done append mode")
+	runBunTest(t, "ts/dictation.test.ts", "a box that holds text uses Done append mode")
 }
 
 // TestDictationFocusBehavior: sending or canceling a voice note does not focus the textarea (and
@@ -225,7 +225,7 @@ func TestDictationScriptIsServed(t *testing.T) {
 
 // TestEveryTaskEntryPointOffersDictation: every form that creates a task or starts agent work (a
 // workflow task, a workflow run, a reply to a waiting run, a proposal question, a new agent, a new
-// workspace, a new or edited schedule) offers the shared dictation button, loads the engine and wires it to that form's own text box; none does without a key.
+// workspace) offers the shared dictation button, loads the engine and wires it to that form's own text box; none does without a key.
 func TestEveryTaskEntryPointOffersDictation(t *testing.T) {
 	t.Parallel()
 	entries := []struct {
@@ -234,41 +234,32 @@ func TestEveryTaskEntryPointOffersDictation(t *testing.T) {
 		bundle     []byte   // bundled JS that holds the wiring
 		pageWant   []string // markup/CSS expected in the rendered HTML
 		jsWant     []string // wiring expected in the bundled JS
-		absent     []string // what the page and bundle must not do
 	}{
 		{"workflow task", "/workflows", `src="/workflows_list.js"`, workflowsListJS,
 			[]string{`<textarea id="task"`, `#task-dictation .dictation`, `.composer .task-actions[hidden] { display: none; }`},
-			[]string{`text: taskText`, `send: () => taskSubmit.click()`}, nil},
+			[]string{`text: taskText`, `send: () => taskSubmit.click()`}},
 		{"workflow run", "/workflows/{id}", `src="/workflows_editor.js"`, workflowsEditorJS,
 			[]string{`<textarea id="s-input"`},
 			[]string{`text: sInput`, `send: () => startForm.requestSubmit(start)`, `active: () => startDlg.open`,
-				`onstart: clearWarning`, `startDlg.addEventListener("toggle", clearWarning)`, `error.textContent = "";`}, nil},
+				`onstart: clearWarning`, `startDlg.addEventListener("toggle", clearWarning)`, `error.textContent = "";`}},
 		{"new agent", newAgentPath, `src="/spawn.js"`, spawnJS,
-			[]string{`id="spawn"`}, []string{`text: promptEl`}, nil},
+			[]string{`id="spawn"`}, []string{`text: promptEl`}},
 		{"new workspace", "/hosts/host-1/workspaces/new", `src="/spawn.js"`, spawnJS,
-			[]string{`id="spawn"`}, []string{`text: promptEl`}, nil},
-		{"new schedule", "/hosts/host-1/schedules/new", `src="/schedules.js"`, schedulesJS,
-			[]string{`id="schedule"`}, []string{`text: promptEl`, `send: () => form.requestSubmit()`}, nil},
-		// editing a schedule, dictation only puts words in the prompt: saving stays a click on Save,
-		// even when the prompt was cleared first
-		{"schedule edit", "/hosts/host-1/schedules/sch-nightly", `src="/schedules.js"`, schedulesJS,
-			[]string{`id="edit"`}, []string{`text: edit.elements.namedItem("prompt")`, `insertOnly: true`},
-			[]string{`send: () => edit.requestSubmit()`}},
+			[]string{`id="spawn"`}, []string{`text: promptEl`}},
 		{"reply to a waiting run", "/workflow-runs/{run}", `src="/workflows_run.js"`, workflowsRunJS,
 			[]string{`<textarea id="reply"`, `.reply-host .side[hidden] { display: none; }`,
 				// the bar takes its own row under the reply, so a phone keeps the reply's width while dictating
 				`.reply-host { display: flex; flex-wrap: wrap;`, `.reply-host .dictation { flex: 1 1 100%;`},
 			[]string{`text: reply`, `send: () => send.click()`, `active: () => reply.isConnected`,
-				`reply.classList.contains("listening")`}, nil},
+				`reply.classList.contains("listening")`}},
 		{"proposal question", "/workflow-proposals/{proposal}", `src="/proposals.js"`, proposalsJS,
 			[]string{`<textarea id="comment-text"`},
-			[]string{`text: document.getElementById("comment-text")`, `send: () => commentForm.requestSubmit()`}, nil},
+			[]string{`text: document.getElementById("comment-text")`, `send: () => commentForm.requestSubmit()`}},
 	}
 	for _, key := range []string{"k", ""} {
 		d := dbtest.New(t)
 		h := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = key })
 		sendReport(t, h, sampleReport)
-		sendSchedules(t, h, sampleSchedules)
 		id := createWorkflow(t, h, workflow.Starting)
 		proposal := proposalForQuestion(t, h)
 		run := startRun(t, h, id, "Dictate everywhere")
@@ -293,11 +284,6 @@ func TestEveryTaskEntryPointOffersDictation(t *testing.T) {
 			pageWant := append([]string{`data-dictation="/api/dictation/token"`, `id="dictate"`, `src="/dictation.js"`, e.script}, e.pageWant...)
 			jsWant := append([]string{`mic: document.getElementById("dictate")`}, e.jsWant...)
 			js := string(e.bundle)
-			for _, w := range e.absent {
-				if strings.Contains(page, w) || strings.Contains(js, w) {
-					t.Errorf("%s has %s", e.name, w)
-				}
-			}
 			for _, w := range pageWant {
 				if !strings.Contains(page, w) {
 					t.Errorf("%s misses %s", e.name, w)

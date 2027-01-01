@@ -28,9 +28,7 @@ import (
 // in Postgres and sends it down the host's stream; the host runs it and streams back CommandUpdates.
 // A command can arrive more than once (a stream that dropped before its result was acknowledged),
 // so each kind is safe to repeat: creations and messages carry the command's ID to the daemon as
-// their idempotency key, and the rest are idempotent by nature. Two are not: the daemon takes no
-// idempotency key for creating or running a schedule, so only the Runner's memory of finished
-// commands keeps a repeat of those from running twice.
+// their idempotency key, and the rest are idempotent by nature.
 type Command struct {
 	ID             string          `json:"id"`
 	Kind           string          `json:"kind"`
@@ -254,8 +252,7 @@ type CommandResult struct {
 	AgentBusy            bool                `json:"agentBusy,omitempty"` // archive_agent onlyIfIdle: left alone, as it or a sub-agent of it is in use
 	WorkspaceID          string              `json:"workspaceId,omitempty"`
 	AgentID              string              `json:"agentId,omitempty"`
-	ScheduleID           string              `json:"scheduleId,omitempty"`
-	RunID                string              `json:"runId,omitempty"`          // run_schedule: the run it started
+	RunID                string              `json:"runId,omitempty"`          // send_message to a run that moved: the server gave it to this run
 	ArchivedAgents       int                 `json:"archivedAgents,omitempty"` // archive_workspace / park_agents: how many agents went with it
 	ParkedAgents         *[]string           `json:"parkedAgents,omitempty"`   // park_agents: IDs of agents actually archived
 	NotArchived          string              `json:"notArchived,omitempty"`    // park_agents with doneAt: why it left the agent alone
@@ -473,8 +470,15 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		a.Commit = commit
 		a.Path = rel
 		return a, nil
-	case CreateScheduleKind, UpdateScheduleKind, PauseScheduleKind, ResumeScheduleKind, DeleteScheduleKind, RunScheduleKind:
-		return parseSchedule(kind, decode) // schedules.go
+	case PauseScheduleKind, DeleteScheduleKind:
+		var a ScheduleArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if a.ScheduleID == "" {
+			return nil, fmt.Errorf("%s needs scheduleId", kind)
+		}
+		return a, nil
 	case DevboxHeaderWipeKind:
 		var a HeaderWipeArgs
 		return a, decode(&a)
@@ -630,15 +634,14 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		return CommandResult{}, errors.New("not connected to the Paseo daemon")
 	}
-	if IsScheduleKind(cmd.Kind) {
-		return executeSchedule(ctx, c, cmd, w.withStartModel(parsed))
-	}
 	home, _ := os.UserHomeDir()
 	key := cmd.IdempotencyKey
 	if key == "" {
 		key = cmd.ID
 	}
 	switch a := parsed.(type) {
+	case ScheduleArgs:
+		return CommandResult{}, executeSchedule(ctx, c, cmd.Kind, a)
 	case DevboxEnsureRepoArgs:
 		return w.devboxEnsureRepo(ctx, c, a)
 	case DevboxCheckReadinessArgs:

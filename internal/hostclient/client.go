@@ -117,7 +117,7 @@ func (b *Client) Run(ctx context.Context) error {
 	reported := &latest{wake: make(chan struct{}, 1)}
 	diffed := &latest{wake: make(chan struct{}, 1)}
 	edited := &edits{wake: make(chan struct{}, 1)}
-	b.schedules = &ScheduleSync{List: b.Watcher.Schedules, Inspect: b.Watcher.InspectSchedule, Send: b.Link.Schedules}
+	b.schedules = &ScheduleSync{List: b.Watcher.Schedules, Send: b.Link.Schedules}
 	runner := b.newRunner()
 	runs := []func(context.Context){
 		b.Watcher.Run,
@@ -578,7 +578,7 @@ func (b *Client) newRunner() *Runner {
 			return b.switchLogin(ctx, cmd)
 		}
 		res, err := b.Watcher.Execute(ctx, cmd)
-		if IsScheduleKind(cmd.Kind) {
+		if cmd.Kind == PauseScheduleKind || cmd.Kind == DeleteScheduleKind {
 			b.syncSchedules(ctx) // so the server has the change before the command's result
 		}
 		return res, err

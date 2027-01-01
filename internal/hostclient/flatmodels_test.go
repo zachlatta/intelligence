@@ -46,7 +46,7 @@ func TestAntigravityListsFlatThinkingModels(t *testing.T) {
 	}
 }
 
-// TestAntigravityFlatModelStartsAsModelAndThinking: an agent or schedule asked for on a flat
+// TestAntigravityFlatModelStartsAsModelAndThinking: an agent asked for on a flat
 // model starts on the model and thinking level the daemon lists; a model the daemon lists itself
 // is passed through.
 func TestAntigravityFlatModelStartsAsModelAndThinking(t *testing.T) {
@@ -71,17 +71,6 @@ func TestAntigravityFlatModelStartsAsModelAndThinking(t *testing.T) {
 	}
 	if cfg := reqs[1]["config"].(map[string]any); cfg["model"] != "gpt-oss-120b-medium" || cfg["thinkingOptionId"] != nil {
 		t.Errorf("config = %v, want the listed model as it is", cfg)
-	}
-
-	if _, err := execute(t, w, CreateScheduleKind, `{"prompt":"go","every":"30m","agent":{"provider":"antigravity","cwd":"/w","model":"gemini-4-neon-high"}}`); err != nil {
-		t.Fatal(err)
-	}
-	sreqs := d.Requests("schedule/create")
-	if len(sreqs) != 1 {
-		t.Fatalf("%d schedule requests", len(sreqs))
-	}
-	if cfg := sreqs[0]["target"].(map[string]any)["config"].(map[string]any); cfg["model"] != "gemini-4-neon" || cfg["thinkingOptionId"] != "high" {
-		t.Errorf("schedule config = %v, want gemini-4-neon at high", cfg)
 	}
 }
 
@@ -198,7 +187,7 @@ func TestBaseModelsLeaveThinkingDaemonAlone(t *testing.T) {
 	}
 }
 
-// TestBaseModelStartsAsFlatModel: on a 0.15 daemon an agent or schedule asked for on a base model
+// TestBaseModelStartsAsFlatModel: on a 0.15 daemon an agent asked for on a base model
 // and thinking level starts on the flat model the daemon lists, with no thinking level; a level
 // with no flat model, and every request on a 0.18 daemon, is passed through.
 func TestBaseModelStartsAsFlatModel(t *testing.T) {
@@ -247,21 +236,11 @@ func TestBaseModelStartsAsFlatModel(t *testing.T) {
 	if _, err := execute(t, w, CreateAgentKind, `{"cwd":"/w/app","provider":"antigravity","model":"gemini-4-neon","thinking":"medium","prompt":"go"}`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := execute(t, w, CreateScheduleKind, `{"prompt":"go","every":"30m","agent":{"provider":"antigravity","cwd":"/w","model":"claude-opus-5-5","thinking":"high"}}`); err != nil {
-		t.Fatal(err)
-	}
 	reqs := d.Requests("agent.create.request")
 	if len(reqs) != 1 {
 		t.Fatalf("%d agent requests", len(reqs))
 	}
 	if cfg := reqs[0]["config"].(map[string]any); cfg["model"] != "gemini-4-neon-medium" || cfg["thinkingOptionId"] != nil {
 		t.Errorf("config = %v, want gemini-4-neon-medium with no thinking level", cfg)
-	}
-	sreqs := d.Requests("schedule/create")
-	if len(sreqs) != 1 {
-		t.Fatalf("%d schedule requests", len(sreqs))
-	}
-	if cfg := sreqs[0]["target"].(map[string]any)["config"].(map[string]any); cfg["model"] != "claude-opus-5-5-high" || cfg["thinkingOptionId"] != nil {
-		t.Errorf("schedule config = %v, want claude-opus-5-5-high with no thinking level", cfg)
 	}
 }

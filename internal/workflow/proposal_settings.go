@@ -338,7 +338,7 @@ func (e *Engine) savePlanTx(ctx context.Context, tx pgx.Tx, account int64, p pla
 		return err
 	}
 	if !p.Enabled { // what waits for a host starts nothing, and hosts pause the schedules they have
-		if err := errors.Join(fleet.RefuseDisabled(ctx, tx, "", e.Now()), fleet.PauseDisabledSchedulesTx(ctx, tx, p.Provider, e.Now())); err != nil {
+		if err := errors.Join(fleet.RefuseDisabled(ctx, tx, "", e.Now()), fleet.PauseDisabledSchedulesTx(ctx, tx, "", e.Now())); err != nil {
 			return err
 		}
 	}

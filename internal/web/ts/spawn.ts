@@ -10,7 +10,7 @@ if (form) {
   const promptEl = form.elements.namedItem("prompt") as HTMLTextAreaElement;
   const attachments = globalThis.imageAttachments ? globalThis.imageAttachments(promptEl, form) : null;
   const out = document.getElementById("progress");
-  providerPickers(form, "default");
+  providerPickers(form);
 
   const repo = document.getElementById("repo") as HTMLSelectElement | null;
   const cwd = document.getElementById("cwd") as HTMLInputElement | null;

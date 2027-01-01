@@ -735,22 +735,29 @@ all there is.
   line says so, with **Try again**; it also loads by itself once the phone is back online.
 
 
-### Schedules
+### Schedules on a host
 
-A Paseo schedule runs a prompt on a cadence, each time in a new agent (or, for schedules made from
-inside an agent, in that agent). The daemon pushes nothing when a schedule changes, so the host
-lists them with every status read (every 15 seconds), on each new stream and right after each
-schedule command, and sends a `schedules` frame when they changed: the schedules whole, and the
-newest 50 runs of each schedule that changed (a run's output and error cut at 64 KB). A host sends a
-schedule command's change before its result, so a page that reloads when the command succeeds
-shows it.
+Recurring work runs as workflow schedules (below). A host's own Paseo daemon can still have schedules:
+each runs a prompt on a cadence on that host alone. Intelligence makes, edits, resumes and runs none of
+them. It keeps what shows that none runs, in `hosts.engine_schedules`: the `id`, `name`, `status`
+(`active`, `paused` or `completed`), `provider` and `next_run_at` of each. This lists the active ones,
+and should find none:
 
-The server replaces the host's schedules with each frame and adds to the runs it keeps, so the run
-history outlives what the host sends; a schedule's runs go with it. A daemon that cannot list
-schedules (one older than 0.15) is recorded in `hosts.schedules_error` and the last schedules are
-kept. A schedule's agent settings can hold MCP servers (with credentials), a system prompt and
-provider options: those are never read. A run's agent is usually archived when it finishes, and
-with it its transcript, so a run keeps the agent's id and its last message (`output`).
+```sql
+SELECT name AS host, s->>'id' AS id, s->>'name' AS schedule, s->>'provider' AS provider, s->>'next_run_at' AS next_run_at
+FROM hosts, jsonb_array_elements(engine_schedules) s WHERE s->>'status' = 'active'
+```
+
+The daemon pushes nothing when a schedule changes, so the host lists them with every status read (every
+15 seconds), on each new stream and right after a command to pause or delete one, and sends a `schedules`
+frame when any of those fields changed. The frame takes the place of the last one. An older host client
+sends more of each schedule and its runs, which the server ignores. A daemon that cannot list schedules (one
+older than 0.15) is recorded in `hosts.schedules_error`, and the last list is kept. A schedule's agent settings can hold
+MCP servers (with credentials), a system prompt and provider options: those are never read.
+
+When a provider's plan is off, its active schedules are paused: as it is turned off, and when a host
+reports one later. `pause_schedule` and `delete_schedule` are the two commands for them
+([Commands](architecture.md#commands)).
 
 ### Workflow schedules
 
@@ -847,8 +854,7 @@ names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces
 `"runsMayEnd"` lets its V2 runs end it, `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
 only, with `{"version"}`: Approved as read, above) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Create and update accept a browser session or a host key.
 Pause, resume, run and delete require the owner's browser session. A host key gets 403 and
-directions for filing the corresponding proposal. `/schedules` lists them above the Paseo daemon
-schedules.
+directions for filing the corresponding proposal. `/schedules` lists them.
 
 #### Slots that did not run
 

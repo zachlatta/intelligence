@@ -62,9 +62,7 @@ type Daemon struct {
 	starting           map[string]bool      // live agents that have not begun
 	nextID             int
 
-	schedules   []map[string]any  // schedules.go
-	noSchedules bool              // every schedule request fails, as on a daemon without them
-	runOnce     map[string]waiter // run-once requests waiting for their run to end, by run id
+	schedules []map[string]any // schedules.go
 
 	catalog          []map[string]any // catalog.go
 	catalogSet       bool

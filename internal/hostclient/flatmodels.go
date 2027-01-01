@@ -164,16 +164,3 @@ func (w *Watcher) startModel(provider, model, thinking string) (string, string) 
 	defer w.mu.Unlock()
 	return startModel(w.catalog, provider, model, thinking)
 }
-
-// withStartModel is parsed with a schedule's agent on its start model (see startModel). An update
-// that leaves the provider unchanged is passed as it is.
-func (w *Watcher) withStartModel(parsed any) any {
-	a, ok := parsed.(ScheduleArgs)
-	if !ok || a.Agent == nil {
-		return parsed
-	}
-	ag := *a.Agent
-	ag.Model, ag.Thinking = w.startModel(ag.Provider, ag.Model, ag.Thinking)
-	a.Agent = &ag
-	return a
-}

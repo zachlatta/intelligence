@@ -52,7 +52,7 @@ one for a wrong table the names most like it: correct the query from it.
 | Prefilled suggestions and drafted ask replies, and which still wait on the human | `workflow_prefills` (filter `active`; `source` is `mcp`) |
 | Synced transcript metadata and full entries | `transcripts`, `transcript_entries` |
 | Commands and their results | `commands` |
-| Schedules and their runs | `schedule_status`, `schedule_runs` |
+| Schedules that a host's own Paseo daemon has (recurring work runs as workflow schedules) | `hosts.engine_schedules` (`id`, `name`, `status`, `provider`, `next_run_at` of each) |
 | Workflow schedules, their firings, V2 end requests, and which wait for approval | `workflow_schedules`, `workflow_schedule_status`, `workflow_schedule_firings`, `workflow_schedule_end_requests` |
 | Whether each workflow schedule slot of the last 30 days ran on time, and why not | `workflow_schedule_slots` (`outcome`, `cause`, `reason`), `workflow_schedule_periods` |
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_days`, `usage_current`, `workspace_diff_files` |

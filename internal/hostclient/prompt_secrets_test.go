@@ -19,8 +19,6 @@ func TestCommandsRefuseCredentialsInAgentText(t *testing.T) {
 			{SendMessageKind, AgentArgs{AgentID: "a", Text: secret}},
 			{SendMessageKind, AgentArgs{AgentID: "a", Text: secret, Behavior: Queue}},
 			{SendMessageKind, AgentArgs{AgentID: "a", Text: secret, Behavior: Interrupt}},
-			{CreateScheduleKind, map[string]any{"prompt": secret, "every": "1h", "agent": map[string]string{"provider": "claude", "cwd": "/w"}}},
-			{UpdateScheduleKind, map[string]any{"scheduleId": "s", "prompt": secret}},
 		} {
 			raw, _ := json.Marshal(tc.args)
 			_, err := ParseCommand(tc.kind, raw)

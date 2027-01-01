@@ -265,9 +265,9 @@ The hierarchy is hosts > workspaces > agents:
   `workspace_diff_files` reads one changed file a row.
 - `commands`: what the server asked a host to do (below): its kind, args, status, result or error,
   and when it was created, sent, started, finished and when it expires.
-- `schedules` and `schedule_runs`: each host's Paseo schedules and their runs (below), with the view
-  `schedule_status` (each schedule's run counts and newest run). `hosts.schedules_at` and
-  `schedules_error` say when the host last listed them, and why it could not.
+- `hosts.engine_schedules`: the schedules each host's own Paseo daemon has
+  ([Schedules on a host](workflows.md#schedules-on-a-host)). `hosts.schedules_at` and `schedules_error` say
+  when the host last listed them, and why it could not.
 - `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes`, `host_filesystems` and
   `host_admission_overrides` (optional per-host workflow queue admission limits and reserved memory/CPU
   floors, readable by the host's account via RLS): each host's resources over time, its filesystems
@@ -985,17 +985,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   branches. It refuses a commit that is not on that branch, or whose blob at `path` differs from
   the blob at the branch's tip. The result is `{"content"}`, the blob as UTF-8 text, up to 512 KiB.
   A mapped project with `treeSource` (Workflows, below) sends it before a run starts.
-- `create_schedule`: `prompt`, a cadence (`every`, a duration of at least `1m` such as `30m` or
-  `1h30m`; or `cron`, five fields, with an optional `timezone`), and `agent`: `provider`, `cwd`, and
-  optionally `model`, `thinking`, `mode`, `title`, `isolation` (`worktree`, a new git worktree each
-  run, or `local`, the directory itself) and `archiveOnFinish` (default true). Optionally `name`,
-  `maxRuns`, `expiresAt` (RFC 3339) and `runNow` (run it once now too; else an `every` schedule
-  first runs one interval from now). The result names the schedule (`scheduleId`).
-- `update_schedule`: `scheduleId` and whatever changes, as for `create_schedule`; a cadence replaces
-  the old one whole, and the agent's fields change one by one (not its title). `name: ""`,
-  `maxRuns: 0` and `expiresAt: ""` clear them.
-- `pause_schedule`, `resume_schedule`, `delete_schedule` and `run_schedule`: `scheduleId`.
-  `run_schedule` succeeds once the run has started, with its `runId`; the run goes on after.
+- `pause_schedule` and `delete_schedule`: `scheduleId`, one of the host's own
+  (`hosts.engine_schedules`). Nothing makes, changes, resumes or runs one: recurring work is a
+  [workflow schedule](workflows.md#workflow-schedules).
 - `devbox_header_wipe`: no arguments. A devbox host (`HOST_DEVBOX_WIPE=on`) destroys the LUKS
   header under `/` (`devbox-wipe header --live`); any other host refuses it. Only devbox teardown
   queues it: the commands API refuses it (`deploy/devbox/README.md`).
@@ -1006,11 +998,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
 
 Delivery is at least once: a command sent down a stream that dropped before its result arrived is
 sent again when the host reconnects. Creations and messages carry the command id to Paseo as their
-idempotency key; renames, archives and schedule changes are idempotent (deleting a schedule that is
+idempotency key; renames, archives and stopping a schedule are idempotent (deleting a schedule that is
 gone succeeds); and a host remembers its last 1000 results, so a repeat gets the first result again
-without running twice. Paseo takes no idempotency key for creating or running a schedule, so those
-two rely on that memory alone: a repeat that reaches a host which restarted in between (an update)
-makes a second schedule or run. A
+without running twice. A
 command not finished by its expiry (10 minutes by default) is `expired`: never delivered, or
 delivered with no result (it may have run). A host does not start an expired command, and a result
 that arrives after expiry replaces it. One with a `deliver_by` (a bot's one-time routine with a
