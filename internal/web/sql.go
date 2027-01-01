@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zachlatta/intelligence/internal/boxwire"
 )
 
 // SQL API limits.
@@ -51,6 +52,10 @@ func sqlHandler(cfg Config, p *pgxpool.Pool) http.HandlerFunc {
 			req.Limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
 		} else if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSQLBody)).Decode(&req); err != nil {
 			sqlError(w, http.StatusBadRequest, "bad request: want JSON {\"query\": \"...\", \"limit\": n}: "+err.Error())
+			return
+		}
+		if r.Header.Get(boxwire.ReadHeader) != "" && req.Query != boxwire.ListQuery {
+			sqlError(w, http.StatusForbidden, "expected the box list query")
 			return
 		}
 		if strings.TrimSpace(req.Query) == "" {

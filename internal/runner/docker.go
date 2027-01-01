@@ -264,7 +264,7 @@ func (d Docker) Logs(ctx context.Context, container string) (string, error) {
 func (d Docker) Running(ctx context.Context, container string) (bool, error) {
 	out, err := d.cmd(ctx, "inspect", "--format", "{{.State.Running}}", container)
 	if err != nil {
-		if strings.Contains(err.Error(), "No such") {
+		if strings.Contains(strings.ToLower(err.Error()), "no such") {
 			return false, nil
 		}
 		return false, err

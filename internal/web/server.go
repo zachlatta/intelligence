@@ -195,6 +195,7 @@ type Config struct {
 }
 
 type app struct {
+	displays         boxHub
 	cfg              Config
 	started          time.Time // a deploy that failed before it is no news
 	routes           *http.ServeMux
@@ -468,6 +469,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		do(func(ctx context.Context) { a.sched.Run(ctx, cfg.SchedulerInterval) })
 		do(func(ctx context.Context) { a.schedules.Run(ctx, cfg.WorkflowScheduleInterval) }) // workflow schedules: fires their due slots
 		do(func(ctx context.Context) { a.botEngine.Run(ctx, cfg.BotInterval) })              // bots: routines, turns and their reconciliation
+		do(a.sweepBoxes)
 		do(a.wf.RunStartRetries)
 		do(a.wf.RunLandingPlaces)
 		do(a.wf.RunStallWatchdog)
@@ -725,6 +727,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/fetch", a.fetchRunSecret)
 	a.runCredentialRoutes(mux)
 	a.shellRoutes(mux)
+	a.boxRoutes(mux)
 	a.shellPageRoutes(mux)
 	a.runContainerRoutes(mux)
 	a.secretBrokerRoutes(mux)

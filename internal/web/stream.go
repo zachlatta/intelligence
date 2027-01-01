@@ -115,6 +115,8 @@ func stream(a *app) http.HandlerFunc {
 		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors, Hosts: hosts, DevboxHostKeys: devboxKeys, Private: private}}); err != nil {
 			return
 		}
+		a.displays.streams.Store(id, conn)
+		defer a.displays.streams.Delete(id)
 		retryReport := make(chan struct{})
 		var sign trainSign
 		signs := a.signsReleases(r)

@@ -15,6 +15,8 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/box"
+	"github.com/zachlatta/intelligence/internal/boxwire"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -193,7 +195,13 @@ func (a *app) readSQL(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		var acct accounts.Account
-		if strings.HasPrefix(tok, accounts.SQLReadTokenPrefix) {
+		if r.Header.Get(boxwire.ReadHeader) != "" {
+			account, host, valid := a.hostCaller(w, r)
+			if !valid || !a.permitBox(w, r, box.Actor{Account: account.ID, Host: host}) {
+				return
+			}
+			acct = account
+		} else if strings.HasPrefix(tok, accounts.SQLReadTokenPrefix) {
 			var err error
 			acct, _, err = a.store.AuthenticateSQLReadToken(r.Context(), tok)
 			if err != nil {

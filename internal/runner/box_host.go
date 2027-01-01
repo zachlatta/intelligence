@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -103,13 +104,16 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 		return err
 	}
 	work := filepath.Join(root, "work")
-	if !running && a.Generation == 1 {
+	if !running && (a.Generation == 1 || a.Fresh) {
 		if err = os.MkdirAll(work, 0700); err != nil {
 			return err
 		}
 	}
 	if st, err := os.Stat(work); err != nil || !st.IsDir() {
 		return errors.New("box storage missing")
+	}
+	if err := claimBoxDisk(root, a.Generation); err != nil {
+		return err
 	}
 	ioDir := filepath.Join(dir, "io")
 	if err = os.MkdirAll(ioDir, 0700); err != nil {
@@ -163,6 +167,21 @@ func (h *PersonalHost) Start(ctx context.Context, a boxwire.Assignment) error {
 	return nil
 }
 
+// The host owns the parent directory. Neither bind mount includes it.
+func claimBoxDisk(root string, generation int) error {
+	path := filepath.Join(root, "generation")
+	b, err := os.ReadFile(path)
+	if err == nil {
+		previous, err := strconv.Atoi(string(b))
+		if err != nil || previous > generation {
+			return ErrNoRun
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return writeFileAtomic(path, []byte(strconv.Itoa(generation)), 0600)
+}
+
 func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, error) {
 	if !runIDRE.MatchString(a.ID) || a.Generation < 1 {
 		return "", ErrNoRun
@@ -171,6 +190,15 @@ func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, 
 	defer m.lockRun(a.ID)()
 	name, err := ContainerName(a.ID, a.Generation)
 	if err != nil {
+		return "", err
+	}
+	root := h.root(a.ID)
+	if a.Fresh {
+		if err := os.MkdirAll(filepath.Join(root, "work"), 0700); err != nil {
+			return "", err
+		}
+	}
+	if err := claimBoxDisk(root, a.Generation); err != nil {
 		return "", err
 	}
 	if p := h.instance(a.ID); p != nil {
@@ -207,14 +235,34 @@ func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
 		return "", ErrNoRun
 	}
 	root := h.root(a.ID)
-	hash, err := boxManifest(filepath.Join(root, "work"))
+	generation, err := os.ReadFile(filepath.Join(root, "generation"))
+	if err != nil || string(generation) != strconv.Itoa(a.Generation) {
+		return "", ErrNoRun
+	}
+	work := filepath.Join(root, "work")
+	receipt := filepath.Join(root, "discard")
+	trash := filepath.Join(root, "discarding")
+	if _, err := os.Lstat(work); os.IsNotExist(err) {
+		b, err := os.ReadFile(receipt)
+		if err != nil || string(b) != a.Manifest {
+			return "", ErrNoRun
+		}
+		return a.Manifest, os.RemoveAll(trash)
+	}
+	hash, err := boxManifest(work)
 	if err != nil {
 		return "", err
 	}
 	if hash != a.Manifest {
 		return hash, nil
 	}
-	return hash, os.RemoveAll(root)
+	if err := writeFileAtomic(receipt, []byte(hash), 0600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(work, trash); err != nil {
+		return "", err
+	}
+	return hash, os.RemoveAll(trash)
 }
 
 func (p *personalInstance) busy(ctx context.Context) bool {
@@ -310,6 +358,9 @@ func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
 			return
 		}
 		result.Phase = "stopped"
+		if docker, ok := h.m.cfg.Engine.(Docker); ok {
+			result.Inspection = inspectBoxWork(ctx, docker, filepath.Join(h.root(a.ID), "work"), a.Image)
+		}
 	case "starting", "running":
 		result.Phase = "failed"
 		if err = h.Start(ctx, a); err != nil {
@@ -324,9 +375,11 @@ func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
 		}
 		r := p.r
 		if a.Phase == "starting" {
-			st, err := ReadStatus(filepath.Join(r.dir, "io"))
-			if err != nil || st.Phase != PhaseReady {
-				if st.Phase != PhaseFailed && time.Since(a.Placed) < h.m.cfg.ReadyTimeout {
+			probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := h.WaitReady(probe, a)
+			cancel()
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && time.Since(a.Placed) < h.m.cfg.ReadyTimeout {
 					return
 				}
 				break

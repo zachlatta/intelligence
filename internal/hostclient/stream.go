@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/zachlatta/intelligence/internal/boxwire"
 	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/usage"
@@ -27,6 +28,7 @@ func StreamPath(host string) string { return "/api/hosts/" + host + "/stream" }
 // Frame is one message on the stream, as JSON. A host frame with an ID is answered by an ack frame
 // with the same ID, saying whether the server stored it.
 type Frame struct {
+	Box               *boxwire.Control      `json:"box,omitempty"`
 	PermissionRestore *PermissionRestore    `json:"permissionRestore,omitempty"`
 	Permission        *PermissionResolution `json:"permission,omitempty"`
 	Type              string                `json:"type"`
@@ -49,6 +51,7 @@ type Frame struct {
 
 // Frame types.
 const (
+	BoxFrame               = "box_display"
 	PermissionRestoreFrame = "permission_restore"
 	PermissionFrame        = "permission"
 	HelloFrame             = "hello"
@@ -101,6 +104,7 @@ const MaxFrame = 16 << 20
 // Link is a host's stream to the server. Run keeps it connected; the send methods fail with
 // ErrNotConnected while it is not, and the caller tries again later.
 type Link struct {
+	BoxDisplay   func(context.Context, boxwire.Control)
 	Server, Host string
 	// Keys is where the host's key comes from (joining an account when it has none); a key the
 	// server refuses is forgotten there. Token is a fixed key instead, when Keys is nil.
@@ -278,6 +282,10 @@ func (l *Link) session(ctx context.Context) error {
 			return fmt.Errorf("stream: %w", err)
 		}
 		switch f.Type {
+		case BoxFrame:
+			if l.BoxDisplay != nil && f.Box != nil && boxwire.Secure(l.Server) {
+				go l.BoxDisplay(ctx, *f.Box)
+			}
 		case AckFrame:
 			l.mu.Lock()
 			ch := l.pending[f.ID]
