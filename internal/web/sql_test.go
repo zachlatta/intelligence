@@ -134,6 +134,8 @@ func TestSQLNamesTheColumnsThereAre(t *testing.T) {
 		{"names in text and comments", "SELECT nope /* agents */ FROM bots -- hosts\nWHERE slug <> 'x''workspaces'", []string{"bots: "}, []string{"agents: ", "hosts: ", "workspaces: "}},
 		{"a table", "SELECT * FROM workflow_run_steps", []string{"workflow_run_step_visits"}, []string{": id"}},
 		{"a table like none", "SELECT * FROM zzqqxx", nil, []string{"zz"}},
+		{"a hidden column", "SELECT * FROM accounts", []string{"accounts: id, username, role_name"}, []string{"password_hash"}},
+		{"beside a hidden column", "SELECT nope FROM accounts", []string{"accounts: id, username, role_name"}, []string{"password_hash"}},
 		{"another mistake", "SELECT slug FROM bots WHERE", nil, []string{"bots"}},
 		{"another schema's table", "SELECT nope FROM pg_catalog.pg_authid", nil, []string{"rolpassword"}},
 	} {
@@ -219,7 +221,14 @@ func TestEveryTableIsReadableThroughTheSQLAPI(t *testing.T) {
 		t.Fatalf("tables = %v, want hosts, host_status and schema_migrations at least", tables)
 	}
 	for _, tbl := range tables {
-		if code, r := sqlPost(t, h, q(`SELECT * FROM "`+tbl+`" LIMIT 1`)); code != http.StatusOK {
+		cols := "*"
+		if tbl == "accounts" { // the one table with a hidden column
+			cols = "id, username, role_name, created_at, password_changed_at"
+			if code, r := sqlPost(t, h, q("SELECT password_hash FROM accounts")); code != http.StatusBadRequest || !strings.Contains(r.Error, "42501") {
+				t.Errorf("the hash of a password: status %d %q, want permission denied", code, r.Error)
+			}
+		}
+		if code, r := sqlPost(t, h, q(`SELECT `+cols+` FROM "`+tbl+`" LIMIT 1`)); code != http.StatusOK {
 			t.Errorf("%s: status %d %s", tbl, code, r.Error)
 		}
 	}

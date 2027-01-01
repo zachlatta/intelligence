@@ -38,7 +38,8 @@ var (
 )
 
 // MigrationHash returns a short deterministic hex digest of all embedded migration files
-// (names and contents in apply order). Test helpers use it to key shared template databases.
+// (names and contents in apply order) and of what the read-only role cannot read. Test helpers use
+// it to key the databases that worktrees share: one with other rights is another's.
 func MigrationHash() string {
 	migrationHashOnce.Do(func() {
 		dir := Migrations()
@@ -57,6 +58,7 @@ func MigrationHash() string {
 			h.Write(data)
 			h.Write([]byte{0})
 		}
+		_, _ = fmt.Fprint(h, hiddenColumns)
 		migrationHashVal = hex.EncodeToString(h.Sum(nil))[:12]
 	})
 	return migrationHashVal
@@ -222,8 +224,22 @@ const migrationTimestamp = "20060102T1504"
 // and the bound keeps every timestamped name sorting after the legacy 0001 to 0050.
 const firstTimestampYear = 2026
 
+// hiddenColumns are the columns in the public schema that the read-only role cannot read, by table: what a password can be
+// guessed from. Everything else there it reads. The owner agreed to each: one more weakens the read-only SQL contract.
+var hiddenColumns = map[string][]string{"accounts": {"password_hash"}}
+
+// shownColumns is the list, for SQL, of table's columns that the read-only role reads; "" when there is no such table.
+func shownColumns(ctx context.Context, q Querier, table string) (string, error) {
+	var cols string
+	err := q.QueryRow(ctx, `SELECT coalesce(string_agg(quote_ident(attname), ', ' ORDER BY attnum), '') FROM pg_attribute
+		WHERE attrelid = to_regclass('public.' || quote_ident($1)) AND attnum > 0 AND NOT attisdropped AND attname <> ALL ($2)`,
+		table, hiddenColumns[table]).Scan(&cols)
+	return cols, err
+}
+
 // EnsureReadonlyRole creates or updates the login role the SQL API connects as: it can read every
-// table and view in the public schema, now and later, and its sessions are read-only by default.
+// table and view in the public schema, now and later, but for hiddenColumns, and its sessions are
+// read-only by default.
 // The pool must connect as a role that can create roles and owns the app's tables.
 func EnsureReadonlyRole(ctx context.Context, p *pgxpool.Pool, role, password string) error {
 	if role == "" || password == "" {
@@ -253,7 +269,6 @@ func EnsureReadonlyRole(ctx context.Context, p *pgxpool.Pool, role, password str
 		"ALTER ROLE " + r + " SET statement_timeout = '10s'",
 		"GRANT CONNECT ON DATABASE " + pgx.Identifier{dbName}.Sanitize() + " TO " + r,
 		"GRANT USAGE ON SCHEMA public TO " + r,
-		"GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + r,
 		"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO " + r,
 		"REVOKE CREATE ON SCHEMA public FROM PUBLIC",
 	}
@@ -262,13 +277,36 @@ func EnsureReadonlyRole(ctx context.Context, p *pgxpool.Pool, role, password str
 			return fmt.Errorf("read-only role: %w", err)
 		}
 	}
+	// At once, so that no query in between reads a hidden column. A right on the whole table would take in its hidden columns.
+	err := pgx.BeginFunc(ctx, p, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO "+r); err != nil {
+			return err
+		}
+		for table := range hiddenColumns {
+			cols, err := shownColumns(ctx, tx, table)
+			if err != nil {
+				return err
+			}
+			if cols == "" {
+				continue
+			}
+			t := pgx.Identifier{"public", table}.Sanitize()
+			if _, err := tx.Exec(ctx, "REVOKE SELECT ON "+t+" FROM "+r+"; GRANT SELECT ("+cols+") ON "+t+" TO "+r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("read-only role: %w", err)
+	}
 	return nil
 }
 
 // CheckContract verifies that all app state is readable, and only readable, by the read-only pool:
-// no table or view outside the public schema, every relation in it readable by SELECT, and no write
-// possible. And that each account reads only its own rows: every table has row-level security
-// (schema_migrations, which holds no account's rows, aside), every view reads as whoever queries
+// no table or view outside the public schema, every relation in it readable by SELECT, but for
+// hiddenColumns, which must not be, and no write possible. And that each account reads only its
+// own rows: every table has row-level security (schema_migrations, which holds no account's rows, aside), every view reads as whoever queries
 // it, and every account's role is read-only and bound by row-level security. It returns every
 // failure it finds.
 func CheckContract(ctx context.Context, owner, readonly *pgxpool.Pool) error {
@@ -290,12 +328,27 @@ func CheckContract(ctx context.Context, owner, readonly *pgxpool.Pool) error {
 		problems = append(problems, "no tables found: the database is not migrated")
 	}
 	var publicRels [][2]string
+	read := map[[2]string]string{} // what reads a relation
 	for _, rel := range rels {
 		if rel[0] != "public" {
 			problems = append(problems, fmt.Sprintf("%s.%s is outside the public schema, where the SQL API cannot see it", rel[0], rel[1]))
 			continue
 		}
 		publicRels = append(publicRels, rel)
+		cols := "*"
+		for _, hidden := range hiddenColumns[rel[1]] {
+			if cols, err = shownColumns(ctx, owner, rel[1]); err != nil {
+				return err
+			}
+			var readable bool
+			if err := readonly.QueryRow(ctx, "SELECT has_column_privilege($1, $2, 'SELECT')", pgx.Identifier{"public", rel[1]}.Sanitize(), hidden).Scan(&readable); err != nil {
+				return err
+			}
+			if readable {
+				problems = append(problems, fmt.Sprintf("read-only role can read %s.%s, which is hidden from it", rel[1], hidden))
+			}
+		}
+		read[rel] = "SELECT " + cols + " FROM " + pgx.Identifier{rel[0], rel[1]}.Sanitize() + " LIMIT 1"
 	}
 	// Fast path: pipeline all public relation SELECT checks in one round-trip.
 	// If any query fails (which aborts subsequent statements in the same batch),
@@ -303,7 +356,7 @@ func CheckContract(ctx context.Context, owner, readonly *pgxpool.Pool) error {
 	if len(publicRels) > 0 {
 		batch := &pgx.Batch{}
 		for _, rel := range publicRels {
-			batch.Queue("SELECT * FROM " + pgx.Identifier{rel[0], rel[1]}.Sanitize() + " LIMIT 1")
+			batch.Queue(read[rel])
 		}
 		br := readonly.SendBatch(ctx, batch)
 		batchFailed := false
@@ -323,8 +376,7 @@ func CheckContract(ctx context.Context, owner, readonly *pgxpool.Pool) error {
 		_ = br.Close()
 		if batchFailed {
 			for _, rel := range publicRels {
-				q := "SELECT * FROM " + pgx.Identifier{rel[0], rel[1]}.Sanitize() + " LIMIT 1"
-				r, err := readonly.Query(ctx, q)
+				r, err := readonly.Query(ctx, read[rel])
 				if err == nil {
 					for r.Next() {
 					}

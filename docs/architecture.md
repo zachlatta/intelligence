@@ -129,6 +129,10 @@ runs a query as the signed-in account's own login role, which can only SELECT, s
 the account's state can be read and none written. A host's key reads it the same way, as the key's
 account through that same role (`intelligence sql`, above): a key never widens what is read.
 
+One column is hidden from that role, `accounts.password_hash` (`hiddenColumns` in `internal/db/db.go`): a password can
+be guessed from it, and every agent that may send SQL would have it. So `SELECT * FROM accounts` is refused, and the hint
+lists the columns that can be read.
+
 Migrations are `.sql` files in `internal/db/migrations/`, applied once each in a transaction when
 the server starts and recorded by name (without `.sql`) in `schema_migrations`. Name a new one
 `YYYYMMDDTHHMM_lower_snake_description.sql`, the UTC time you write it (for example
@@ -238,7 +242,7 @@ read-only SQL token, container bot turn SQL, the MCP read tools and a bot card's
 each other. A request that waits over 250 ms for a connection is logged with the pool's name.
 
 Before each deploy the contract is checked (`db.CheckContract`): every relation is in `public` and
-readable by the read-only role, which cannot write or bypass row-level security; every table but
+readable by the read-only role, without its hidden column, and that role cannot write or bypass row-level security; every table but
 `schema_migrations` has a row-level security policy; every view is `security_invoker`; and every
 account's role is read-only and bound by row-level security. The tests check it on a throwaway
 Postgres, and the server checks it against production when it starts: a server that finds it broken
@@ -294,7 +298,7 @@ The hierarchy is hosts > workspaces > agents:
 - `plan_fees` (what the owner says each subscription costs a month, its currency and renewal date),
   with the views `plan_subscriptions` (the logins the Plans summary counts) and `plan_hour_value`
   (each login's gateway use in the last full hour at API prices): Plans summary, below.
-- `accounts` (username, argon2id password hash, its role) and `host_keys` (each host's account and a hash of
+- `accounts` (username, argon2id password hash, which no query reads, its role) and `host_keys` (each host's account and a hash of
   its key). An account reads only its own.
 - `credentials`: what people, programs, bots and hosts sign in with, one row each. `kind` says which: every
   check of a token names it, since the hash of any kind of token is in the same `token_hash`
