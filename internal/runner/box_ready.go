@@ -2,7 +2,7 @@ package runner
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"path/filepath"
 	"time"
 
@@ -30,11 +30,13 @@ func (h *PersonalHost) WaitReady(ctx context.Context, a boxwire.Assignment) erro
 				c.Close()
 				return nil
 			case PhaseFailed:
-				return errors.New("personal guest startup failed")
+				return fmt.Errorf("guest startup failed: %w", ErrNoRun)
 			}
 		}
-		if running, err := h.m.cfg.Engine.Running(ctx, p.r.st.Container); err != nil || !running {
-			return errors.New("personal guest exited before readiness")
+		if running, err := h.m.cfg.Engine.Running(ctx, p.r.st.Container); err != nil {
+			return err
+		} else if !running {
+			return fmt.Errorf("guest exited before readiness: %w", ErrNoRun)
 		}
 		select {
 		case <-ctx.Done():

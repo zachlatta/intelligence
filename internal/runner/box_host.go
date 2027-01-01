@@ -233,7 +233,7 @@ func (h *PersonalHost) Stop(ctx context.Context, a boxwire.Assignment) (string, 
 	if err = m.cfg.Network.Remove(ctx, a.ID); err != nil {
 		return "", err
 	}
-	if err := os.RemoveAll(filepath.Join(root, strconv.Itoa(a.Generation))); err != nil {
+	if err := removeRunDir(filepath.Join(root, strconv.Itoa(a.Generation))); err != nil {
 		return "", err
 	}
 	// Compute is stopped even when local storage cannot be read. An empty
@@ -265,12 +265,12 @@ func (h *PersonalHost) remove(a boxwire.Assignment) (string, error) {
 		}
 		for _, entry := range entries {
 			if _, err := strconv.Atoi(entry.Name()); err == nil && entry.IsDir() {
-				if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+				if err := removeRunDir(filepath.Join(root, entry.Name())); err != nil {
 					return "", err
 				}
 			}
 		}
-		return a.Manifest, os.RemoveAll(trash)
+		return a.Manifest, removeRunDir(trash)
 	}
 	if _, err := os.Lstat(work); os.IsNotExist(err) {
 		b, err := os.ReadFile(receipt)
@@ -357,7 +357,7 @@ func (h *PersonalHost) Watch(ctx context.Context) {
 				}
 				wg.Go(func() {
 					defer pending.Delete(job.ID)
-					h.reconcile(ctx, job)
+					h.Reconcile(ctx, job)
 				})
 			}
 		}
@@ -369,7 +369,7 @@ func (h *PersonalHost) Watch(ctx context.Context) {
 	}
 }
 
-func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
+func (h *PersonalHost) Reconcile(ctx context.Context, a boxwire.Assignment) {
 	result := boxwire.Report{ID: a.ID, Generation: a.Generation}
 	var err error
 	switch a.Phase {
@@ -394,7 +394,7 @@ func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
 	case "starting", "running":
 		result.Phase = "failed"
 		if err = h.Start(ctx, a); err != nil {
-			if serverAway(err) {
+			if !boxRefused(err) {
 				return
 			}
 			break
@@ -409,17 +409,19 @@ func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
 			err := h.WaitReady(probe, a)
 			cancel()
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && time.Since(a.Placed) < h.m.cfg.ReadyTimeout {
+				if !boxRefused(err) {
 					return
 				}
 				break
 			}
 		}
-		if ok, err := h.m.cfg.Engine.Running(ctx, r.st.Container); err != nil || !ok {
+		if ok, err := h.m.cfg.Engine.Running(ctx, r.st.Container); err != nil {
+			return
+		} else if !ok {
 			break
 		}
 		if err = h.m.renew(ctx, r); err != nil {
-			if serverAway(err) {
+			if !boxRefused(err) {
 				return
 			}
 			break
@@ -432,4 +434,20 @@ func (h *PersonalHost) reconcile(ctx context.Context, a boxwire.Assignment) {
 		return
 	}
 	_ = h.m.api.post(ctx, "/api/boxes/report", "", result, nil)
+}
+
+// A failed observation isn't an observation of failure. Only a definitive
+// rejection or a confirmed guest exit may end the credential epoch.
+func boxRefused(err error) bool {
+	if errors.Is(err, ErrNoRun) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Status {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusGone:
+			return true
+		}
+	}
+	return false
 }

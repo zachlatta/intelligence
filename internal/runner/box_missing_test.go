@@ -14,7 +14,7 @@ func TestBoxStopMissingStorage(t *testing.T) {
 	h := g.m.PersonalBoxes()
 	defer h.Close()
 	a := boxwire.Assignment{ID: testShell, Generation: 2, Phase: "stopping"}
-	h.reconcile(t.Context(), a)
+	h.Reconcile(t.Context(), a)
 	if g.called("/api/boxes/report") != 1 {
 		t.Fatal("lost disk stranded stopped compute")
 	}
