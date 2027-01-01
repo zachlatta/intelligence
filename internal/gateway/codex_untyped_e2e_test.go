@@ -347,14 +347,14 @@ func TestCodexUntypedStreamIsCounted(t *testing.T) {
 	}
 	var loginIn, loginOut, loginReasoning, loginCR, loginCW int64
 	if err := rig.f.d.Owner.QueryRow(ctx, `SELECT sum(input_tokens)::bigint, sum(output_tokens)::bigint, sum(reasoning_tokens)::bigint,
-		sum(cache_read_tokens)::bigint, sum(cache_write_tokens)::bigint FROM login_llm_usage_hourly WHERE provider = 'codex'`).Scan(&loginIn,
+		sum(cache_read_tokens)::bigint, sum(cache_write_tokens)::bigint FROM gateway_requests WHERE provider = 'codex' AND login_id IS NOT NULL`).Scan(&loginIn,
 		&loginOut, &loginReasoning, &loginCR, &loginCW); err != nil {
 		t.Fatal(err)
 	}
 	n := int64(2 * len(modes))
 	if loginIn != n*(untypedInput-untypedCached-untypedWritten) || loginOut != n*untypedOutput || loginReasoning != n*untypedReasoning ||
 		loginCR != n*untypedCached || loginCW != n*untypedWritten {
-		t.Errorf("login_llm_usage_hourly: in=%d out=%d reasoning=%d cr=%d cw=%d", loginIn, loginOut, loginReasoning, loginCR, loginCW)
+		t.Errorf("the login's use: in=%d out=%d reasoning=%d cr=%d cw=%d", loginIn, loginOut, loginReasoning, loginCR, loginCW)
 	}
 	rig.noSecrets(t)
 }

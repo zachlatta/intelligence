@@ -253,34 +253,27 @@ func TestGatewayRequestAgentsReconcile(t *testing.T) {
 	code, res = sqlPost(t, f.h, q(`WITH g AS (
 			SELECT run_id, login_id, count(*) AS n, sum(input_tokens + cache_write_tokens + cache_read_tokens + output_tokens) AS tok
 			FROM gateway_requests GROUP BY run_id, login_id),
-		a AS (SELECT run_id, login_id, sum(requests) AS n, sum(total_tokens) AS tok,
-			sum(requests_guest_reported + requests_ambiguous + requests_unknown) AS parts,
-			sum(tokens_guest_reported + tokens_ambiguous + tokens_unknown) AS tok_parts
-			FROM gateway_attribution_totals GROUP BY run_id, login_id)
-		SELECT count(*) FILTER (WHERE g.n IS DISTINCT FROM a.n OR g.tok IS DISTINCT FROM a.tok OR a.n <> a.parts OR a.tok <> a.tok_parts),
+		a AS (SELECT run_id, login_id, count(*) AS n, sum(total_tokens) AS tok,
+			count(*) FILTER (WHERE agent_evidence IN ('guest_reported', 'ambiguous', 'unknown')) AS parts
+			FROM gateway_request_agents GROUP BY run_id, login_id)
+		SELECT count(*) FILTER (WHERE g.n IS DISTINCT FROM a.n OR g.tok IS DISTINCT FROM a.tok OR a.n <> a.parts),
 			count(*) FROM g FULL JOIN a ON coalesce(a.run_id::text, '') = coalesce(g.run_id::text, '') AND coalesce(a.login_id::text, '') = coalesce(g.login_id::text, '')`))
 	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != 0.0 || res.Rows[0][1] != 4.0 {
 		t.Fatalf("totals do not reconcile: %d %v %s", code, res.Rows, res.Error)
 	}
 
-	// The run's use by agent: the builder's retried attempt counts as a request and a failover,
-	// and the run's total is whole.
-	code, res = sqlPost(t, f.h, q(`SELECT coalesce(agent_id, unknown_reason), requests, failovers, failed_requests, total_tokens
-		FROM run_gateway_agent_usage WHERE run_id = '`+l.id+`' AND provider = 'claude' AND agent_evidence = 'guest_reported' ORDER BY 1`))
+	// The run's use by agent: the builder's retried attempt counts as a request and a failover.
+	code, res = sqlPost(t, f.h, q(`SELECT agent_id, count(*), count(failover_from), count(*) FILTER (WHERE status >= 400), sum(total_tokens)::bigint
+		FROM gateway_request_agents WHERE run_id = '`+l.id+`' AND provider = 'claude' AND agent_evidence = 'guest_reported' GROUP BY 1 ORDER BY 1`))
 	if code != http.StatusOK {
-		t.Fatalf("run_gateway_agent_usage: %d %s", code, res.Error)
+		t.Fatalf("use by agent: %d %s", code, res.Error)
 	}
 	got = got[:0]
 	for _, r := range res.Rows {
 		got = append(got, rowText(r))
 	}
 	if want := "builder-1 3 1 1 3003|orch-1 2 0 0 112|reviewer-1 1 0 0 301"; strings.Join(got, "|") != want {
-		t.Fatalf("run_gateway_agent_usage %v, want %s", got, want)
-	}
-	code, res = sqlPost(t, f.h, q(`SELECT (SELECT sum(total_tokens) FROM run_gateway_agent_usage WHERE run_id = '`+l.id+`')
-		= (SELECT sum(input_tokens + output_tokens) FROM gateway_requests WHERE run_id = '`+l.id+`')`))
-	if code != http.StatusOK || res.Rows[0][0] != true {
-		t.Fatalf("run total: %d %v %s", code, res.Rows, res.Error)
+		t.Fatalf("use by agent %v, want %s", got, want)
 	}
 
 	// Roles survive the restart: orch-1 stays the orchestrator it was when it reported.

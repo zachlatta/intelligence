@@ -638,7 +638,7 @@ func TestRequestListKeepsScheduleAndFreshAnswer(t *testing.T) {
 	t.Parallel()
 	f, m, _ := scheduledRequest(t, true)
 	if f.count(`SELECT count(*) FROM public.bot_request_facts_for(ARRAY[$1::bigint], false) list
- JOIN bot_requests_set_for_later page USING (asked_message_id)
+ JOIN bot_pending_requests page USING (asked_message_id)
  WHERE list.set_for_later_at=page.set_for_later_at AND list.ended_by_kind IS NULL`, m.ID) != 1 {
 		t.Fatal("list lost the scheduled result")
 	}

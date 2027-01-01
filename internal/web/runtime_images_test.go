@@ -87,8 +87,8 @@ func TestRuntimeImagePublish(t *testing.T) {
 		t.Errorf("no gateway CA: %d %s, want 400 naming it", rec.Code, rec.Body)
 	}
 	var n int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM runtime_image_models WHERE digest = $1`, res.Digest).Scan(&n); err != nil || n != 3 {
-		t.Errorf("runtime_image_models rows = %d (%v), want 3", n, err)
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM runtime_images, jsonb_array_elements(catalog) p, jsonb_array_elements(p -> 'models') WHERE digest = $1`, res.Digest).Scan(&n); err != nil || n != 3 {
+		t.Errorf("the catalog lists %d models (%v), want 3", n, err)
 	}
 }
 

@@ -29,7 +29,7 @@ func TestStreamStoresWorkspaceDiffs(t *testing.T) {
 	if ack := b.call(hostclient.Frame{Type: hostclient.DiffFrame, Diff: &hostclient.WorkspaceDiff{}}); ack.Error == "" {
 		t.Error("a diff without a workspace was accepted")
 	}
-	code, r := sqlPost(t, h, q("SELECT path, additions, deletions FROM workspace_diff_files WHERE workspace_id = 'w-app'"))
+	code, r := sqlPost(t, h, q("SELECT f->>'path' FROM workspace_diffs, jsonb_array_elements(files) f WHERE workspace_id = 'w-app'"))
 	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != "login.go" {
 		t.Errorf("status %d, rows %v, %s", code, r.Rows, r.Error)
 	}

@@ -81,8 +81,8 @@ func writeMixedTranscript(t *testing.T, home, provider, session string, archived
 //     on the exact gate step BEFORE its verdict is recorded.
 //   - Submitted sessions and final delivered transcripts match all 7 expected agents (including
 //     decoded native Gemini plugin sessions and archived Codex rollout transcripts).
-//   - Missing, late, and conflicting gateway claims stay visible in gateway_request_agents and
-//     reconcile totals in gateway_attribution_totals.
+//   - Missing, late, and conflicting gateway claims stay visible in gateway_request_agents, and its
+//     totals are gateway_requests' own.
 func TestV2MixedProviderSevenAgentEndToEnd(t *testing.T) {
 	t.Parallel()
 	g := newV2Rig(t)

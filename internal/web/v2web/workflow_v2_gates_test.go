@@ -83,8 +83,8 @@ func TestV2GateAttestations(t *testing.T) {
 		t.Fatalf("attestations at the build's commit: %q", got)
 	}
 	var observations int
-	if err := g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_test_results
- WHERE run_id=$1 AND step=1 AND source='gate' AND check_result='pass' AND result='missing' AND test_key IS NULL`, run).Scan(&observations); err != nil || observations != 2 {
+	if err := g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_test_attempts, jsonb_array_elements(checks) c
+ WHERE run_id=$1 AND step=1 AND source='gate' AND c->>'verdict'='pass' AND coalesce(c->>'state','missing')='missing' AND c->'tests' IS NULL`, run).Scan(&observations); err != nil || observations != 2 {
 		t.Fatalf("gate diagnostics %d: %v", observations, err)
 	}
 	var builders []string

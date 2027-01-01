@@ -365,7 +365,7 @@ func TestRunEnvironmentRoutes(t *testing.T) {
 	for _, phase := range []string{"services", "setup", "check"} {
 		post("/api/v2/runs/"+runs[0]+"/container", "", map[string]any{"container_id": "c", "generation": 1, "phase": phase}, http.StatusOK)
 		var state string
-		if err := d.Owner.QueryRow(t.Context(), `SELECT state FROM run_liveness WHERE run_id = $1`, runs[0]).Scan(&state); err != nil || state != "starting" {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT state FROM run_liveness_at($1, now())`, runs[0]).Scan(&state); err != nil || state != "starting" {
 			t.Fatalf("in %s the run is %q (%v)", phase, state, err)
 		}
 	}

@@ -51,9 +51,9 @@ func TestRecordDiffKeepsEachWorkspacesLatest(t *testing.T) {
 		t.Errorf("w1's diff: %d files, +%d, %v, %v", files, adds, paths, ok)
 	}
 	var lines int
-	if err := r.p.QueryRow(ctx, `SELECT sum(jsonb_array_length(h -> 'lines'))::int FROM workspace_diff_files f,
-		jsonb_array_elements(f.hunks) h WHERE host = 'host-1' AND workspace_id = 'w1' AND path = 'main.go'`).Scan(&lines); err != nil || lines != 2 {
-		t.Errorf("workspace_diff_files: %d lines, %v", lines, err)
+	if err := r.p.QueryRow(ctx, `SELECT sum(jsonb_array_length(h -> 'lines'))::int FROM workspace_diffs d,
+		jsonb_array_elements(d.files) f, jsonb_array_elements(f -> 'hunks') h WHERE host = 'host-1' AND workspace_id = 'w1' AND f ->> 'path' = 'main.go'`).Scan(&lines); err != nil || lines != 2 {
+		t.Errorf("w1's hunks: %d lines, %v", lines, err)
 	}
 
 	refused := hostclient.WorkspaceDiff{WorkspaceID: "w2", Directory: "/w/docs", CollectedAt: t1, Error: "Not a git repository: /w/docs"}

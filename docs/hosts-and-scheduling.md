@@ -347,8 +347,8 @@ Every host measures itself (`internal/resources`) and sends each finished minute
 
 The server keeps 90 days of minutes (OOM kills are kept). `host_current` is each host's newest
 minute (with `load1_per_cpu`, `cpu_steal_avg_pct`, `cpu_steal_max_pct`, and `cpu_exec_avg_pct`);
-`host_days` and `agent_days` sum days (`host_days` has the day's executing and stolen CPU, highest
-load, fullest home filesystem, busiest disk and bytes read and written).
+`host_days` sums days (the day's executing and stolen CPU, highest load, fullest home filesystem,
+busiest disk and bytes read and written).
 
 ### Host capacity
 

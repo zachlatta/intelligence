@@ -85,7 +85,7 @@ func TestGenerationMigrationUpgradesThePreviousSchemaWithoutBackfill(t *testing.
 	}
 	totals := func() (n, tokens int64) {
 		t.Helper()
-		if err := d.Owner.QueryRow(ctx, `SELECT sum(requests)::bigint, sum(total_tokens)::bigint FROM gateway_attribution_totals WHERE run_id = $1`, run).Scan(&n, &tokens); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT count(*), sum(total_tokens)::bigint FROM gateway_request_agents WHERE run_id = $1`, run).Scan(&n, &tokens); err != nil {
 			t.Fatal(err)
 		}
 		return n, tokens
@@ -119,9 +119,8 @@ func TestGenerationMigrationUpgradesThePreviousSchemaWithoutBackfill(t *testing.
 	}
 	var ckReq, ckTok int64
 	var agent *string
-	if err := d.Owner.QueryRow(ctx, `SELECT requests_checkpoint, tokens_checkpoint,
-		(SELECT agent_id FROM gateway_request_agents WHERE generation_kind = 'checkpoint')
-		FROM gateway_attribution_totals WHERE run_id = $1 AND provider = 'antigravity'`, run).Scan(&ckReq, &ckTok, &agent); err != nil ||
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*), sum(total_tokens)::bigint, max(agent_id)
+		FROM gateway_request_agents WHERE run_id = $1 AND provider = 'antigravity' AND generation_kind = 'checkpoint'`, run).Scan(&ckReq, &ckTok, &agent); err != nil ||
 		ckReq != 1 || ckTok != 42 || agent != nil {
 		t.Fatalf("checkpoint: %d %d %v (%v)", ckReq, ckTok, agent, err)
 	}

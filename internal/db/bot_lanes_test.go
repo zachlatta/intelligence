@@ -101,7 +101,7 @@ func TestBotLanesMigrationUpgradesALiveBotAndCanBeReverted(t *testing.T) {
 	}
 }
 
-// Another account reads none of a bot's conflicts, unsaved files or threads' status.
+// Another account reads none of a bot's conflicts or unsaved files.
 func TestBotLaneRelationsAreSiloed(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -114,7 +114,7 @@ func TestBotLaneRelationsAreSiloed(t *testing.T) {
 		INSERT INTO bot_file_conflicts (account_id, bot_id, turn_id, path, kind) SELECT 1, bot_id, id, 'MEMORY.md', 'both_edited' FROM tu`); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"bot_file_conflicts", "bot_unsaved_files", "bot_thread_status"} {
+	for _, rel := range []string{"bot_file_conflicts", "bot_unsaved_files"} {
 		var a, b int
 		if err := ann.QueryRow(ctx, "SELECT count(*) FROM "+rel).Scan(&a); err != nil || a != 1 {
 			t.Errorf("ann reads %d of %s (%v), want their own", a, rel, err)

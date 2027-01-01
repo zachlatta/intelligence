@@ -253,25 +253,20 @@ func TestActivityHistoryEstimates(t *testing.T) {
 }
 
 // etaQueries counts the statements a pool sends that estimate a run's ETA from its workflow's
-// history, and those that read workflow_run_step_times, which aggregates every run's step visits
-// whatever the query filters on.
-type etaQueries struct{ history, views atomic.Int64 }
+// history.
+type etaQueries struct{ history atomic.Int64 }
 
 func (c *etaQueries) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	if strings.Contains(d.SQL, "percentile_cont") {
 		c.history.Add(1)
-	}
-	if strings.Contains(d.SQL, "workflow_run_step_times") {
-		c.views.Add(1)
 	}
 	return ctx
 }
 
 func (c *etaQueries) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// A status move answers in one history query, however many steps remain, and never aggregates
-// every run's step visits (workflow_run_step_times), which took about 0.7 s per remaining step in
-// production. Its estimate is still the one those views give.
+// A status move answers in one history query, however many steps remain. Its estimate is the one the
+// runs' step visits (workflow_run_step_visits) give.
 func TestActivityHistoryEstimateIsOneQuery(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -328,9 +323,9 @@ func TestActivityHistoryEstimateIsOneQuery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// what the step views say: per remaining machine step, the median of this repo's completed
+	// what the step visits say: per remaining machine step, the median of this repo's completed
 	// samples, or of all repos' when this repo has none for that step
-	viewETA := func(repo string) float64 {
+	visitsETA := func(repo string) float64 {
 		t.Helper()
 		var total float64
 		for i := 0; i < len(def.Steps); i++ {
@@ -339,11 +334,12 @@ func TestActivityHistoryEstimateIsOneQuery(t *testing.T) {
 			}
 			var seconds *float64
 			if err := d.Owner.QueryRow(t.Context(), `WITH samples AS (
-				SELECT extract(epoch from t.time_spent)::double precision AS seconds, h.repo=$3 AS same_repo
-				FROM workflow_run_step_times t JOIN workflow_runs h ON h.id=t.run_id
-				WHERE h.workflow_id=$1 AND h.id<>$4 AND h.status='succeeded' AND t.step_id=$2 AND NOT t.current
+				SELECT extract(epoch from sum(s.ended_at-s.started_at))::double precision AS seconds, h.repo=$3 AS same_repo
+				FROM workflow_run_step_visits s JOIN workflow_runs h ON h.id=s.run_id
+				WHERE h.workflow_id=$1 AND h.id<>$4 AND h.status='succeeded' AND s.step=$2
+				GROUP BY h.id HAVING bool_and(s.ended_at IS NOT NULL)
 			), chosen AS (SELECT * FROM samples WHERE same_repo OR NOT EXISTS(SELECT 1 FROM samples WHERE same_repo))
-			SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY seconds) FROM chosen`, wid, def.Steps[i].ID, repo, run).Scan(&seconds); err != nil {
+			SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY seconds) FROM chosen`, wid, i, repo, run).Scan(&seconds); err != nil {
 				t.Fatal(err)
 			}
 			if seconds == nil {
@@ -357,15 +353,12 @@ func TestActivityHistoryEstimateIsOneQuery(t *testing.T) {
 		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET repo=$2 WHERE id=$1`, run, repo); err != nil {
 			t.Fatal(err)
 		}
-		history, views := counts.history.Load(), counts.views.Load()
+		history := counts.history.Load()
 		if code, msg := move(t, h, key, run, map[string]string{"move": "status", "now": "Building"}); code != 200 {
 			t.Fatalf("%d %s", code, msg)
 		}
 		if n := counts.history.Load() - history; n != 1 {
 			t.Fatalf("repo %s: %d history queries for one status move, want 1", repo, n)
-		}
-		if n := counts.views.Load() - views; n != 0 {
-			t.Fatalf("repo %s: a status move read workflow_run_step_times %d times", repo, n)
 		}
 		var got float64
 		var estimated bool
@@ -373,9 +366,9 @@ func TestActivityHistoryEstimateIsOneQuery(t *testing.T) {
 			FROM workflow_runs WHERE id=$1`, run).Scan(&got, &estimated); err != nil {
 			t.Fatal(err)
 		}
-		want := viewETA(repo)
+		want := visitsETA(repo)
 		if !estimated || got < want-1 || got > want+1 {
-			t.Fatalf("repo %s: ETA %v s (estimated %v), the step views say %v s", repo, got, estimated, want)
+			t.Fatalf("repo %s: ETA %v s (estimated %v), the step visits say %v s", repo, got, estimated, want)
 		}
 	}
 }

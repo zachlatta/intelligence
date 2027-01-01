@@ -42,12 +42,12 @@ one for a wrong table the names most like it: correct the query from it.
 | Sent answer messages and review status | `workflow_run_answers` |
 | Steered requests, no-answer-needed reasons, pre-recording (legacy) runs | `workflow_run_answer_resolutions` |
 | Each run's first checked answer, own or through runs it steered to | `workflow_run_answer_status` (answered_at, answered_via, resolution) |
-| Expected requests overdue without a checked answer (excludes canceled, not-needed, legacy) | `workflow_runs_unanswered` (includes has_unchecked_sends, steered_to) |
+| Expected requests overdue without a checked answer | `workflow_run_answer_status` (`answered_at IS NULL`, steered_to) joined to `workflow_runs`; query below |
 | Runs that owed an answer and ended failed or canceled without one, not retried or settled (the Needs you list) | `workflow_runs_ended_unanswered` (nothing_ran: no agent started) |
 | Live checks still owed after a landing: what, who and by when | `workflow_live_checks_open` (`overdue`); every check and its result: `workflow_run_live_checks` |
 | What a run said of commits it did not land itself | `workflow_run_landing_answers` |
 | Deliverables a run claimed before changing or publishing them | `workflow_run_claims` |
-| Run events, agents, step durations | `workflow_run_events`, `workflow_run_agents`, `workflow_run_step_times` |
+| Run events, agents, step durations | `workflow_run_events`, `workflow_run_agents`, `workflow_run_step_visits` (one row each time a run was on a step; `ended_at` is NULL while it is) |
 | Who sent a run's input: an MCP token or an API key | `workflow_run_events.mcp_token_id`, `api_key_id` (kind `input`) |
 | Prefilled suggestions and drafted ask replies, and which still wait on the human | `workflow_prefills` (filter `active`; `source` is `mcp`) |
 | Synced transcript metadata and full entries | `transcripts`, `transcript_entries` |
@@ -55,9 +55,9 @@ one for a wrong table the names most like it: correct the query from it.
 | Schedules that a host's own Paseo daemon has (recurring work runs as workflow schedules) | `hosts.engine_schedules` (`id`, `name`, `status`, `provider`, `next_run_at` of each) |
 | Workflow schedules, their firings, V2 end requests, and which wait for approval | `workflow_schedules`, `workflow_schedule_status`, `workflow_schedule_firings`, `workflow_schedule_end_requests` |
 | Whether each workflow schedule slot of the last 30 days ran on time, and why not | `workflow_schedule_slots` (`outcome`, `cause`, `reason`), `workflow_schedule_periods` |
-| Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_days`, `usage_current`, `workspace_diff_files` |
+| Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_minutes`, `usage_current`, `workspace_diffs` (`files`, a JSON array) |
 | What a succeeded V2 run costs by workflow, provider, model and agent role, last 7 days, and which pair costs over twice the others | `succeeded_run_costs` (`outlier`; NULL: nothing to compare with) |
-| Where ended runs' tokens and cost went (succeeded, canceled, failed, over their cap, carried on by another run) | `ended_run_spend` (pick one `window_hours`: 24, 72 or 168) |
+| Where ended runs' tokens and cost went (succeeded, canceled, failed) | `run_llm_usage` joined to `workflow_runs`; query below |
 | Released features (What's New), newest first by `published_at`, and which this account has not seen | `whats_new`, `whats_new_unseen` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
 | Weekly cards closed without owner action, by Monday UTC week of closure | `needs_you_weekly` (zero if absent), `needs_you_history` for individual outcomes |
@@ -284,8 +284,12 @@ ORDER BY r.requested_at DESC, r.id LIMIT 50
 Find overdue expected requests, including ones with only unchecked sends:
 
 ```sql
-SELECT id, requested_at, answer_expected, status, has_unchecked_sends
-FROM workflow_runs_unanswered ORDER BY requested_at, id LIMIT 50
+SELECT r.id, r.requested_at, r.status, s.steered_to,
+       EXISTS (SELECT 1 FROM workflow_run_answers a WHERE a.run_id = r.id AND NOT a.checked) AS has_unchecked_sends
+FROM workflow_runs r JOIN workflow_run_answer_status s ON s.id = r.id
+WHERE r.answer_expected AND r.status <> 'canceled' AND r.requested_at < now() - interval '30 minutes'
+  AND s.answered_at IS NULL AND coalesce(s.resolution, '') NOT IN ('not_needed', 'legacy')
+ORDER BY r.requested_at, r.id LIMIT 50
 ```
 
 Read all sends from `workflow_run_answers` to inspect unchecked messages as well.
@@ -307,20 +311,19 @@ SELECT name, owner, state, waits_on, head, runs_behind, needs_owner, status_text
 FROM workflow_runs_in_flight ORDER BY state, runs_behind DESC LIMIT 100
 ```
 
-How much of the last week's token spend went to runs that succeeded (`ended_run_spend` has a row for
-each workflow, runtime and window). Replaced runs' tokens are part of the canceled ones, and those of
-runs that ended over their cap are in the other three too, so never add either. V1 runs
-(`runtime = 'paseo'`) have no gateway attribution: their tokens are NULL, which is unknown, not zero.
-Costs are list-price estimates of the priced tokens; `unpriced_tokens` says how many are missing:
+Where the last week's token spend went, by how each run ended. V1 runs (`runtime = 'paseo'`) have no
+gateway attribution: their tokens are NULL, which is unknown, not zero. Costs are list-price estimates
+of the priced tokens; `unpriced_tokens` says how many are missing:
 
 ```sql
-SELECT runtime, sum(runs) AS runs, sum(tokens) AS tokens,
-       round(sum(succeeded_tokens) / nullif(sum(tokens), 0), 4) AS succeeded_share,
-       sum(canceled_tokens) AS canceled_tokens, sum(replaced_tokens) AS of_which_replaced,
-       sum(failed_tokens) AS failed_tokens, sum(over_cap_tokens) AS over_cap_tokens,
-       sum(est_cost_usd) AS est_cost_usd, sum(unpriced_tokens) AS unpriced_tokens
-FROM ended_run_spend WHERE window_hours = 168
-GROUP BY runtime ORDER BY runtime
+SELECT r.runtime, r.status, count(DISTINCT r.id) AS runs,
+       sum(u.input_tokens + u.cache_write_tokens + u.cache_read_tokens + u.output_tokens) AS tokens,
+       sum(u.est_cost_usd) AS est_cost_usd,
+       sum(u.input_tokens + u.cache_write_tokens + u.cache_read_tokens + u.output_tokens)
+         FILTER (WHERE u.est_cost_usd IS NULL) AS unpriced_tokens
+FROM workflow_runs r LEFT JOIN run_llm_usage u ON u.run_id = r.id
+WHERE r.finished_at > now() - interval '7 days'
+GROUP BY r.runtime, r.status ORDER BY r.runtime, r.status
 ```
 
 Find live and retained agents by host and literal title substring:

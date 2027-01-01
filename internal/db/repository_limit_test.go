@@ -63,8 +63,8 @@ func TestARepositorysOpenRunsAgainstWhatItLands(t *testing.T) {
 	}
 	want := func(what, repo, row string) {
 		t.Helper()
-		if got := f.text(`SELECT coalesce((SELECT concat_ws(' ', open_runs, runs_waiting_for_runs, landed_runs, coalesce(run_limit::text, 'none'), "full")
-			FROM repository_open_runs WHERE repository = 'host-1:' || $1), 'no row')`, repo); got != row {
+		if got := f.text(`SELECT coalesce((SELECT concat_ws(' ', open_runs, runs_waiting_for_runs, landed_runs, coalesce(run_limit::text, 'none'), coalesce(open_runs >= run_limit, false))
+			FROM repository_open_runs_at(now()) WHERE repository = 'host-1:' || $1), 'no row')`, repo); got != row {
 			t.Errorf("%s: open, waiting for runs, landed, limit, full = %q, want %q", what, got, row)
 		}
 	}
@@ -112,7 +112,7 @@ func TestOpenRunsAreCountedByIndex(t *testing.T) {
 	f.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, text)
 		SELECT r.id, 1, now() - interval '1 hour', CASE WHEN k = 1 AND r.finished_at IS NOT NULL THEN 'landed' ELSE 'status' END, 'x' FROM workflow_runs r, generate_series(1, 50) k`)
 	f.exec(`ANALYZE workflow_runs, workflow_run_events`)
-	rows, err := f.d.Owner.Query(ctx, `EXPLAIN SELECT * FROM repository_open_runs`)
+	rows, err := f.d.Owner.Query(ctx, `EXPLAIN SELECT * FROM repository_open_runs_at(now())`)
 	if err != nil {
 		t.Fatal(err)
 	}

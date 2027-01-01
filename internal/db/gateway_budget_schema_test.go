@@ -7,7 +7,7 @@ import (
 )
 
 // Gateway token caps: each igt_ carries cap_tokens; a run's token counts the whole run, a
-// host-scoped token itself; the views show use against the cap, and each workflow's baseline.
+// host-scoped token itself; the views show a token's use against its cap, and each workflow's baseline.
 func TestGatewayBudgetViews(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -52,15 +52,6 @@ func TestGatewayBudgetViews(t *testing.T) {
 		t.Errorf("host token budget = %s cap %d used %d remaining %d over %v", scope, capTokens, used, remaining, over)
 	}
 
-	var live int
-	var hard bool
-	if err := ann.QueryRow(ctx, `SELECT cap_tokens, used_tokens, over_cap, live_credentials, gateway_revoked_hard
-		FROM run_gateway_budgets WHERE run_id = $1`, r.run).Scan(&capTokens, &used, &over, &live, &hard); err != nil {
-		t.Fatal(err)
-	}
-	if capTokens != 5_000_000 || used != 5_000_500 || !over || live != 1 || hard {
-		t.Errorf("run_gateway_budgets = cap %d used %d over %v live %d hard %v", capTokens, used, over, live, hard)
-	}
 	if got := strings1(t, bob, "SELECT credential_id::text FROM gateway_token_budgets WHERE credential_id = '"+hostTok+"'"); len(got) != 0 {
 		t.Errorf("bob reads ann's token budget %v", got)
 	}

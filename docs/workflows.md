@@ -1232,25 +1232,22 @@ spawning an LLM orchestrator (`orchestrator_id` stays empty, zero orchestrator t
 
 #### Test observations (V2)
 
-`workflow_test_results` is an account-scoped SQL view of diagnostic evidence.
-A row identifies a run and its zero-based step, an invocation (`attempt`), a
-`try_no` within it, a check and, when available, a top-level Go test. For example,
-to find failures and reruns of a particular test on a run, replace the UUID and
-the package path and function name below.
+`workflow_test_attempts` has one row for each invocation that ran tests (`attempt`), with its run
+and zero-based step: diagnostic evidence, readable with SQL. `checks` is a JSON array of its checks, each with its
+`verdict`, its `try` within the invocation, and the top-level Go tests it named. A test's key is the
+SHA-256 of its package path, a slash and its name. For example, a run's results:
 
 ```sql
-SELECT run_id, step, source, recorded_at, attempt, try_no, check_no, test_no,
-       check_key, check_result, test_key, result, reason, coverage
-FROM workflow_test_results
-WHERE account_id = (SELECT current_account_id())
-  AND run_id = '11111111-1111-4111-8111-111111111111'
-  AND step BETWEEN 2 AND 6
-  AND recorded_at >= now() - interval '7 days'
-  AND (test_key IS NULL OR test_key = encode(sha256(convert_to(
-      'example.org/demo/TestRead', 'UTF8')), 'hex'))
-ORDER BY recorded_at DESC, attempt, try_no, check_no, test_no
-LIMIT 200;
+SELECT a.recorded_at, a.source, a.step, c ->> 'check' AS check_key, c ->> 'verdict' AS check_result,
+       t ->> 'key' AS test_key, coalesce(t ->> 'result', c ->> 'state', 'missing') AS result
+FROM workflow_test_attempts a
+LEFT JOIN LATERAL jsonb_array_elements(a.checks) c ON true
+LEFT JOIN LATERAL jsonb_array_elements(c -> 'tests') t ON true
+WHERE a.run_id = '11111111-1111-4111-8111-111111111111'
+ORDER BY a.recorded_at DESC LIMIT 200;
 ```
+
+A merge train's row has no `run_id`: it is of the members in `train_requests` (`repo_land_requests.id`).
 
 - **Agent tests.** In new V2 containers for this repository, the agent PATH
   wraps `go test`. It reports the start through the run socket before starting
@@ -1267,25 +1264,23 @@ LIMIT 200;
 - **Automatic work.** A gate uses the command's step, a land the request's
   step and a container train each member's step at assignment. Attempts use
   command IDs, including on redelivery. A land retains earlier tries even
-  when the base moves. A train shares one observation among members. Count
-  it once by attempt, try, check and test position. Try 1 is the train, 2 the
+  when the base moves. A train has one row for all its members. Try 1 is the train, 2 the
   base probe and later probes test prefixes. Probes do not attribute failures
   to individual changes. A replacement train gets a new command ID.
-- **Interpretation.** `check_result` is the enclosing process or check status.
+- **Interpretation.** `verdict` is the enclosing process or check status.
   Only a paired Go run and terminal event in a finished package yields a
   test result. Automatic commands keep their existing arguments. A direct
   `go test -json` check with simple arguments can provide named results.
-  Shell scripts, ordinary text and truncated tails cannot. A null test key
-  means no individual evidence. `missing`, `unknown`, `cached`, `skipped`,
-  `truncated` and `no_tests` never imply a passing test. Coverage applies to
+  Shell scripts, ordinary text and truncated tails cannot. A check without
+  `tests` has no individual evidence. `missing`, `unknown`, `cached`, `skipped`,
+  `truncated` and `no_tests` never imply a passing test. A check's `state` applies to
   the whole invocation, so a truncated report may contain some complete
-  results. A repeated test within a command has a separate `test_no`.
+  results. A test repeated within a command is listed again.
 - **Bounds and trust.** Each run accepts up to 256 agent attempts with 8192
   results apiece. Automatic checks keep up to 48 results per check, favoring
-  failures. Test keys hash the full package path, slash and top-level name.
-  Subtest names are discarded. Check keys use fixed labels or a digest.
-  Reasons are fixed categories. No command, output, session transcript or
-  assertion message goes into `workflow_test_attempts`. The view supplies
+  failures. Subtest names are discarded. Check keys use fixed labels or a digest.
+  No command, output, session transcript or
+  assertion message goes into `workflow_test_attempts`. It supplies
   no evidence for sign-off or permission to land. There is no backfill.
 
 #### Gate attestations (V2)
@@ -3154,9 +3149,9 @@ Read all sends through `workflow_run_answers`, scoped to the run’s account. Wo
 run page measure asked-to-answered minutes to the first **checked** answer, with the earlier
 unchecked send time shown separately when it differs. Both pages visibly mark runs with only
 unchecked sends. Succeeded/failed runs expecting an answer are flagged when none is checked.
-`workflow_runs_unanswered` lists expected requests older than 30 minutes without a checked
-answer, including queued/starting runs, excluding canceled runs. Its `has_unchecked_sends` column
-distinguishes silence from unchecked sends. Unsent drafts never count as sends.
+A run owes an answer while `workflow_run_answer_status` has no `answered_at` for it and it expected one;
+the MCP guide (`intelligence readme`) has the query for those overdue, which tells silence from
+unchecked sends. Unsent drafts never count as sends.
 
 A run can also settle its answer without a send of its own, once, in
 `workflow_run_answer_resolutions` (an identical retry is accepted, a different one refused):
@@ -3169,13 +3164,12 @@ intelligence workflow answer --run <UUID> --not-needed '<why no answer is due>'|
 - **Steered**: the run handed its request to another run of the account (for example, a voice memo
   that steers a running deck run's agent). The other run's first checked answer sent at or after
   the handover (`--sent-at`, default now) answers it too, following chains of steers; a steer that
-  would loop is refused. Until then the run stays in `workflow_runs_unanswered`, whose
-  `steered_to` column names the run it waits on.
+  would loop is refused. Until then the run is unanswered, and `steered_to` names the run it waits on.
 - **Not needed**: the input was not a request (a recorded meeting, a retracted or duplicate
-  request). The reason is required; the run leaves the view.
+  request). The reason is required; the run owes no answer.
 - **Legacy**: migration 0050 marked, once, every run that expected an answer, was created before
   migration 0047 ran (when runs were first told to record answers) and has no checked answer. They
-  can never be answered, so they leave the view. Agents cannot record this kind.
+  can never be answered, so they owe none. Agents cannot record this kind.
 
 **Ended without an answer.** `workflow_runs_ended_unanswered` lists runs that expected an answer
 and ended `failed` or `canceled` with no checked answer, no resolution (steered, not needed or
@@ -4479,8 +4473,7 @@ The fortnight covers less frequent work while ninety-day fallback prevents a qui
 from losing useful evidence after a week. Samples themselves expire after ninety days.
 `workflow_memory_estimate` exposes the fourteen-day estimates (`repo IS NULL`: the workflow
 across repositories; `workflow_id IS NULL`: the repository across workflows).
-`workflow_memory_estimate_history` exposes the ninety-day fallback, and
-`workflow_repository_memory` retains the repository-only projection. These views and
+`workflow_memory_estimate_history` exposes the ninety-day fallback. These views and
 `workflow_runs.estimated_memory_bytes` expose the evidence and charged estimate through SQL.
 Queued selected runs refresh `estimated_memory_bytes` when `StartQueued` evaluates the queue so
 already-queued runs pick up improved estimates; running and completed runs keep their charged

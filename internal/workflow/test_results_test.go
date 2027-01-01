@@ -9,6 +9,13 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
+// testResults reads workflow_test_attempts one row a named test, or a check or attempt without any. A
+// merge train's row is each of its V2 members' at the time.
+const testResults = `(SELECT coalesce(a.run_id, i.run_id) AS run_id, coalesce(a.step, i.step) AS step, a.source, a.attempt, a.train_id,
+	c ->> 'try' AS try_no, c ->> 'verdict' AS check_result, t ->> 'key' AS test_key, coalesce(t ->> 'result', c ->> 'state', 'missing') AS result
+	FROM workflow_test_attempts a LEFT JOIN repo_land_requests i ON i.id = ANY(a.train_requests)
+	LEFT JOIN LATERAL jsonb_array_elements(a.checks) c ON true LEFT JOIN LATERAL jsonb_array_elements(c -> 'tests') t ON true) r`
+
 func TestLandTestResultsRetry(t *testing.T) {
 	t.Parallel()
 	r := newContainerTrainRig(t)
@@ -29,7 +36,7 @@ func TestLandTestResultsRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM workflow_test_results WHERE source='land' AND run_id=$1 AND step=5 AND test_key=$2`, run, key); got != "1:fail,2:pass" {
+	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM `+testResults+` WHERE source='land' AND run_id=$1 AND step=5 AND test_key=$2`, run, key); got != "1:fail,2:pass" {
 		t.Fatal(got)
 	}
 	// When the base moves on every try, even the last offer is discarded.
@@ -45,7 +52,7 @@ func TestLandTestResultsRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM workflow_test_results WHERE attempt=$1`, q.Command); got != "1:fail,2:fail" {
+	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM `+testResults+` WHERE attempt=$1`, q.Command); got != "1:fail,2:fail" {
 		t.Fatal(got)
 	}
 	// An older producer can report the try count but only the last check.
@@ -57,7 +64,7 @@ func TestLandTestResultsRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM workflow_test_results WHERE attempt=$1`, q.Command); got != "1:missing,2:pass" {
+	if got := r.one(`SELECT string_agg(try_no||':'||result,',' ORDER BY try_no) FROM `+testResults+` WHERE attempt=$1`, q.Command); got != "1:missing,2:pass" {
 		t.Fatal(got)
 	}
 }
@@ -72,7 +79,7 @@ func TestLandTestResultsUncountedReplay(t *testing.T) {
 	if got := g.one("SELECT attempts::text FROM repo_land_requests WHERE run_id=$1", g.run); got != "0" {
 		t.Fatal("invented try count", got)
 	}
-	if got := g.one("SELECT string_agg(coalesce(try_no::text,'?')||':'||result,',') FROM workflow_test_results WHERE attempt=$1", g.command); got != "?:missing" {
+	if got := g.one("SELECT string_agg(coalesce(try_no::text,'?')||':'||result,',') FROM "+testResults+" WHERE attempt=$1", g.command); got != "?:missing" {
 		t.Fatal("uncounted replay", got)
 	}
 }
@@ -105,10 +112,10 @@ func TestContainerTrainTestResultsMixedRuntimes(t *testing.T) {
 	}
 	g.finish(train, runner.ContainerTrainResult{Outcome: runner.TrainOutcomeBaseMoved, Items: items,
 		Checks: []runner.GateOutcome{{Name: "suite", Result: runner.GatePass}}})
-	if got := g.one("SELECT count(*)::text FROM workflow_test_results WHERE run_id IN ($1,$2)", v1, direct); got != "0" {
+	if got := g.one("SELECT count(*)::text FROM "+testResults+" WHERE run_id IN ($1,$2)", v1, direct); got != "0" {
 		t.Error("attributed V2 tests to a V1 run", got)
 	}
-	if got := g.one("SELECT count(*)::text FROM workflow_test_results WHERE run_id=$1 AND train_id=$2 AND step=2 AND check_result='pass'", v2, train); got != "1" {
+	if got := g.one("SELECT count(*)::text FROM "+testResults+" WHERE run_id=$1 AND train_id=$2 AND step=2 AND check_result='pass'", v2, train); got != "1" {
 		t.Error("missing V2 member", got)
 	}
 	if got := g.one("SELECT cardinality(train_requests)::text FROM workflow_test_attempts WHERE train_id=$1", train); got != "1" {
@@ -145,11 +152,11 @@ func TestContainerTrainTestResultsSurviveRequeue(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := r.one("SELECT count(*)::text FROM workflow_test_results WHERE run_id=$1 AND attempt=$2", deferred, cmd); got != "0" {
+	if got := r.one("SELECT count(*)::text FROM "+testResults+" WHERE run_id=$1 AND attempt=$2", deferred, cmd); got != "0" {
 		t.Fatal("attributed a test to a deferred change", got)
 	}
 	for _, run := range []string{first, second} {
-		if got := r.one("SELECT count(*)::text FROM workflow_test_results WHERE run_id=$1 AND step=2 AND source='train' AND attempt=$2 AND check_result='pass' AND result='missing'", run, cmd); got != "1" {
+		if got := r.one("SELECT count(*)::text FROM "+testResults+" WHERE run_id=$1 AND step=2 AND source='train' AND attempt=$2 AND check_result='pass' AND result='missing'", run, cmd); got != "1" {
 			t.Fatal("train evidence", got)
 		}
 	}

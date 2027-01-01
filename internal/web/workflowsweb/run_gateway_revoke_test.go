@@ -96,9 +96,8 @@ func TestRunGatewayRevokeRoute(t *testing.T) {
 	if _, _, err := store.MintGateway(t.Context(), root.Reveal(), b, runcreds.GatewaySpec{Providers: []string{"claude"}}); err == nil {
 		t.Fatal("a gateway token was minted after the run's gateway was revoked")
 	}
-	// What the run page reads: the revocation through SQL.
 	var hard bool
-	if err := d.Owner.QueryRow(t.Context(), `SELECT gateway_revoked_hard FROM run_gateway_budgets WHERE run_id = $1`, run).Scan(&hard); err != nil || !hard {
-		t.Fatalf("run_gateway_budgets: hard %v (%v)", hard, err)
+	if err := d.Owner.QueryRow(t.Context(), `SELECT hard FROM gateway_revocations WHERE run_id = $1 ORDER BY revoked_at DESC LIMIT 1`, run).Scan(&hard); err != nil || !hard {
+		t.Fatalf("gateway_revocations: hard %v (%v)", hard, err)
 	}
 }

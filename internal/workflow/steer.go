@@ -308,7 +308,7 @@ func truncate(s string, n int) string {
 }
 
 // noteUnansweredSteers records, on each run steered to r whose request is still unanswered, that r
-// ended (as status) without answering it; such a run is unanswered again (workflow_runs_unanswered).
+// ended (as status) without answering it; such a run is unanswered again.
 func (e *Engine) noteUnansweredSteers(ctx context.Context, tx pgx.Tx, r run, status string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text)
 		SELECT st.id, st.account_id, $2, 'steer_unanswered', w.step, $3 FROM workflow_run_answer_status st JOIN workflow_runs w ON w.id = st.id

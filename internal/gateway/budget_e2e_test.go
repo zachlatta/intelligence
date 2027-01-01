@@ -167,10 +167,6 @@ func TestCapRefusalSignalsTheServer(t *testing.T) {
 	if events != 1 || action != "waiting_budget" || used <= 10 || capTokens != 10 {
 		t.Errorf("budget events: %d %s used %d cap %d, want one waiting_budget", events, action, used, capTokens)
 	}
-	var over bool
-	if err := o.QueryRow(ctx, `SELECT over_cap FROM run_gateway_budgets WHERE run_id = $1`, runID).Scan(&over); err != nil || !over {
-		t.Errorf("run_gateway_budgets over_cap %v (%v)", over, err)
-	}
 
 	// A host-scoped (canary) token: an alert, not a run state.
 	sec, hg, err := rig.store.MintHostGateway(ctx, 1, "host-a", runcreds.GatewaySpec{Providers: []string{"claude"}, CapTokens: 10})

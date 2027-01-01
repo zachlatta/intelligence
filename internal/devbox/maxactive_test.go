@@ -281,43 +281,6 @@ func TestLoweringMaxActiveStopsNoRunningBox(t *testing.T) {
 	}
 }
 
-// devbox_spend_limit_status says in SQL what the server enforces and how many boxes are active.
-func TestMaxActiveInTheStatusView(t *testing.T) {
-	t.Parallel()
-	f := setup(t)
-	now := t0
-	fake := devbox.NewFakeProvider("hetzner_auction")
-	rec, _ := newTestDetector(f, fake, &fakePush{}, &now)
-	rec.MaxActiveBoxes = 2
-	ctx := context.Background()
-	if _, err := rec.Provision(ctx, f.accountID, "devbox-one", fake.DefaultSpec, devbox.ProvisionOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	f.spend("devbox-gone", 1)
-	check := func(step string, inForce, server, active int, saved *int) {
-		t.Helper()
-		if err := rec.Reconcile(ctx); err != nil {
-			t.Fatal(err)
-		}
-		var gotInForce, gotServer, gotActive int
-		var gotSaved *int
-		if err := f.d.Owner.QueryRow(ctx, `SELECT max_active, server_max_active, active_now, saved_max_active FROM devbox_spend_limit_status WHERE account_id = $1`, f.accountID).
-			Scan(&gotInForce, &gotServer, &gotActive, &gotSaved); err != nil {
-			t.Fatal(err)
-		}
-		if n, err := rec.ActiveBoxes(ctx, f.accountID); err != nil || n != gotActive {
-			t.Errorf("%s: the view counts %d active, the server %d (%v)", step, gotActive, n, err)
-		}
-		if gotInForce != inForce || gotServer != server || gotActive != active || (saved == nil) != (gotSaved == nil) || (saved != nil && *saved != *gotSaved) {
-			t.Errorf("%s: max %d, server %d, active %d, saved %v", step, gotInForce, gotServer, gotActive, gotSaved)
-		}
-	}
-	check("nothing saved", 2, 2, 1, nil)
-	saveMaxActive(t, rec, f, ptr(4))
-	rec.MaxActiveBoxes = 3 // a deploy changed the env
-	check("saved 4", 4, 3, 1, ptr(4))
-}
-
 // The server from before this column runs on its schema: these are its own statements, and none of
 // them loses the saved count.
 func TestThePreviousServersSQLRunsBesideMaxActive(t *testing.T) {
@@ -346,9 +309,9 @@ func TestThePreviousServersSQLRunsBesideMaxActive(t *testing.T) {
 	if err != nil || l.MaxActive != 3 || l.MonthlyUSD != 25 {
 		t.Errorf("after the previous server saved $25: %+v, %v; want 3 at once kept", l, err)
 	}
-	// Before a server that knows the count has published its own, the view leaves it empty.
+	// Before a server that knows the count has published its own, it is empty.
 	var serverMax *int
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT server_max_active FROM devbox_spend_limit_status WHERE account_id = $1`, f.accountID).Scan(&serverMax); err != nil || serverMax != nil {
-		t.Errorf("server_max_active = %v, %v; want NULL", serverMax, err)
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT max_active FROM devbox_spend_limit_server`).Scan(&serverMax); err != nil || serverMax != nil {
+		t.Errorf("the server's max_active = %v, %v; want NULL", serverMax, err)
 	}
 }

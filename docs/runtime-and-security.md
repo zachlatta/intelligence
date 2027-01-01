@@ -176,7 +176,7 @@ runtime is refused, and only the routes below write them.
   `INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS` (default 100,000,000) and three times the median of the
   workflow's succeeded runs (`workflow_token_baselines`, once it has three), so a workflow's history
   raises the default and never lowers it; `cap_source` says which. Use
-  against the cap reads from `gateway_token_budgets` and `run_gateway_budgets`. Over the cap, the
+  against the cap reads from `gateway_token_budgets`. Over the cap, the
   gateway refuses (below) and signals once per scope and cap, with one `gateway_budget_events` row
   and one push from the server (`internal/gatewaybudget`): `waiting_budget` for a V2 run, an alert
   for anything else. For a run that an active bot owns, the bot is woken in place of the push. Any refusal that finds a V2 run starting or running moves it to
@@ -1351,8 +1351,8 @@ each CLI behaves behind it.
   `gateway_requests` says what each request got: `cache_write_5m_tokens` and `cache_write_1h_tokens`,
   Anthropic's `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`, are the
   parts of `cache_write_tokens`. Both are 0 beside a cache write from before the columns, or from a
-  gateway that predates them. `run_llm_usage`, `workflow_llm_usage`, `bot_llm_usage`,
-  `login_llm_usage_hourly` and `gateway_request_agents` have them too, and `est_cost_usd` prices an
+  gateway that predates them. `run_llm_usage`, `bot_llm_usage`
+  and `gateway_request_agents` have them too, and `est_cost_usd` prices an
   hour's write at 1.6 times `model_prices`' cache write rate, which is the 5-minute one. To check
   bots' sessions against the table above:
 
@@ -1441,17 +1441,12 @@ each CLI behaves behind it.
     transcripts); it is guest-made evidence too, and never makes an agent known. No agent association is
     trusted: the session header and the daemon's report both come from inside the container, so a
     guest can make one agent's calls look like another's within its own run, but never another
-    run's, and never change the run's totals.
+    run's, and never change the run's totals. Every request has one row, so the guest-reported,
+    ambiguous and unknown ones add up to `gateway_requests`' own totals, by run or by login.
   - `run_agent_roles`: each reported agent's role from the run's own records: `orchestrator`,
     `project_finder`, `reviewer` (it recorded a gate review), `builder` (it was in the run's daemon
     when the run left a work step, `workflow_run_step_agents` with `step_kind = 'step'`) or `other`
     (including gate-only helpers recorded with `step_kind = 'gate'`).
-  - `run_gateway_agent_usage`: a run's requests, failovers, failed requests and tokens by provider
-    and agent (or candidate set, or unknown reason); its rows add up to the run's whole use.
-  - `gateway_attribution_totals`: requests and tokens by run, provider and login, split into
-    guest-reported, ambiguous and unknown; the parts add up to the totals, which are
-    `gateway_requests`' own, by run or by login. `requests_checkpoint` and `tokens_checkpoint` are
-    the Antigravity checkpoints among the unknown.
 
   Not covered: an agent that started and ended between two reads and was not kept archived by the
   daemon, an agent the daemon's listing leaves out even with archived ones included (an internal
@@ -1493,7 +1488,7 @@ each CLI behaves behind it.
   (`20261221T1548_gateway_request_generation_kind`) adds `generation_kind` with default
   `unrecorded` and backfills nothing. Ship it as follows:
   1. Deploy the server. Then check `SELECT generation_kind, count(*) FROM gateway_requests GROUP BY 1`:
-     every row is `unrecorded`, and run totals in `gateway_attribution_totals` are unchanged.
+     every row is `unrecorded`, and run totals in `gateway_request_agents` are unchanged.
   2. Roll out the gateway as its own Coolify resource, from the same image. This is a separate,
      approved step, never part of the server deploy. The still-deployed gateway keeps writing
      meanwhile, with sessions and without kinds, and its rows read `unrecorded`.
@@ -1518,10 +1513,10 @@ each CLI behaves behind it.
 
   To roll back, redeploy the previous gateway: its rows read `unrecorded` again, and nothing else
   changes.
-- **What ended runs cost.** Two views read the above for whole runs. "Finished" is
+- **What ended runs cost.** "Finished" is
   `workflow_runs.finished_at`; all of a run's requests count, whenever they were made; tokens are
   input, cache write, cache read and output; costs are the list-price estimates of `run_llm_usage`
-  (`model_prices`), and both views add up to it. V1 (`paseo`) runs have no gateway attribution, so
+  (`model_prices`). V1 (`paseo`) runs have no gateway attribution, so
   what they used is unknown, never zero.
   - `succeeded_run_costs`: one row per workflow, provider, model and role (`run_agent_roles`, or
     `unknown` when no one agent is known to have made the requests), over runs that succeeded in the last
@@ -1532,18 +1527,10 @@ each CLI behaves behind it.
     other provider and model pairs that have a price and at least three runs (`compared_pairs` of
     them), and NULL with nothing to compare. The row itself may have fewer than three runs, so
     read `succeeded_runs` beside it. V1 runs have no row.
-  - `ended_run_spend`: one row per workflow, `runtime` and `window_hours` (24, 72 and 168; each
-    includes the shorter ones, so pick one): runs, tokens and cost in all, and of those that
-    succeeded, were canceled and failed, which add up to the total. `replaced_*` is the part of
-    `canceled_*` whose cancel names the run that replaced it (`workflow_run_events.replaced_by`; a
-    cancel with `finished_in` is not counted there). `over_cap_*` is of runs that ended over their
-    token cap: the gateway recorded a hit (`gateway_budget_events`) and the run is still at or over
-    its newest token's cap, or used no tokens in a request started after the hit. A run that went on
-    under a raised cap is not one. It overlaps the other three, so never add it to them.
-    `succeeded_token_share` is from 0 to 1, and NULL when no spend is attributed; over several
-    workflows, divide the sums. Costs here are of the priced tokens only, NULL when none is, and
-    `unpriced_tokens` says how many are missing. V1 rows count their runs; their tokens, costs, share
-    and `over_cap_runs` are NULL.
+  - How all ended runs, canceled and failed ones too, spent their tokens is `run_llm_usage` joined to
+    `workflow_runs` by `status`: the MCP guide (`intelligence readme`) has the query. A canceled run that
+    another carried on has a `cancel` event that names it (`workflow_run_events.replaced_by`), and a run that
+    went over its cap has a `gateway_budget_events` row.
 - **Secret-injection routes.** The same pipeline serves non-LLM secrets, so their values never
   reach a host or a container: they come from the secret broker over its Unix socket
   (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and
@@ -1595,8 +1582,7 @@ builds it, runs the devbox secret scan on it, and captures its **provider model 
 running its own Paseo daemon with no login and no network. With `RUNTIME_PUSH=1` it pushes it to a
 private GHCR package (`ghcr.io/zachlatta/intelligence-runtime`), and `intelligence runtime-image
 publish` records it in `runtime_images` by registry digest, with its pins, the CA's sha256 and the
-catalog in the `hosts.providers` shape. `runtime_image_models` reads that catalog with
-`provider_models`' columns, by `digest`, so a run's models become a property of its image rather
+catalog in the `hosts.providers` shape, so a run's models are a property of its image rather
 than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
 from its backend, so it is recorded unavailable. A host with `HOST_RUNNER=on` runs it as a run
 container (Run containers (V2)), from the newest published image; V1 hosts and devboxes
@@ -1754,7 +1740,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   turn gets them the same way. The field goes only to a host whose client is the server's version
   (`hosts.client_version`): an older one refuses a field it does not know, so its containers have the
   image's models alone until it updates (always, with `HOST_AUTOUPDATE=off` on another version). With
-  no such models, no field and no config is written. `runtime_image_models` stays what the image
+  no such models, no field and no config is written. `runtime_images.catalog` stays what the image
   itself listed when it was built; nothing refuses a run for a model missing from it.
 - **Tools and PDW.** With `HOST_RUNNER_TOOLS_DIR`, the host's tools directory is mounted read-only
   at `/opt/intelligence/tools` (its `bin/` is on the image's `PATH`): tools the image does not bake,
@@ -2659,9 +2645,9 @@ without a word is working; one that makes no call and burns no CPU is idle.
   flight count only while their row is under 2 minutes old; its last request is the newer of that
   row's and the end of its newest `gateway_requests` row that was not refused over the token cap
   (`intelligence_budget_exceeded`): a run that only makes such calls is idle.
-- **State.** `run_liveness_at(run, at)` adds them up, and the view `run_liveness` shows it now for
-  every container run (`in_flight`, `last_request_at`, `cpu_rate`, `cpu_busy_at`, `cpu_sampled_at`,
-  `container_running`, `phase`, `gateway_up`, `state`, and the watchdog's last reading). `state`
+- **State.** `SELECT * FROM run_liveness_at(run, now())` adds them up (`in_flight`, `last_request_at`,
+  `cpu_rate`, `cpu_busy_at`, `cpu_sampled_at`, `container_running`, `phase`, `gateway_up`, `state`).
+  The watchdog's last reading is in `workflow_runs.liveness` and `liveness_at`. `state`
   is the first that holds of: `no_container` (none, or removed), `container_down` (phase `failed`
   or `stopped`, or a fresh sample says it is not running), `starting` (creating, cloning,
   restoring, services, setup, check, starting), `stopping` (collecting), `streaming` (a request in flight), `calling` (a

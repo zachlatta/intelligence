@@ -114,7 +114,7 @@ func TestMemoryEstimatesComeFromTheWorkflowsOwnHistory(t *testing.T) {
 	}
 	check(email, gib)               // its own runs peak at 300 MiB: the 1 GiB floor
 	check(factory, int64(5980<<20)) // percentile only, no multiplier
-	_, r := sqlPost(t, h, q(`SELECT estimated_memory_bytes FROM workflow_repository_memory WHERE repo = '/w/desk'`))
+	_, r := sqlPost(t, h, q(`SELECT estimated_memory_bytes FROM workflow_memory_estimate WHERE workflow_id IS NULL AND repo = '/w/desk'`))
 	check(voice, int64(r.Rows[0][0].(float64))) // no history of its own: the repository's
 	code, r := sqlPost(t, h, q(`SELECT w.name, e.observed_runs, e.estimated_memory_bytes FROM workflow_memory_estimate e
 		JOIN workflows w ON w.id = e.workflow_id WHERE e.repo = '/w/desk' ORDER BY w.name`))

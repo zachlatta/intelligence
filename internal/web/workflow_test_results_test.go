@@ -63,11 +63,12 @@ func TestV2TestResults(t *testing.T) {
 		t.Fatal(code, msg)
 	}
 	g.deliverUntil("land", func() bool { return g.landStatuses()["landed"] == 1 })
-	for host, want := range map[string]string{"host-a": "agent:0:fail:test_failed,agent:0:pass:,agent:0:missing:,land:1:missing:,land:1:skipped:", "other-reader": ""} {
+	for host, want := range map[string]string{"host-a": "agent:0:fail,agent:0:pass,agent:0:missing,land:1:missing,land:1:skipped", "other-reader": ""} {
 		reader := dbtest.Reader(t, g.d, host)
 		var got string
-		err := reader.QueryRow(ctx, `SELECT coalesce(string_agg(source||':'||step||':'||result||':'||coalesce(reason,''),',' ORDER BY step,attempt,check_no),'')
- FROM workflow_test_results WHERE run_id=$1 AND account_id=(SELECT current_account_id()) AND step BETWEEN 0 AND 1`, r.id).Scan(&got)
+		err := reader.QueryRow(ctx, `SELECT coalesce(string_agg(source||':'||step||':'||coalesce(t->>'result',c.v->>'state','missing'),',' ORDER BY step,attempt,c.n),'')
+ FROM workflow_test_attempts LEFT JOIN LATERAL jsonb_array_elements(checks) WITH ORDINALITY c(v,n) ON true LEFT JOIN LATERAL jsonb_array_elements(c.v->'tests') t ON true
+ WHERE run_id=$1 AND step BETWEEN 0 AND 1`, r.id).Scan(&got)
 		if err != nil || got != want {
 			t.Fatalf("%s: %q, %v", host, got, err)
 		}

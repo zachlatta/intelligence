@@ -23,8 +23,7 @@ var gatewayTables = []string{
 	"gateway_login_holds",
 }
 
-var gatewayViews = []string{"run_llm_usage", "workflow_llm_usage", "login_llm_usage_hourly", "gateway_health",
-	"gateway_token_budgets", "run_gateway_budgets", "gateway_holds"}
+var gatewayViews = []string{"run_llm_usage", "gateway_health", "gateway_token_budgets", "gateway_holds"}
 
 type gatewayRows struct {
 	run, login, credential, gateway string
@@ -305,26 +304,6 @@ func TestGatewayUsageViews(t *testing.T) {
 	}
 	if unpriced != nil {
 		t.Errorf("an unpriced model costs %v, want NULL", *unpriced)
-	}
-
-	var runs int64
-	var name string
-	if err := ann.QueryRow(ctx, `SELECT workflow_name, runs, requests, est_cost_usd FROM workflow_llm_usage WHERE model = 'claude-test'`).
-		Scan(&name, &runs, &requests, &cost); err != nil {
-		t.Fatal(err)
-	}
-	if name != "ann task" || runs != 1 || requests != 2 || math.Abs(cost-18.15) > 1e-6 {
-		t.Errorf("workflow_llm_usage = %q, %d runs, %d requests, $%v", name, runs, requests, cost)
-	}
-
-	var login string
-	var rateLimited int64
-	if err := ann.QueryRow(ctx, `SELECT login, sum(requests)::bigint, sum(rate_limited)::bigint FROM login_llm_usage_hourly
-		WHERE login_id = $1 GROUP BY login`, r.login).Scan(&login, &requests, &rateLimited); err != nil {
-		t.Fatal(err)
-	}
-	if login != "ann@example.com" || requests != 3 || rateLimited != 1 {
-		t.Errorf("login_llm_usage_hourly = %q, %d requests, %d rate limited", login, requests, rateLimited)
 	}
 
 	var p50, p95 float64

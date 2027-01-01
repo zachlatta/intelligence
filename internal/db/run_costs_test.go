@@ -2,7 +2,6 @@ package db_test
 
 import (
 	"fmt"
-	"math"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -11,8 +10,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-// costRig writes made-up ended runs and their gateway requests for the views that say what ended
-// runs cost. Every priced model costs $1 per million tokens, so a cost reads as millions of tokens.
+// costRig writes made-up ended runs and their gateway requests for succeeded_run_costs. Every
+// priced model costs $1 per million tokens, so a cost reads as millions of tokens.
 type costRig struct {
 	t        *testing.T
 	d        dbtest.DB
@@ -91,18 +90,6 @@ func (c *costRig) builds(wf, status, ago, provider, model string, tokens int) st
 	run := c.run(wf, "container", status, ago)
 	c.agent(run, provider, c.use(run, provider, model, tokens, ago), "agent-1", "builder")
 	return run
-}
-
-// hitCap records that the run went over a cap, before (an interval) now, and mints its newest token.
-func (c *costRig) hitCap(run string, used, limit, newestCap int, before string) {
-	c.t.Helper()
-	root := c.id(`INSERT INTO run_credentials (account_id, run_id, host, container_id, generation, token_hash, hard_expires_at)
-		SELECT account_id, id, 'host-1', 'c-1', 1, sha256(convert_to(id::text, 'UTF8')), now() + interval '1 hour' FROM workflow_runs WHERE id = $1 RETURNING id::text`, run)
-	token := c.id(`INSERT INTO derived_credentials (account_id, run_credential_id, kind, host, delivery, cap_tokens, cap_source)
-		SELECT account_id, id, 'gateway', 'host-1', 'exec_env', $2, 'default' FROM run_credentials WHERE id = $1 RETURNING id::text`, root, newestCap)
-	c.exec(`INSERT INTO gateway_budget_events (account_id, credential_id, run_id, host, provider, action, used_tokens, cap_tokens, at)
-		SELECT account_id, $2, id, 'host-1', 'claude', 'waiting_budget', $3, $4, now() - $5::text::interval FROM workflow_runs WHERE id = $1`,
-		run, token, used, limit, before)
 }
 
 const million = 1_000_000
@@ -220,93 +207,7 @@ func TestSucceededRunCosts(t *testing.T) {
 	}
 }
 
-func TestEndedRunSpend(t *testing.T) {
-	t.Parallel()
-	d := dbtest.New(t)
-	_, ann, bob := twoAccounts(t, d)
-	c := newCostRig(t, d)
-	wf := c.workflow(1, "Paint a fence")
-
-	next := c.builds(wf, "succeeded", "1 hour", "claude", "model-a", 6*million)
-	// Within a day: canceled and carried on by another run; canceled for good.
-	replaced := c.builds(wf, "canceled", "2 hours", "claude", "model-a", 2*million)
-	c.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, text, replaced_by) VALUES ($1, 1, now(), 'cancel', 'Again', $2)`, replaced, next)
-	dropped := c.builds(wf, "canceled", "3 hours", "claude", "model-a", million)
-	c.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, text, dropped_because) VALUES ($1, 1, now(), 'cancel', 'Stop', 'Not needed')`, dropped)
-	// Within three days: stopped at its cap and canceled there, with a request that generated nothing
-	// after the hit; stopped at a cap, its token renewed with a larger one it never used; and one that
-	// went on under its raised cap and succeeded.
-	stopped := c.builds(wf, "canceled", "48 hours", "claude", "model-a", 4*million)
-	c.hitCap(stopped, 4*million, 3*million, 3*million, "49 hours")
-	renewed := c.builds(wf, "failed", "50 hours", "claude", "model-a", 3*million)
-	c.hitCap(renewed, 3*million, 3*million, 5*million, "49 hours")
-	c.use(renewed, "claude", "model-a", 0, "48 hours")
-	raised := c.builds(wf, "succeeded", "47 hours", "claude", "model-a", 3*million)
-	c.hitCap(raised, 2*million, 2*million, 9*million, "49 hours")
-	// Within a week: a failed run on a model with no price, and a canceled one that used nothing.
-	c.builds(wf, "failed", "100 hours", "codex", "model-unpriced", million)
-	c.run(wf, "container", "canceled", "100 hours")
-	// Out of it: older, or not ended.
-	c.builds(wf, "canceled", "169 hours", "claude", "model-a", 90*million)
-	c.exec(`UPDATE workflow_runs SET finished_at = NULL WHERE id = $1`, c.builds(wf, "running", "1 hour", "claude", "model-a", 90*million))
-	// V1 runs, which no gateway request names, one of them replaced.
-	c.run(wf, "paseo", "succeeded", "1 hour")
-	v1 := c.run(wf, "paseo", "canceled", "1 hour")
-	c.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, text, replaced_by) VALUES ($1, 1, now(), 'cancel', 'Again', $2)`, v1, next)
-	// A V2 workflow whose only run used nothing: a real zero, and no share of it. One whose only
-	// tokens have no price: a cost nobody knows.
-	c.run(c.workflow(1, "Mow a lawn"), "container", "canceled", "30 hours")
-	c.builds(c.workflow(1, "Rake leaves"), "succeeded", "30 hours", "codex", "model-unpriced", million)
-	c.builds(c.workflow(2, "Paint a fence"), "failed", "1 hour", "claude", "model-a", 7*million)
-
-	rows := `SELECT format('%s %s %s: runs %s=%s+%s+%s replaced %s cap %s; tokens %s=%s+%s+%s replaced %s cap %s; usd %s=%s+%s+%s replaced %s cap %s; share %s unpriced %s',
-			workflow_name, runtime, window_hours, runs, succeeded_runs, canceled_runs, failed_runs, replaced_runs, coalesce(over_cap_runs::text, '-'),
-			coalesce(tokens::text, '-'), coalesce(succeeded_tokens::text, '-'), coalesce(canceled_tokens::text, '-'), coalesce(failed_tokens::text, '-'),
-			coalesce(replaced_tokens::text, '-'), coalesce(over_cap_tokens::text, '-'),
-			coalesce(round(est_cost_usd, 2)::text, '-'), coalesce(round(succeeded_est_cost_usd, 2)::text, '-'), coalesce(round(canceled_est_cost_usd, 2)::text, '-'),
-			coalesce(round(failed_est_cost_usd, 2)::text, '-'), coalesce(round(replaced_est_cost_usd, 2)::text, '-'), coalesce(round(over_cap_est_cost_usd, 2)::text, '-'),
-			coalesce(succeeded_token_share::text, '-'), coalesce(unpriced_tokens::text, '-'))
-		FROM ended_run_spend ORDER BY workflow_name, runtime, window_hours`
-	const v1Unknown = "tokens -=-+-+- replaced - cap -; usd -=-+-+- replaced - cap -; share - unpriced -"
-	const nothing = "tokens 0=0+0+0 replaced 0 cap 0; usd 0.00=0.00+0.00+0.00 replaced 0.00 cap 0.00; share - unpriced 0"
-	const unpriced = "tokens 1000000=1000000+0+0 replaced 0 cap 0; usd -=-+0.00+0.00 replaced 0.00 cap 0.00; share 1.0000 unpriced 1000000"
-	sameLines(t, strings1(t, ann, rows), []string{
-		"Mow a lawn container 72: runs 1=0+1+0 replaced 0 cap 0; " + nothing,
-		"Mow a lawn container 168: runs 1=0+1+0 replaced 0 cap 0; " + nothing,
-		"Paint a fence container 24: runs 3=1+2+0 replaced 1 cap 0; tokens 9000000=6000000+3000000+0 replaced 2000000 cap 0; " +
-			"usd 9.00=6.00+3.00+0.00 replaced 2.00 cap 0.00; share 0.6667 unpriced 0",
-		"Paint a fence container 72: runs 6=2+3+1 replaced 1 cap 2; tokens 19000000=9000000+7000000+3000000 replaced 2000000 cap 7000000; " +
-			"usd 19.00=9.00+7.00+3.00 replaced 2.00 cap 7.00; share 0.4737 unpriced 0",
-		"Paint a fence container 168: runs 8=2+4+2 replaced 1 cap 2; tokens 20000000=9000000+7000000+4000000 replaced 2000000 cap 7000000; " +
-			"usd 19.00=9.00+7.00+3.00 replaced 2.00 cap 7.00; share 0.4500 unpriced 1000000",
-		"Paint a fence paseo 24: runs 2=1+1+0 replaced 1 cap -; " + v1Unknown,
-		"Paint a fence paseo 72: runs 2=1+1+0 replaced 1 cap -; " + v1Unknown,
-		"Paint a fence paseo 168: runs 2=1+1+0 replaced 1 cap -; " + v1Unknown,
-		"Rake leaves container 72: runs 1=1+0+0 replaced 0 cap 0; " + unpriced,
-		"Rake leaves container 168: runs 1=1+0+0 replaced 0 cap 0; " + unpriced,
-	})
-	if got := strings1(t, bob, `SELECT DISTINCT failed_tokens::text FROM ended_run_spend`); len(got) != 1 || got[0] != "7000000" {
-		t.Errorf("bob reads %v, want only the run of their account", got)
-	}
-
-	// Each window is run_llm_usage's total for the same runs.
-	for _, hours := range []int{24, 72, 168} {
-		var tokens, want int64
-		var usd, wantUSD float64
-		if err := ann.QueryRow(ctx, `SELECT v.tokens, v.usd, u.tokens, u.usd FROM
-			(SELECT sum(tokens)::bigint AS tokens, sum(est_cost_usd)::float8 AS usd FROM ended_run_spend WHERE window_hours = $1) v,
-			(SELECT sum(l.input_tokens + l.cache_write_tokens + l.cache_read_tokens + l.output_tokens)::bigint AS tokens, sum(l.est_cost_usd)::float8 AS usd
-			 FROM run_llm_usage l JOIN workflow_runs r ON r.id = l.run_id
-			 WHERE r.finished_at >= now() - make_interval(hours => $1)) u`, hours).Scan(&tokens, &usd, &want, &wantUSD); err != nil {
-			t.Fatal(err)
-		}
-		if tokens != want || math.Abs(usd-wantUSD) > 1e-6 {
-			t.Errorf("%d hours: %d tokens $%v, run_llm_usage has %d $%v", hours, tokens, usd, want, wantUSD)
-		}
-	}
-}
-
-// A run that finished exactly at a window's start is in it, and one a microsecond earlier is not.
+// A run that finished exactly seven days ago is in succeeded_run_costs, and one a microsecond earlier is not.
 func TestRunCostWindowEdges(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -315,29 +216,24 @@ func TestRunCostWindowEdges(t *testing.T) {
 	run := c.builds(c.workflow(1, "Paint a fence"), "succeeded", "1 hour", "claude", "model-a", million)
 	for _, tc := range []struct {
 		ago   string
-		spend int // windows the run is in
 		costs int
 	}{
-		{"24 hours", 3, 1},
-		{"24 hours 0.000001 seconds", 2, 1},
-		{"72 hours", 2, 1},
-		{"72 hours 0.000001 seconds", 1, 1},
-		{"168 hours", 1, 1},
-		{"168 hours 0.000001 seconds", 0, 0},
+		{"168 hours", 1},
+		{"168 hours 0.000001 seconds", 0},
 	} {
-		// One transaction, so now() is the same when the run is written and when the views read it.
-		var spend, costs int
+		// One transaction, so now() is the same when the run is written and when the view reads it.
+		var costs int
 		err := pgx.BeginFunc(ctx, d.Owner, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET finished_at = now() - $2::text::interval WHERE id = $1`, run, tc.ago); err != nil {
 				return err
 			}
-			return tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM ended_run_spend), (SELECT count(*) FROM succeeded_run_costs)`).Scan(&spend, &costs)
+			return tx.QueryRow(ctx, `SELECT count(*) FROM succeeded_run_costs`).Scan(&costs)
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if spend != tc.spend || costs != tc.costs {
-			t.Errorf("finished %s ago: %d windows and %d cost rows, want %d and %d", tc.ago, spend, costs, tc.spend, tc.costs)
+		if costs != tc.costs {
+			t.Errorf("finished %s ago: %d cost rows, want %d", tc.ago, costs, tc.costs)
 		}
 	}
 }

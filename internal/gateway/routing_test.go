@@ -763,10 +763,6 @@ func TestRateLimitBeforeTheFirstByteFailsOverToTheOtherLogin(t *testing.T) {
 		f.login["b"].ID, f.login["a"].ID).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("%d linked failover rows (%v)", n, err)
 	}
-	var failovers int
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT coalesce(sum(failovers), 0) FROM login_llm_usage_hourly`).Scan(&failovers); err != nil || failovers != 1 {
-		t.Fatalf("login_llm_usage_hourly failovers %d (%v)", failovers, err)
-	}
 
 	// Both logins limited: the retry's 429 is the provider's own, passed through, and both cool.
 	f.setBehaviour("b", rateLimit(""))

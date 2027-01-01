@@ -358,8 +358,8 @@ func TestWorkspacesKeepTheirTags(t *testing.T) {
 	}
 }
 
-// TestProviderCatalogReadsAsRows: each provider's models and modes are kept with the host and
-// read, one row each, through the provider_models and provider_modes views.
+// TestProviderCatalogReadsAsRows: each provider's models and modes are kept with the host, and the
+// models read one row each through the provider_models view.
 func TestProviderCatalogReadsAsRows(t *testing.T) {
 	t.Parallel()
 	r := New(dbtest.New(t).Owner)
@@ -399,14 +399,6 @@ func TestProviderCatalogReadsAsRows(t *testing.T) {
 		{"host-1", "claude", 2, "claude-sonnet-5-5", "Sonnet 5.5", "", false, []string{}, ""}}
 	if !reflect.DeepEqual(models, want) {
 		t.Errorf("provider_models = %+v", models)
-	}
-	var modes, defaults int
-	if err := r.p.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE is_default) FROM provider_modes
-		WHERE host = 'host-1' AND provider = 'claude'`).Scan(&modes, &defaults); err != nil {
-		t.Fatal(err)
-	}
-	if modes != 2 || defaults != 1 {
-		t.Errorf("provider_modes: %d modes, %d default", modes, defaults)
 	}
 }
 

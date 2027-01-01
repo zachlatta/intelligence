@@ -53,7 +53,7 @@ Investigation of 2026-11-10 (workflow run `b8f0791f`). The reproduction notes de
 | `start-here` skill, lines 34-36 | "Every agent you launch (Paseo run, schedule, subagent) uses Opus 5.5 (`claude/claude-opus-5-5`) unless Zach names another model" | This is the default for every agent outside a workflow that names models. |
 | `paseo-cli` skill, "Default model" | Default `claude/claude-opus-5-5 --thinking medium`. "Honor Zach's or an assigned workflow's model and thinking choices, including spreading across plans." | Agrees with the contract. |
 | Retired agent-factory board, `factory/agents.go:14-15`, `:35-48`, `:126-250` (agent-factory repo) | Reviewers are fixed on Opus. The builder is picked in code: available frontier models, ranked by weekly pace with an 0.8 weight on Claude and Codex. | This was the only usage-aware picker. It is retired, and Intelligence did not inherit it. |
-| Intelligence plan usage: `usage_current`, `usage_pace`, `usage_cycles`, `usage_totals` ([`0006_usage.sql:63-105`](../../internal/db/migrations/0006_usage.sql#L63-L105)) | Every login's windows, pace and weekly peaks, read every 5 minutes | Nothing in the workflow path reads them. |
+| Intelligence plan usage: `usage_current`, `usage_pace`, `usage_cycles` ([`0006_usage.sql:63-105`](../../internal/db/migrations/0006_usage.sql#L63-L105)) | Every login's windows, pace and weekly peaks, read every 5 minutes | Nothing in the workflow path reads them. |
 | `provider_models` ([`0014_provider_catalog.sql:7-20`](../../internal/db/migrations/0014_provider_catalog.sql#L7-L20)) | Each host's models and their thinking levels | Nothing in the workflow path reads it. |
 
 ### 1.2 Contradictions between these sources

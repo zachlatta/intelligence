@@ -308,7 +308,7 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 	}
 
 	// SQL, the way MCP, bots and hosts read everything, reads the limits and writes nothing.
-	const read = `SELECT monthly_usd, box_usd, saved_monthly_usd, max_active, saved_max_active FROM devbox_spend_limit_status`
+	const read = `SELECT s.monthly_usd, s.box_usd, l.monthly_usd, s.max_active, l.max_active FROM devbox_spend_limit_server s LEFT JOIN devbox_spend_limits l ON true`
 	writes := []string{
 		`UPDATE devbox_spend_limits SET monthly_usd = 500`,
 		`INSERT INTO devbox_spend_limits (account_id, monthly_usd) SELECT id, 500 FROM accounts`,
@@ -317,7 +317,6 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 		`UPDATE devbox_spend_limits SET max_active = 9`,
 		`INSERT INTO devbox_spend_limits (account_id, max_active) SELECT id, 9 FROM accounts`,
 		`UPDATE devbox_spend_limit_server SET max_active = 9`,
-		`UPDATE devbox_spend_limit_status SET saved_max_active = 9`,
 	}
 	for _, who := range []string{"host key", "SQL token"} {
 		header := map[string]string{"Authorization": "Bearer " + bearers[who]}

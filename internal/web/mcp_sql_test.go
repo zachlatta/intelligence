@@ -3,9 +3,11 @@ package web
 import (
 	"encoding/json"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -42,7 +44,7 @@ func TestMCPReadmeGuidesSQL(t *testing.T) {
 	h, _ := dbServer(t)
 	_, token := mintMCP(t, h)
 	got := rpc(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"readme","arguments":{}}}`)
-	for _, term := range []string{"schema_overview", "describe_table", "workflow_runs", "workflow_run_answers", "workflow_runs_unanswered", "requested_at", "answer_expected", "workflow_run_events", "recorded_agents", "transcripts", "seq_start", "epoch", "synced_at", "LIMIT", "SQL"} {
+	for _, term := range []string{"schema_overview", "describe_table", "workflow_runs", "workflow_run_answers", "workflow_run_answer_status", "requested_at", "answer_expected", "workflow_run_events", "recorded_agents", "transcripts", "seq_start", "epoch", "synced_at", "LIMIT", "SQL"} {
 		if !strings.Contains(got, term) {
 			t.Errorf("readme missing %s: %s", term, got)
 		}
@@ -83,6 +85,27 @@ func TestProposalSchemaListsEveryRequestField(t *testing.T) {
 		if _, ok := schema.Properties[name]; !ok {
 			t.Errorf("proposalSchema has no %q property", name)
 		}
+	}
+}
+
+// Where to look names only tables, views and columns that exist.
+func TestMCPGuideNamesWhatExists(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	_, table, _ := strings.Cut(mcpReadme, "## Where to look\n")
+	table, _, _ = strings.Cut(table, "\n\nHost and agent IDs")
+	var names []string
+	for _, m := range regexp.MustCompile("`([a-z]+(?:_[a-z0-9]+)+)\\b").FindAllStringSubmatch(table, -1) {
+		names = append(names, m[1])
+	}
+	var missing []string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(array_agg(DISTINCT n), '{}') FROM unnest($1::text[]) n
+		WHERE n NOT IN (SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+		  AND n NOT IN (SELECT attname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE c.relnamespace = 'public'::regnamespace)`, names).Scan(&missing); err != nil {
+		t.Fatal(err)
+	}
+	if len(names) < 50 || len(missing) > 0 {
+		t.Errorf("of %d names, the guide sends agents to these that are not there: %v", len(names), missing)
 	}
 }
 

@@ -27,13 +27,6 @@ func TestUnsubscribedIsNotAnActivePlanEvenAfterFreshReports(t *testing.T) {
 			if len(v.Plans) != 0 || len(v.Problems) != 0 {
 				t.Errorf("disabled plans: %+v", v)
 			}
-			var n int
-			if err := r.p.QueryRow(ctx, `SELECT count(*) FROM usage_totals WHERE provider='`+provider+`'`).Scan(&n); err != nil {
-				t.Fatal(err)
-			}
-			if n != 0 {
-				t.Errorf("%s counted in totals", provider)
-			}
 			if _, err := r.p.Exec(ctx, `INSERT INTO accounts(username,password_hash,role_name) VALUES('test','-','test_role');
  INSERT INTO model_groups(account_id,name,token) SELECT id,'Frontier','frontier_model' FROM accounts;
  INSERT INTO hosts(name,last_seen) VALUES('host-1',now());
@@ -50,6 +43,7 @@ func TestUnsubscribedIsNotAnActivePlanEvenAfterFreshReports(t *testing.T) {
 			if eligible || reason != "Provider disabled" {
 				t.Errorf("candidate: %s %v", reason, eligible)
 			}
+			var n int
 			if err := r.p.QueryRow(ctx, `SELECT count(*) FROM usage_readings WHERE provider='`+provider+`'`).Scan(&n); err != nil || n != 1 {
 				t.Fatalf("history lost: %d %v", n, err)
 			}

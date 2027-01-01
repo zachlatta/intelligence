@@ -238,9 +238,9 @@ func TestV2CodexRolloutTranscriptsMatchGatewaySessions(t *testing.T) {
 	code, res := sqlPost(t, g.h, q(`SELECT
 			(SELECT count(*) FROM gateway_request_agents WHERE run_id = '`+run+`'),
 			(SELECT count(*) FROM gateway_requests WHERE run_id = '`+run+`'),
-			(SELECT sum(reasoning_tokens) FROM run_gateway_agent_usage WHERE run_id = '`+run+`'),
+			(SELECT sum(reasoning_tokens) FROM gateway_request_agents WHERE run_id = '`+run+`'),
 			(SELECT sum(reasoning_tokens) FROM gateway_requests WHERE run_id = '`+run+`'),
-			(SELECT sum(total_tokens) FROM gateway_attribution_totals WHERE run_id = '`+run+`' AND login_id = '`+login+`'),
+			(SELECT sum(total_tokens) FROM gateway_request_agents WHERE run_id = '`+run+`' AND login_id = '`+login+`'),
 			(SELECT sum(input_tokens + output_tokens) FROM gateway_requests WHERE run_id = '`+run+`' AND login_id = '`+login+`')`))
 	if code != http.StatusOK || len(res.Rows) != 1 {
 		t.Fatalf("totals: %d %s", code, res.Error)

@@ -261,8 +261,8 @@ A server from before this runs such a routine on the bot's own host, and leaves 
 one is back. An away turn at work then counts as the bot's own there until it ends, and the older server does not fetch
 its files (*Deploying and going back*, step 2).
 
-`bot_thread_status` has each thread with its own live activity (its turn, what waits behind it, the
-routines posting to it and its goal), and `bot_status.active_turns` counts a bot's turns at work, a
+In `bot_turns`, the `lane_id` of a chat or goal turn is its thread, and that of a routine's turn its routine.
+`bot_status.active_turns` counts a bot's turns at work, a
 reflection (below) included: it takes one of the bot's places, though `active_turn_id` never names it.
 
 *Deploying and going back.* The server goes first, then the hosts, which update themselves from it.
@@ -1321,15 +1321,22 @@ turn settling asks for the next as soon as it is due:
   notice without sending it. Each triggering firing keeps its own `notice_state`, `notice_recorded_at`,
   and, for delivery, `notice_event_id` and `notice_sent_at`. A deferred notice can be retired by recovery.
   The routine's alert markers prevent duplicates. Use the firing's event for evidence of notification.
-- **Last 24 hours in SQL.** `bot_owner_starts_24h` has one row per owner message and account percentiles
-  in seconds. Inputs to an already running turn can have negative intervals. Missing timings stay null.
-  `bot_turn_audit_24h` connects attempts, retries, non-ack answer IDs, durations and failure events.
-  For failed turns and goal pauses, `failure_notice_state` distinguishes policy suppression from
-  quiet-hours deferral and delivery. The first decision time survives later delivery.
-  `bot_routine_audit_24h` shows slots, skips, gate results, missed jobs and notice dispositions.
-  Both include unfinished work. `alerted_in_15m` is null without an attributed notification event.
-  A shared outage notice can precede a terminal failure. These timestamps measure event recording,
-  independent of delivery to a device.
+- **Notices of failed turns and goal pauses.** `bot_turns.failure_notice_state`, and for a goal's pause
+  `bot_goal_events.pause_notice_state`, distinguishes policy suppression from quiet-hours deferral and delivery.
+  The first decision time (`failure_notice_recorded_at`, `pause_notice_recorded_at`) survives later delivery.
+  The notice sent is in `notification_events`, by `failure_event_id`, `start_event_id` (a failed or delayed
+  start) or `pause_event_id`. A shared outage notice can precede a terminal failure. These times are of the
+  record, not of delivery to a device.
+- **How fast bots start.** Each owner message names its turn, so the last 24 hours are one query. A message to
+  a turn already at work has a negative time, and one whose turn never ran has none:
+
+  ```sql
+  SELECT b.slug, count(*) AS messages,
+         percentile_cont(ARRAY[0.5, 0.9]) WITHIN GROUP (ORDER BY extract(epoch FROM t.running_at - m.created_at)) AS seconds_to_running
+  FROM bot_messages m JOIN bots b ON b.id = m.bot_id LEFT JOIN bot_turns t ON t.id = m.turn_id
+  WHERE m.role = 'user' AND m.origin_class = 'owner' AND m.created_at > now() - interval '24 hours'
+  GROUP BY b.slug ORDER BY messages DESC;
+  ```
 - **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's
   workspace files (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/*.md`,
   each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,

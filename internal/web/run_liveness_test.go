@@ -100,10 +100,10 @@ func TestRunContainerUsageRoute(t *testing.T) {
 		t.Fatalf("restarted counter: %v", out)
 	}
 
-	// The read-only role sees it through run_liveness.
-	code, r := sqlPost(t, f.h, q(`SELECT state, cpu_rate, phase FROM run_liveness WHERE run_id = '`+l.id+`'`))
+	// The read-only role sees it through run_liveness_at.
+	code, r := sqlPost(t, f.h, q(`SELECT state, cpu_rate, phase FROM run_liveness_at('`+l.id+`', now())`))
 	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][2] != "ready" {
-		t.Fatalf("run_liveness: %d %+v", code, r)
+		t.Fatalf("run_liveness_at: %d %+v", code, r)
 	}
 
 	l.sample(t, 1, true, http.StatusOK)
