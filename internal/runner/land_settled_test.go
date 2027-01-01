@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -148,13 +147,8 @@ func TestLandTokenOutlastsAServerRestart(t *testing.T) {
 func TestLandTokenWait(t *testing.T) {
 	t.Parallel()
 	key := func() (string, error) { return "hk_test", nil }
-	// Nothing listens at first: the port is taken a moment later.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
+	// Nothing listens at first.
+	addr, listen := laterListener(t)
 	up := make(chan error, 1)
 	srv := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "igt_landtoken", "expires_at": time.Now().Add(time.Hour)})
@@ -162,7 +156,7 @@ func TestLandTokenWait(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		again, err := net.Listen("tcp", addr)
+		again, err := listen()
 		up <- err
 		if err == nil {
 			_ = srv.Serve(again)
@@ -170,7 +164,7 @@ func TestLandTokenWait(t *testing.T) {
 	}()
 	g, err := NewAPI("http://"+addr, key, nil).deriveLandToken(t.Context(), "irt_x", "c", true)
 	if lerr := <-up; lerr != nil {
-		t.Skipf("the port was taken: %v", lerr)
+		t.Fatal(lerr)
 	}
 	if err != nil || g.Token != "igt_landtoken" {
 		t.Fatalf("after a refused connection: %v", err)

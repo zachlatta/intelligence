@@ -103,16 +103,11 @@ func TestTheContainerIsReadyOnceItsDaemonAnswers(t *testing.T) {
 	c := testConfig(t, origin(t))
 	c.Paseo = true
 	c.StartPaseo = func(_ context.Context, home string, _ []string) error {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return err
-		}
-		addr := l.Addr().String()
-		_ = l.Close()
+		addr, listen := laterListener(t)
 		time.AfterFunc(700*time.Millisecond, func() {
-			l, err := net.Listen("tcp", addr)
+			l, err := listen()
 			if err != nil {
-				return // another process took the port: the test then fails for want of a daemon
+				return // the test then fails for want of a daemon
 			}
 			t.Cleanup(func() { _ = l.Close() })
 			for {
