@@ -13,7 +13,7 @@ func TestPersonalPlacement(t *testing.T) {
 	f.host("host-b", hostSpec{slots: 1})
 	f.host("host-c", hostSpec{})
 	f.exec("UPDATE hosts SET intermittent=true WHERE name='host-c'")
-	f.exec("UPDATE hosts SET box_ready_at=$1", f.now)
+	f.exec("UPDATE hosts SET box_ready_at=$1,capacity_at=$1::timestamptz-interval '4 minutes'", f.now)
 	reserve := func(want string) {
 		t.Helper()
 		id := f.str(`INSERT INTO boxes(account_id,owner_kind,request_id,image,created_by_host)

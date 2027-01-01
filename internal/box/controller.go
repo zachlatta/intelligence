@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/zachlatta/intelligence/internal/boxwire"
+	"strings"
 )
 
 func idleDecision(age time.Duration, attached, active bool) string {
@@ -23,6 +25,21 @@ func idleDecision(age time.Duration, attached, active bool) string {
 // Report is accepted only for the host and generation that hold the disk.
 // A missing probe can never be evidence of inactivity.
 func (s Store) Report(ctx context.Context, a Actor, k Key, phase string, active bool, manifest string) error {
+	return s.Observe(ctx, a, boxwire.Report{ID: k.ID, Generation: k.Generation, Phase: phase, Active: active, Manifest: manifest})
+}
+
+func (s Store) Observe(ctx context.Context, a Actor, in boxwire.Report) error {
+	k := Key{ID: in.ID, Generation: in.Generation}
+	phase, active, manifest := in.Phase, in.Active, in.Manifest
+	var kinds []string
+	for _, kind := range []string{"unpushed", "dirty", "ignored", "untracked", "unknown"} {
+		if strings.Contains(in.Inspection, kind) {
+			kinds = append(kinds, kind)
+		}
+	}
+	if len(kinds) == 0 {
+		kinds = []string{"unknown"}
+	}
 	return s.change(ctx, a, k, "", func(tx pgx.Tx, b Status) error {
 		if a.Host != b.Host {
 			return ErrConflict
@@ -50,7 +67,7 @@ func (s Store) Report(ctx context.Context, a Actor, k Key, phase string, active 
 					return err
 				}
 			}
-			if _, err := tx.Exec(ctx, `UPDATE boxes SET phase='running',updated_at=$2,
+			if _, err := tx.Exec(ctx, `UPDATE boxes SET phase='running',storage_path='boxes/'||id::text||'/work',recovery_status='',updated_at=$2,
  last_activity_at=CASE WHEN $3 THEN $2 ELSE last_activity_at END,
  idle_warned_at=CASE WHEN $3 THEN NULL WHEN $4 THEN coalesce(idle_warned_at,$2) ELSE idle_warned_at END WHERE id=$1`, k.ID, now, active || attached, decision == "warn"); err != nil {
 				return err
@@ -60,7 +77,7 @@ func (s Store) Report(ctx context.Context, a Actor, k Key, phase string, active 
 				return ErrConflict
 			}
 			if _, err := tx.Exec(ctx, `UPDATE boxes SET phase='stopped',desired_state='stopped',updated_at=$2,
- snapshot_meta=jsonb_build_object('manifest',$3::text) WHERE id=$1`, k.ID, now, manifest); err != nil {
+ snapshot_meta=jsonb_build_object('manifest',$3::text),recovery_status=$4 WHERE id=$1`, k.ID, now, manifest, strings.Join(kinds, ", ")+" work"); err != nil {
 				return err
 			}
 		case "deleted":
@@ -96,12 +113,19 @@ func (s Store) Report(ctx context.Context, a Actor, k Key, phase string, active 
 // records one reminder per stopped generation. It never discards files.
 func (s Store) Sweep(ctx context.Context) error {
 	now := s.Now()
+	// Display sockets are process-local. Expire an abandoned attachment
+	// after a server restart without ending its terminal.
+	if _, err := s.DB.Exec(ctx, `UPDATE box_terminals SET state='detached',detached_at=$1
+ WHERE state='attached' AND last_activity_at<$1::timestamptz-interval '90 seconds'`, now); err != nil {
+		return err
+	}
 	rows, err := s.DB.Query(ctx, `SELECT b.account_id,b.id::text,b.generation FROM boxes b
  JOIN box_placements p ON p.box_id=b.id LEFT JOIN hosts h ON h.name=p.host
  WHERE b.owner_kind='personal' AND (b.phase='queued' OR
  (b.phase='stopped' AND b.stopped_at<=$1::timestamptz-interval '30 days' AND b.reminder_sent_at IS NULL) OR
  (b.phase IN ('running','starting') AND (h.name IS NULL OR h.lifecycle IN ('retired','lost') OR h.archived_at IS NOT NULL
- OR h.last_seen<$1::timestamptz-interval '5 minutes' OR NOT EXISTS(SELECT FROM shell_sessions e WHERE e.box_id=b.id AND e.ended_at IS NULL))))
+ OR NOT EXISTS (SELECT FROM host_keys k WHERE k.host=h.name AND k.account_id=b.account_id)
+ OR h.ephemeral OR h.last_seen<$1::timestamptz-interval '5 minutes' OR NOT EXISTS(SELECT FROM shell_sessions e WHERE e.box_id=b.id AND e.ended_at IS NULL))))
  ORDER BY b.updated_at`, now)
 	if err != nil {
 		return err
@@ -136,7 +160,7 @@ func (s Store) Sweep(ctx context.Context) error {
 			case "starting", "running":
 				var available bool
 				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM hosts h JOIN shell_sessions e ON e.host=h.name
- WHERE e.box_id=$1 AND e.ended_at IS NULL AND h.lifecycle NOT IN ('lost','retired') AND h.archived_at IS NULL AND h.last_seen>=$2)`, b.ID, now.Add(-5*time.Minute)).Scan(&available); err != nil || available {
+ WHERE e.box_id=$1 AND e.ended_at IS NULL AND NOT h.ephemeral AND EXISTS(SELECT FROM host_keys k WHERE k.host=h.name AND k.account_id=e.account_id) AND h.lifecycle NOT IN ('lost','retired') AND h.archived_at IS NULL AND h.last_seen>=$2)`, b.ID, now.Add(-5*time.Minute)).Scan(&available); err != nil || available {
 					return err
 				}
 				if err := stop(ctx, tx, b, now); err != nil {

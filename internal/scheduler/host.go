@@ -60,7 +60,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	rows, err := tx.Query(ctx, `SELECT c.host, c.lifecycle, host_availability(h, $3), coalesce(c.arch, ''), c.docker_version, h.ephemeral,
             coalesce(NOT h.intermittent AND NOT h.draining AND h.archived_at IS NULL
                 AND h.stream_id IS NOT NULL AND h.box_ready_at > $3 - interval '1 minute'
-                AND c.capacity_at > $3 - interval '3 minutes',false),
+                AND c.capacity_at IS NOT NULL AND NOT EXISTS (SELECT FROM devbox_instances d WHERE d.host_name=h.name),false),
 			c.labels, c.runtimes, c.capacity_at, c.gpu_error <> '', coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
 			coalesce(c.allocatable_disk, 0), coalesce(c.disk_free, 0), m.mem_available_min IS NOT NULL,
 			coalesce(least(c.allocatable_mem, m.mem_available_min - (c.mem_total - c.allocatable_mem)), 0), c.slots, c.active_runs,

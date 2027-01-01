@@ -30,12 +30,13 @@ type Request struct {
 	Args []string
 }
 type Report struct {
-	ID, Phase, Manifest string
-	Generation          int
-	Active              bool
+	ID, Phase, Manifest, Inspection string
+	Generation                      int
+	Active                          bool
 }
 
 type Assignment struct {
+	Fresh                                                   bool
 	Placed                                                  time.Time
 	ID, Session, Repo, Branch, Host, Phase, Image, Manifest string
 	Generation                                              int

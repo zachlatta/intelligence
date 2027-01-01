@@ -182,6 +182,7 @@ type MintRequest struct {
 	Owner       Owner
 	ContainerID string
 	Generation  int
+	ImageDigest string // required for a personal box epoch
 	Scopes      []string
 	IdleTimeout time.Duration // zero: DefaultIdleTimeout
 	HardTTL     time.Duration // zero or over MaxHardTTL: MaxHardTTL
@@ -312,10 +313,16 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 				return err
 			}
 		} else if col == "shell_id" {
-			var ended bool
+			var ended, bound bool
 			// Locking the session serializes mints for it.
-			err := tx.QueryRow(ctx, `SELECT host, ended_at IS NOT NULL FROM shell_sessions WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
-				owner, r.AccountID).Scan(&host, &ended)
+			err := tx.QueryRow(ctx, `SELECT e.host, e.ended_at IS NOT NULL, e.box_id IS NULL OR EXISTS (
+ SELECT FROM boxes b JOIN box_containers c ON c.box_id=b.id JOIN box_placements p ON p.box_id=b.id
+ WHERE b.id=e.box_id AND b.account_id=e.account_id AND b.owner_kind='personal' AND b.phase IN ('starting','running')
+ AND b.generation=e.generation AND c.generation=e.generation AND e.generation=$3
+ AND c.container_id=$4 AND c.host=e.host AND p.host=e.host AND p.lost_at IS NULL
+ AND b.image=e.image AND $5::text<>'' AND split_part(e.image,'@',2)=$5)
+ FROM shell_sessions e WHERE e.id = $1::uuid AND e.account_id = $2 FOR UPDATE`,
+				owner, r.AccountID, r.Generation, r.ContainerID, r.ImageDigest).Scan(&host, &ended, &bound)
 			switch {
 			case errors.Is(err, pgx.ErrNoRows):
 				return ErrNotFound
@@ -325,6 +332,8 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 				return ErrNotPlaced
 			case ended:
 				return ErrEnded
+			case !bound:
+				return ErrNotPlaced
 			}
 		} else if col == "train_id" {
 			var state string

@@ -216,7 +216,7 @@ func (a *app) mintShellCredential(acct accounts.Account, host string) http.Handl
 			return
 		}
 		tok, c, err := a.runCreds.Mint(r.Context(), runcreds.MintRequest{AccountID: acct.ID, Host: host,
-			Owner: runcreds.Owner{ShellID: r.PathValue("id")}, ContainerID: in.ContainerID, Generation: in.Generation})
+			Owner: runcreds.Owner{ShellID: r.PathValue("id")}, ContainerID: in.ContainerID, Generation: in.Generation, ImageDigest: in.ImageDigest})
 		if err != nil {
 			runCredentialError(w, err)
 			return
@@ -259,7 +259,7 @@ func (a *app) endShell(acct accounts.Account, host string) http.HandlerFunc {
 				return endedShell(r.Context(), tx, acct.ID, host, id, in.Reason)
 			}
 			var ended bool
-			if err := tx.QueryRow(r.Context(), `SELECT ended_at IS NOT NULL FROM shell_sessions WHERE id = $1 AND account_id = $2 AND host = $3 FOR UPDATE`,
+			if err := tx.QueryRow(r.Context(), `SELECT ended_at IS NOT NULL FROM shell_sessions WHERE id = $1 AND account_id = $2 AND host = $3 AND box_id IS NULL FOR UPDATE`,
 				id, acct.ID, host).Scan(&ended); err != nil || ended {
 				return err
 			}

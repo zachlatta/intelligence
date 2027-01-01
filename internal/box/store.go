@@ -19,7 +19,10 @@ type Store struct {
 	Now func() time.Time
 }
 
-type Actor struct {
+type Actor = Personal
+
+// Personal identifies an owner authenticated with a permanent host key.
+type Personal struct {
 	Account int64
 	Host    string
 }
@@ -124,9 +127,12 @@ type change func(pgx.Tx, Status) error
 
 func (s Store) change(ctx context.Context, a Actor, k Key, action string, apply change) error {
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := scan(tx.QueryRow(ctx, projection+" AND b.id=$2 AND b.generation=$3 AND b.deleted_at IS NULL FOR UPDATE OF b", a.Account, k.ID, k.Generation))
+		b, err := scan(tx.QueryRow(ctx, projection+" AND b.id=$2 AND b.generation=$3 AND (b.deleted_at IS NULL OR $4) FOR UPDATE OF b", a.Account, k.ID, k.Generation, action == "remove"))
 		if err != nil {
 			return err
+		}
+		if action == "remove" && (b.Phase == "deleted" || b.Phase == "removing") {
+			return nil
 		}
 		if err = apply(tx, b); err != nil {
 			return err
@@ -165,7 +171,7 @@ func (s Store) Resume(ctx context.Context, a Actor, k Key) error {
 		}
 		now := s.Now()
 		_, err := tx.Exec(ctx, `UPDATE boxes SET generation=generation+1,desired_state='running',phase='queued',last_activity_at=$2,
- updated_at=$2,stopped_at=NULL,reminder_sent_at=NULL,idle_warned_at=NULL,snapshot_meta='{}' WHERE id=$1`, b.ID, now)
+ updated_at=$2,stopped_at=NULL,reminder_sent_at=NULL,idle_warned_at=NULL WHERE id=$1`, b.ID, now)
 		if err != nil {
 			return err
 		}
@@ -181,7 +187,7 @@ func (s Store) Delete(ctx context.Context, a Actor, k Key, manifest string) erro
 			return ErrConflict
 		}
 		_, err := tx.Exec(ctx, `UPDATE boxes SET desired_state='deleted',updated_at=$2,
- phase=CASE WHEN $3 THEN 'deleted' ELSE 'removing' END,deleted_at=CASE WHEN $3 THEN $2 END WHERE id=$1`, k.ID, s.Now(), b.Host == "")
+ phase=CASE WHEN $3 THEN 'deleted' ELSE 'removing' END,deleted_at=CASE WHEN $3 THEN $2::timestamptz END WHERE id=$1`, k.ID, s.Now(), b.Host == "")
 		return err
 	})
 }
@@ -204,11 +210,11 @@ func (s Store) connect(ctx context.Context, a Actor, k Key, term, action string)
 			return err
 		}
 		if term != "" {
-			return tx.QueryRow(ctx, `UPDATE box_terminals SET state='attached',caller_host=$4,attached_at=$5,detached_at=NULL
+			return tx.QueryRow(ctx, `UPDATE box_terminals SET state='attached',caller_host=$4,attached_at=$5,last_activity_at=$5,detached_at=NULL
  WHERE id=$1 AND box_id=$2 AND generation=$3 AND state='detached' RETURNING id::text`, term, k.ID, k.Generation, a.Host, now).Scan(&term)
 		}
-		return tx.QueryRow(ctx, `INSERT INTO box_terminals(account_id,box_id,generation,caller_host,state,attached_at)
- VALUES($1,$2,$3,$4,'attached',$5) RETURNING id::text`, a.Account, k.ID, k.Generation, a.Host, now).Scan(&term)
+		return tx.QueryRow(ctx, `INSERT INTO box_terminals(account_id,box_id,generation,caller_host,state,attached_at,last_activity_at)
+ VALUES($1,$2,$3,$4,'attached',$5,$5) RETURNING id::text`, a.Account, k.ID, k.Generation, a.Host, now).Scan(&term)
 	})
 	return term, err
 }
