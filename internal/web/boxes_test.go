@@ -44,4 +44,9 @@ func TestBoxHostAccess(t *testing.T) {
 	publishTestImage(t, d, "sha256:"+strings.Repeat("a", 64))
 	post(201)
 	read(200)
+	var recorded bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT FROM audit_events a JOIN boxes b ON b.id::text=a.object_id
+ WHERE a.action='box.create' AND a.actor_id='host-a' AND a.account_id=b.account_id AND a.object_type='box')`).Scan(&recorded); err != nil || !recorded {
+		t.Fatal("missing host audit", err)
+	}
 }

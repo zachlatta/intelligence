@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 )
@@ -66,7 +67,10 @@ func (s Store) Status(ctx context.Context, a Actor, id string) (Status, error) {
 func record(ctx context.Context, tx pgx.Tx, a Actor, b Status, action string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO box_events(account_id,box_id,generation,caller_host,target_host,action,result)
  VALUES($1,$2,$3,$4,$5,$6,'ok')`, a.Account, b.ID, b.Generation, a.Host, b.Host, action)
-	return err
+	if err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{AccountID: audit.AccountID(a.Account), Action: "box." + action, ObjectType: "box", ObjectID: b.ID, Summary: map[string]any{"caller_host": a.Host, "target_host": b.Host, "generation": b.Generation}})
 }
 
 // Create never reopens a request, even after removal. A later retry may

@@ -49,7 +49,7 @@ func TestDockerEvidence(t *testing.T) {
 	f.write("internal/runner/base.go", "changed")
 	c := f.host(runner, gates)[0]
 	var in string
-	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker", "TestAReplacedHostClientOnDocker"} {
+	for _, name := range []string{"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerPostgresNeedsEachCapability", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker", "TestAReplacedHostClientOnDocker", "TestBoxDiscardOnDocker"} {
 		in += event("runner", name, "pass", "")
 	}
 	if err := c.verify(strings.NewReader(in), &bytes.Buffer{}); err == nil {
@@ -123,7 +123,7 @@ func TestBotGateDockerEvidence(t *testing.T) {
 	f.write("internal/runner/bot_gate.go", "changed")
 	c := f.host(runner, gates)[1]
 	const name = "TestBotGateOnDocker"
-	other := event("web", "TestBotTranscriptOnDocker", "pass", "") + event("web", "TestRunTranscriptOnDocker", "pass", "") + event("web", "TestShellOnDocker", "pass", "")
+	other := event("web", "TestBotTranscriptOnDocker", "pass", "") + event("web", "TestRunTranscriptOnDocker", "pass", "") + event("web", "TestShellOnDocker", "pass", "") + event("web", "TestPersonalBoxOnDocker", "pass", "")
 	if err := c.verify(strings.NewReader(other+event("web", name, "pass", "")), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}

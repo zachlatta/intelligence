@@ -17,6 +17,10 @@ func TestBoxDiscardOnDocker(t *testing.T) {
 	if image == "" {
 		t.Skip("needs a pinned local runner image")
 	}
+	if !imageRE.MatchString(image) {
+		t.Fatal("need a digest-pinned local runner image")
+	}
+	dockerT(t, "image", "inspect", "--format", "{{.Id}}", image)
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "app")
 	if err := os.Mkdir(repo, 0700); err != nil {

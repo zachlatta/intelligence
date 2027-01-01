@@ -33,11 +33,11 @@ var webTests []string
 var dockerTests = []string{
 	"TestDockerServiceIsConfined", "TestDockerOutputIsBounded", "TestDockerRemovesOnlyAnUnusedImage",
 	"TestDockerPostgresNeedsEachCapability", "TestEnvironmentOnDocker", "TestEnvironmentRestartBeforeUpdateOnDocker", "TestAReplacedHostClientOnDocker",
-	"TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker", "TestStandbyOnDocker",
+	"TestTryOnDocker", "TestSavedSetupOnDocker", "TestOwnChecksOnDocker", "TestStandbyOnDocker", "TestBoxDiscardOnDocker",
 }
 
 // webDockerTests need internal/web's test server and database beside the Docker daemon.
-var webDockerTests = []string{"TestBotGateOnDocker", "TestBotTranscriptOnDocker", "TestRunTranscriptOnDocker", "TestShellOnDocker"}
+var webDockerTests = []string{"TestBotGateOnDocker", "TestBotTranscriptOnDocker", "TestRunTranscriptOnDocker", "TestShellOnDocker", "TestPersonalBoxOnDocker"}
 
 // botGateCode is what runs a container bot's gate or a shell session, or saves a container's transcripts, outside internal/runner: a change to it needs
 // webDockerTests too.

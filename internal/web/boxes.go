@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -38,16 +37,8 @@ func (a *app) sweepBoxes(ctx context.Context) {
 
 func (a *app) boxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+boxwire.DisplayPath, a.display)
-	for _, action := range []string{"create", "sync", "report", "attach", "exec", "stop", "resume", "remove"} {
-		path := "/api/boxes"
-		switch action {
-		case "create":
-		case "sync", "report":
-			path += "/" + action
-		default:
-			path += "/{id}/" + action
-		}
-		mux.HandleFunc("POST "+path, a.hostWrite(func(acct accounts.Account, host string) http.HandlerFunc {
+	handler := func(action string) http.HandlerFunc {
+		return a.hostWrite(func(acct accounts.Account, host string) http.HandlerFunc {
 			return func(w http.ResponseWriter, r *http.Request) {
 				actor := box.Actor{Account: acct.ID, Host: host}
 				if !a.permitBox(w, r, actor) {
@@ -56,7 +47,13 @@ func (a *app) boxRoutes(mux *http.ServeMux) {
 				w.Header().Set("Cache-Control", "no-store")
 				a.boxAction(w, r, actor, action)
 			}
-		}))
+		})
+	}
+	mux.HandleFunc("POST /api/boxes", handler("create"))
+	mux.HandleFunc("POST /api/boxes/sync", handler("sync"))
+	mux.HandleFunc("POST /api/boxes/report", handler("report"))
+	for _, action := range []string{"attach", "exec", "stop", "resume", "remove"} {
+		mux.HandleFunc("POST /api/boxes/{id}/"+action, handler(action))
 	}
 }
 
