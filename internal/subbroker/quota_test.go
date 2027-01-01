@@ -43,29 +43,50 @@ func TestHeaderQuota(t *testing.T) {
 		want           Quota
 		spent          bool
 	}{
-		{"nothing read: not held back, on pace", Claude, nil, Quota{100, 0}, false},
-		{"claude: a week with half its time to run", Claude, claude("7d-utilization", "0.35", "7d-reset", unix(now.Add(84*time.Hour))), Quota{65, 15}, false},
+		{"nothing read: not held back, on pace", Claude, nil, Quota{Left: 100, Pace: 0}, false},
+		{"claude: a week with half its time to run", Claude, claude("7d-utilization", "0.35", "7d-reset", unix(now.Add(84*time.Hour))), Quota{Left: 65, Pace: 15}, false},
 		{"claude: the lowest pace and the lowest left are from different windows", Claude,
-			claude("5h-utilization", "0.3", "5h-reset", unix(now.Add(5*time.Hour)), "7d-utilization", "0.55", "7d-reset", unix(now.Add(84*time.Hour))), Quota{45, -30}, false},
-		{"claude: exactly the reserve", Claude, claude("7d-utilization", "0.95", "7d-reset", unix(now.Add(84*time.Hour))), Quota{5, -45}, true},
-		{"claude: over its limit", Claude, claude("5h-utilization", "1.2"), Quota{0, 0}, true},
-		{"claude: no reset, so no pace", Claude, claude("5h-utilization", "0.35"), Quota{65, 0}, false},
+			claude("5h-utilization", "0.3", "5h-reset", unix(now.Add(5*time.Hour)), "7d-utilization", "0.55", "7d-reset", unix(now.Add(84*time.Hour))), Quota{Left: 45, Pace: -30}, false},
+		{"claude: exactly the reserve", Claude, claude("7d-utilization", "0.95", "7d-reset", unix(now.Add(84*time.Hour))), Quota{Left: 5, Pace: -45}, true},
+		{"claude: over its limit", Claude, claude("5h-utilization", "1.2"), Quota{Left: 0, Pace: 0}, true},
+		{"claude: no reset, so no pace", Claude, claude("5h-utilization", "0.35"), Quota{Left: 65, Pace: 0}, false},
 		{"claude: a passed reset is full, and the other window paces", Claude,
-			claude("5h-utilization", "1", "5h-reset", past, "7d-utilization", "0.35", "7d-reset", unix(now.Add(84*time.Hour))), Quota{65, 15}, false},
-		{"claude: a reset now has passed", Claude, claude("5h-utilization", "1", "5h-reset", unix(now)), Quota{100, 0}, false},
-		{"claude: unreadable", Claude, claude("5h-utilization", "NaN", "7d-utilization", "-1"), Quota{100, 0}, false},
+			claude("5h-utilization", "1", "5h-reset", past, "7d-utilization", "0.35", "7d-reset", unix(now.Add(84*time.Hour))), Quota{Left: 65, Pace: 15}, false},
+		{"claude: a reset now has passed", Claude, claude("5h-utilization", "1", "5h-reset", unix(now)), Quota{Left: 100, Pace: 0}, false},
+		{"claude: unreadable", Claude, claude("5h-utilization", "NaN", "7d-utilization", "-1"), Quota{Left: 100, Pace: 0}, false},
 		{"codex: both windows", Codex, codex("primary-used-percent", "45", "primary-window-minutes", "300", "primary-reset-at", unix(now.Add(time.Hour)),
-			"secondary-used-percent", "70", "secondary-window-minutes", "10080", "secondary-reset-at", unix(now.Add(84*time.Hour))), Quota{30, -20}, false},
+			"secondary-used-percent", "70", "secondary-window-minutes", "10080", "secondary-reset-at", unix(now.Add(84*time.Hour))), Quota{Left: 30, Pace: -20}, false},
 		{"codex: a passed week", Codex, codex("primary-used-percent", "45", "primary-window-minutes", "300", "primary-reset-at", unix(now.Add(time.Hour)),
-			"secondary-used-percent", "99", "secondary-window-minutes", "10080", "secondary-reset-at", past), Quota{55, 35}, false},
+			"secondary-used-percent", "99", "secondary-window-minutes", "10080", "secondary-reset-at", past), Quota{Left: 55, Pace: 35}, false},
 		{"codex: the week as primary, an unused secondary", Codex, codex("primary-used-percent", "10", "primary-window-minutes", "10080", "primary-reset-at", unix(now.Add(7*day)),
-			"secondary-used-percent", "0", "secondary-window-minutes", "0", "secondary-reset-at", ""), Quota{90, -10}, false},
+			"secondary-used-percent", "0", "secondary-window-minutes", "0", "secondary-reset-at", ""), Quota{Left: 90, Pace: -10}, false},
 	} {
 		got := HeaderQuota(c.provider, c.h, now)
 		if !near(got.Left, c.want.Left) || !near(got.Pace, c.want.Pace) || got.Spent() != c.spent {
 			t.Errorf("%s: %+v spent %v, want %+v %v", c.name, got, got.Spent(), c.want, c.spent)
 		}
 	}
+}
+
+func TestPlanLimitNoStartingLease(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct)
+ SELECT account_id,provider,login,'USD',0 FROM broker_provider_logins`); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		leases, err := f.broker.Issue(t.Context(), f.acct, "devbox-1", f.clock.Now().Add(time.Hour))
+		if err != nil || len(leases) != want {
+			t.Fatalf("got %d starting leases, want %d: %v", len(leases), want, err)
+		}
+	}
+	check(0)
+	if _, err := f.d.Owner.Exec(t.Context(), "UPDATE plan_fees SET limit_pct=NULL"); err != nil {
+		t.Fatal(err)
+	}
+	check(3)
 }
 
 func (f *fixture) reading(t *testing.T, provider, login, window string, used float64, resets, at time.Time) {
@@ -134,6 +155,13 @@ func TestLeasesStartOnTheLoginWhoseQuotaExpiresFirst(t *testing.T) {
 			setup func(t *testing.T, first, second string, now time.Time)
 			want  string // "first" or "second"
 		}{
+			{"first at custom limit", func(t *testing.T, first, second string, now time.Time) {
+				f.reading(t, provider, first, "7d", 25, now.Add(day), now)
+				if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct)
+ SELECT account_id,provider,login,'USD',25 FROM broker_provider_logins WHERE provider=$1 AND login=$2`, provider, first); err != nil {
+					t.Fatal(err)
+				}
+			}, "second"},
 			{"equal left: the sooner reset", func(t *testing.T, first, second string, now time.Time) {
 				f.reading(t, provider, first, "7d", 35, now.Add(3*day), now)
 				f.reading(t, provider, second, "7d", 35, now.Add(day), now)

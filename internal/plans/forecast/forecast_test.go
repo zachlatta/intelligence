@@ -189,7 +189,7 @@ func TestLateReadingDoesNotChangeForecast(t *testing.T) {
 			history = append(history, Reading{First: late, Last: late, Reset: reset, Used: 71, Count: 1})
 		}
 	}
-	f := Forecast(now, []Meter{{Provider: "codex", Supply: Supply{10, reset.Add(Week)}, History: history}})
+	f := Forecast(now, []Meter{{Provider: "codex", Supply: Supply{Used: 10, Reset: reset.Add(Week)}, History: history}})
 	if !f.Ready || f.DayRate != 11.5 || f.WeekRate != 83.5/7 || len(f.Early) > 0 || len(f.Tight) > 0 {
 		t.Fatalf("forecast: %+v", f)
 	}
@@ -244,6 +244,24 @@ func demand(provider string, used, day, week float64, refill time.Duration) Mete
 	return Meter{Provider: provider, Supply: Supply{Used: used, Reset: reset}, History: rows}
 }
 
+func TestPlanLimitForecast(t *testing.T) {
+	m := demand("claude", 25, 5, 20, day)
+	m.LimitPct = new(25)
+	f := Forecast(forecastNow, []Meter{m})
+	if !f.Ready || len(f.Tight) != 1 || f.Tight[0].Fast.Extra != 1 || f.Tight[0].Fast.After != 0 || f.Tight[0].Fast.Short == 0 {
+		t.Fatalf("custom capacity: %+v", f)
+	}
+	m.LimitPct = new(0)
+	other := demand("claude", 20, 1, 7, 2*day)
+	if f := Forecast(forecastNow, []Meter{m, other}); !f.Ready || len(f.Tight) != 0 {
+		t.Fatalf("second login: %+v", f)
+	}
+	// Even after a refill, the first plan supplies only its configured capacity.
+	if gap := project(forecastNow, []Supply{{Reset: forecastNow.Add(time.Hour), LimitPct: new(1)}}, 24); gap.After != 2*time.Hour {
+		t.Fatalf("refill: %+v", gap)
+	}
+}
+
 func TestExtraPlans(t *testing.T) {
 	whole := float64(Usable)
 	for _, tc := range []struct {
@@ -261,7 +279,7 @@ func TestExtraPlans(t *testing.T) {
 		{3*whole + 0.01, 1, 3},
 		{whole, 4, 0},
 	} {
-		if got := extraPlans(tc.weekly, tc.plans); got != tc.want {
+		if got := extraPlans(tc.weekly, float64(tc.plans)*Usable); got != tc.want {
 			t.Errorf("%g over %d plans: %d more, want %d", tc.weekly, tc.plans, got, tc.want)
 		}
 	}
@@ -417,7 +435,7 @@ func TestUseExpiringBalanceFirst(t *testing.T) {
 	now := forecastNow
 	// After the first reset, the second login must be used before its
 	// own reset or those 20 remaining points are lost.
-	g := project(now, []Supply{{95, now.Add(time.Hour)}, {74, now.Add(21 * time.Hour)}}, 30)
+	g := project(now, []Supply{{Used: 95, Reset: now.Add(time.Hour)}, {Used: 74, Reset: now.Add(21 * time.Hour)}}, 30)
 	if g.Short != 0 {
 		t.Fatalf("discarded usable points: %+v", g)
 	}

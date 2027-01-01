@@ -1032,7 +1032,11 @@ each CLI behaves behind it.
   headers alone decide, and a bound session stays, so it never costs a request. A login nothing has
   read counts as exactly on pace (0), and equal paces go to the most left. A login with 5% or less
   left in either window (the reserve; a window that has reset is full) comes after every other, but
-  still serves when no other can. A bound session does not move because another login ranks higher,
+  still serves when no other can. An explicit usage limit on Plans overrides this fallback.
+  Once any applicable window reaches that limit, even a bound session must move, and
+  a request with no eligible login gets 429. A failed meter query excludes logins with
+  custom limits. The broker also skips capped logins for its starting choice on a devbox.
+  A bound session does not move because another login ranks higher,
   only when its own is no longer eligible, or is at the reserve while another eligible one is not.
   Eligible: enabled, not `needs_enroll`, a live access token, and not cooling. A rate-limit or
   overload answer (429, 529, or a quota marked `rejected`) cools the login until the provider's

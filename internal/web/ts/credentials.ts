@@ -79,6 +79,32 @@ function field(box: Element, name: string): HTMLInputElement | null {
   return box.querySelector<HTMLInputElement>(`[name="${name}"]`);
 }
 
+for (const form of document.querySelectorAll<HTMLFormElement>(".plan-limit form")) {
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const card = form.closest<HTMLElement>(".plan-card")!;
+    const buttons = form.querySelectorAll("button");
+    if (buttons[0]?.disabled) return;
+    const reset = event.submitter?.getAttribute("name") === "resetLimit";
+    const status = form.querySelector('[role="status"]')!;
+    const input = field(form, "limit")!;
+    const limitPct = reset ? null : input.valueAsNumber;
+    if (limitPct !== null && !Number.isInteger(limitPct)) {
+      status.textContent = "Enter a whole percentage from 0 to 100.";
+      return;
+    }
+    buttons.forEach((button) => { button.disabled = true; });
+    status.textContent = "Saving…";
+    try {
+      await api("PUT", "/api/usage/limit", { provider: card.dataset.provider, login: card.dataset.account, limitPct });
+      location.reload();
+    } catch {
+      status.textContent = "Could not save the limit. Try again.";
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  });
+}
+
 const fees = document.querySelector<HTMLFormElement>("#fee-form");
 fees?.addEventListener("submit", async (e) => {
   e.preventDefault();

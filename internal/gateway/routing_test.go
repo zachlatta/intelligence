@@ -1142,3 +1142,33 @@ func TestHostScopeHasItsOwnCapAndBucket(t *testing.T) {
 		t.Fatalf("unset HostRunCap: %v, want RunCap's 1", err)
 	}
 }
+
+func TestPlanLimitRouting(t *testing.T) {
+	t.Parallel()
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		f := newPaceFixture(t, provider)
+		set := func(name string, limit any) {
+			t.Helper()
+			if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct)
+  VALUES ($1,$2,$3,'USD',$4) ON CONFLICT(account_id,provider,login) DO UPDATE SET limit_pct=excluded.limit_pct`, f.acct, provider, f.login(name), limit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.headers(t, "a", window{"5h", 25, time.Hour})
+		f.wantPick(t, "session", "", "a", "best pace")
+		set("a", 25)
+		f.wantPick(t, "session", "", "b", "bound session moves at equality")
+		set("b", 0)
+		if _, err := f.router.Pick(t.Context(), f.key("session"), ""); !errors.Is(err, ErrNoLogin) {
+			t.Fatalf("all limited: %v", err)
+		}
+		set("a", 26)
+		f.wantPick(t, "session", "", "a", "updated limit")
+		f.reading(t, "a", window{"7d", 26, day}, f.clk.now())
+		if _, err := f.router.Pick(t.Context(), f.key("session"), ""); !errors.Is(err, ErrNoLogin) {
+			t.Fatalf("weekly meter overrides affinity: %v", err)
+		}
+		set("a", nil)
+		f.wantPick(t, "session", "", "a", "reset")
+	}
+}

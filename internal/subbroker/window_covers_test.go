@@ -3,8 +3,8 @@ package subbroker_test
 import (
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/plans"
 	"github.com/zachlatta/intelligence/internal/subbroker"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // The gateway holds an Antigravity model by its quota group and a suggestion skips it by its quota
@@ -19,7 +19,7 @@ func TestWindowCoversAgreesWithTheGatewaysModelGroups(t *testing.T) {
 			t.Errorf("AntigravityGroup(%q) = %q, want %q", model, got, want)
 		}
 		for _, group := range []string{"claude-gpt", "gemini"} {
-			if got := workflow.WindowCovers(group+"/5h", model); got != (group == want) {
+			if got := plans.WindowCovers(group+"/5h", model); got != (group == want) {
 				t.Errorf("WindowCovers(%s/5h, %q) = %t, but the gateway's group is %q", group, model, got, want)
 			}
 		}

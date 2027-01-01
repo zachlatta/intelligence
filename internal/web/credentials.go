@@ -34,6 +34,7 @@ type credLogin struct {
 	AccessExpiresAt                                      time.Time
 	LoginExpiresAt, LastRefreshedAt                      *time.Time
 	RefreshFailures                                      int
+	LimitPct                                             *int
 	LeasedHosts                                          []string
 }
 
@@ -85,15 +86,16 @@ func (v viewer) savedLogins(ctx context.Context) ([]credLogin, error) {
                 CASE WHEN health = 'ok' AND access_expires_at <= now() THEN 'access_expired'
                      WHEN health = 'ok' AND last_refreshed_at IS NULL THEN 'unconfirmed'
                      ELSE health END, last_error, enabled, access_expires_at,
-				login_expires_at, last_refreshed_at, refresh_failures, leased_hosts
-			FROM broker_login_health ORDER BY array_position(ARRAY['claude','codex','antigravity'], provider), login`)
+				login_expires_at, last_refreshed_at, refresh_failures, leased_hosts,
+               (SELECT f.limit_pct FROM plan_fees f WHERE f.provider=b.provider AND f.login=b.login)
+			FROM broker_login_health b ORDER BY array_position(ARRAY['claude','codex','antigravity'], provider), login`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (credLogin, error) {
 		var l credLogin
 		return l, row.Scan(&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Status, &l.Health, &l.LastError, &l.Enabled, &l.AccessExpiresAt,
-			&l.LoginExpiresAt, &l.LastRefreshedAt, &l.RefreshFailures, &l.LeasedHosts)
+			&l.LoginExpiresAt, &l.LastRefreshedAt, &l.RefreshFailures, &l.LeasedHosts, &l.LimitPct)
 	})
 }
 

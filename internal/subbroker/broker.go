@@ -433,8 +433,9 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 		}
 		rows, err := tx.Query(ctx, `SELECT l.id::text, l.provider, l.login,
 				l.access_expires_at > $3 AND (st.cooling_until IS NULL OR st.cooling_until <= $3) AS ready,
-				coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at
+				coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at,f.limit_pct
 			FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
+            LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
 			WHERE l.account_id = $1 AND l.status <> 'needs_enroll' AND l.enabled AND ($2::text[] IS NULL OR l.provider = ANY($2))
 			ORDER BY array_position(ARRAY['claude','codex','antigravity'], l.provider), l.login`, account, providers, now)
 		if err != nil {
@@ -449,7 +450,7 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 			var c cand
 			var headers []byte
 			var seen *time.Time
-			if err := r.Scan(&c.id, &c.provider, &c.login, &c.ready, &headers, &seen); err != nil {
+			if err := r.Scan(&c.id, &c.provider, &c.login, &c.ready, &headers, &seen, &c.headers.LimitPct); err != nil {
 				return c, err
 			}
 			if seen != nil {
@@ -509,7 +510,7 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 				b.logf("broker: read usage_pace, choosing %s's starting %s login by quota headers alone: %v", host, provider, err)
 			}
 			for i, c := range cands {
-				if c.provider != provider {
+				if c.provider != provider || c.headers.LimitPct != nil && (err != nil || quotas[c.login].Spent()) {
 					continue
 				}
 				j, ok := best[provider]
@@ -520,6 +521,12 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 		}
 		for i, c := range cands {
 			j, picked := best[c.provider]
+			// Without an initial choice the devbox uses the first file.
+			// Don't give it a capped fallback. Existing leases keep metering.
+			if !started[c.provider] && !picked && c.headers.LimitPct != nil &&
+				(c.provider == Claude || c.provider == Codex || *c.headers.LimitPct == 0) {
+				continue
+			}
 			start := picked && i == j
 			var s *int
 			if c.provider == Claude {

@@ -3,7 +3,6 @@ package workflow
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -43,12 +42,21 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 	if len(capable) == 0 || !available {
 		return fmt.Sprintf("%s cannot run on %s: the host does not have it.", route, host), nil
 	}
+	return loginRefusal(ctx, tx, account, host, provider, model, ofGroup, false)
+}
+
+// Fixed models normally have no reserve. A limit entered on Plans also
+// applies to them, while unconfigured logins retain their existing rules.
+func loginRefusal(ctx context.Context, tx pgx.Tx, account int64, host, provider, model string, ofGroup, customOnly bool) (string, error) {
 	// The logins the host's agents use, as model_group_candidates knows them: its own active ones, and
 	// through the gateway the account's enabled broker logins. A signed-out one is listed to be counted.
-	rows, err := tx.Query(ctx, `SELECT coalesce(p.account, b.login), coalesce(p.broken, false) OR coalesce(b.broken, false),
+	rows, err := tx.Query(ctx, `SELECT coalesce(p.broken, false) OR coalesce(b.broken, false),
+            coalesce(f.limit_pct=0,false),
 			coalesce((SELECT array_agg(c.window_id) FROM usage_current c
-				WHERE c.provider = $3 AND c.account = coalesce(p.account, b.login) AND (c.remaining_pct < $4 OR $5 AND c.remaining_pct <= model_group_reserve_pct())
-				  AND (c.resets_at IS NOT NULL OR NOT c.stale)), '{}') -- what is used up stays so until its reset
+				WHERE c.provider = $3 AND c.account = coalesce(p.account, b.login) AND CASE
+                  WHEN f.limit_pct IS NOT NULL THEN c.remaining_pct <= 100 - f.limit_pct
+                  ELSE NOT $6 AND (c.remaining_pct < $4 OR $5 AND c.remaining_pct <= model_group_reserve_pct())
+                    AND (c.resets_at IS NOT NULL OR NOT c.stale) END), '{}') -- what is used up stays so until its reset
 		FROM (SELECT account, status = 'broken' AS broken FROM plan_host_auth
 			WHERE host = $2 AND provider = $3 AND (active OR status = 'broken')) p
 		FULL JOIN (SELECT login, status = 'needs_enroll' OR status = 'refresh_failing' AND access_expires_at <= now()
@@ -56,19 +64,19 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 			FROM broker_provider_logins WHERE account_id = $1 AND provider = $3 AND enabled
 			  AND EXISTS (SELECT 1 FROM usage_sources g WHERE g.host = $2 AND g.provider = $3 AND g.account = ''
 				AND g.gateway AND g.ok AND (g.received_at > now() - interval '15 minutes'
-				  OR broker_provider_logins.status = 'active' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name = g.host AND h.connected)))) b ON b.login = p.account`,
-		account, host, provider, usedUpPct, ofGroup)
+				  OR broker_provider_logins.status = 'active' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name = g.host AND h.connected)))) b ON b.login = p.account
+        LEFT JOIN plan_fees f ON f.account_id=$1 AND f.provider=$3 AND f.login=coalesce(p.account,b.login)`,
+		account, host, provider, usedUpPct, ofGroup, customOnly)
 	if err != nil {
 		return "", err
 	}
 	type login struct {
-		name   string
-		broken bool
-		usedUp []string
+		broken, paused bool
+		usedUp         []string
 	}
 	logins, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (login, error) {
 		var l login
-		return l, r.Scan(&l.name, &l.broken, &l.usedUp)
+		return l, r.Scan(&l.broken, &l.paused, &l.usedUp)
 	})
 	if err != nil {
 		return "", err
@@ -76,32 +84,21 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 	if len(logins) == 0 {
 		return "", nil
 	}
+	limited := false
 	for _, l := range logins {
-		blocked := l.broken
+		blocked := l.paused
 		for _, w := range l.usedUp {
-			blocked = blocked || WindowCovers(w, model)
+			blocked = blocked || plans.WindowCovers(w, model)
 		}
-		if !blocked {
+		limited = limited || blocked
+		if !blocked && !l.broken {
 			return "", nil
 		}
 	}
-	return fmt.Sprintf("%s cannot run on %s: every login there is out of quota (or at its group's reserve) or signed out.", route, host), nil
-}
-
-// WindowCovers says whether quota window id (usage_readings.window_id) limits model: a plain one
-// ("7d") limits all of a login's models, a pool's ("fable/7d", "claude-gpt/5h") those with a word of
-// the pool's name in their own.
-func WindowCovers(id, model string) bool {
-	i := strings.LastIndexByte(id, '/')
-	if i < 0 {
-		return true
+	if customOnly && !limited {
+		return "", nil
 	}
-	for word := range strings.SplitSeq(id[:i], "-") {
-		if word != "" && strings.Contains(strings.ToLower(model), strings.ToLower(word)) {
-			return true
-		}
-	}
-	return false
+	return fmt.Sprintf("%s/%s cannot run on %s: every login there is out of quota (or at its group's reserve) or signed out.", provider, model, host), nil
 }
 
 // GroupOffers says whether provider and model is one of model group's members, enabled and with its

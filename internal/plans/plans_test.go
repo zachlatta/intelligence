@@ -9,6 +9,64 @@ import (
 	"github.com/zachlatta/intelligence/internal/usage"
 )
 
+func TestPlanLimitProviderSettings(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := t.Context()
+	reader := dbtest.Reader(t, d, "host-1")
+	exec := func(query string) {
+		t.Helper()
+		if _, err := d.Owner.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO hosts(name,last_seen,connected,providers)
+		VALUES ('host-1',now(),true,'[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]}]');
+		INSERT INTO usage_sources(host,provider,account,ok,received_at,gateway)
+		VALUES ('host-1','claude','',true,now(),true);
+		INSERT INTO usage_accounts(provider,account,first_seen,last_seen)
+		VALUES ('claude','plan-a@example.com',now(),now());
+		INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+		VALUES ('claude','plan-a@example.com','7d',604800,10,now()+interval '3 days',now(),now());
+		INSERT INTO broker_provider_logins(account_id,provider,login,sealed,status,enabled,access_expires_at,enrolled_at,updated_at)
+		SELECT account_id,'claude','plan-a@example.com','\x00','active',true,now()+interval '1 hour',now(),now()
+		FROM host_keys WHERE host='host-1';
+		INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct)
+		SELECT account_id,'claude','plan-a@example.com','USD',25 FROM host_keys WHERE host='host-1';
+		INSERT INTO model_groups(account_id,name,token)
+		SELECT account_id,'Example','example_model' FROM host_keys WHERE host='host-1';
+		INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
+		SELECT account_id,id,1,'claude','claude-opus-5-5','','plan-a@example.com','7d' FROM model_groups`)
+	check := func(enabled bool, wantReason string) {
+		t.Helper()
+		var eligible bool
+		var reason string
+		if err := reader.QueryRow(ctx, "SELECT eligible, reason FROM model_group_candidates WHERE login='plan-a@example.com'").Scan(&eligible, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if eligible != enabled || reason != wantReason {
+			t.Errorf("candidate eligible=%v reason=%q, want %v %q", eligible, reason, enabled, wantReason)
+		}
+		v, err := plans.List(ctx, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if enabled {
+			if len(v.Plans) != 1 || v.Plans[0].LimitPct == nil || *v.Plans[0].LimitPct != 25 {
+				t.Errorf("want one plan with its saved limit, got %+v", v.Plans)
+			}
+		} else if len(v.Plans) != 0 {
+			t.Errorf("disabled provider still listed: %+v", v.Plans)
+		}
+	}
+	check(true, "")
+	exec(`INSERT INTO settings(scope,key,value) VALUES ('provider','claude','{"enabled":false}')
+		ON CONFLICT (account_id,scope,key) DO UPDATE SET value=excluded.value`)
+	check(false, "Provider disabled")
+	exec(`UPDATE settings SET value='{"enabled":true}' WHERE account_id IS NULL AND scope='provider' AND key='claude'`)
+	check(true, "")
+}
+
 func TestListAndDisabledProviders(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -110,14 +168,28 @@ func TestBrokerLogin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude"); err != nil || got != "roomy@example.com" {
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude", ""); err != nil || got != "roomy@example.com" {
 		t.Fatalf("host-1: %q %v", got, err)
 	}
-	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-2", "claude"); err != nil || got != "" {
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-2", "claude", ""); err != nil || got != "" {
 		t.Fatalf("host-2: %q %v", got, err)
 	}
-	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "codex"); err != nil || got != "" {
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "codex", ""); err != nil || got != "" {
 		t.Fatalf("codex: %q %v", got, err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts(id,username,password_hash,role_name) VALUES (5,'owner','x','role_5');
+ INSERT INTO host_keys(host,account_id,key_hash,created_at) VALUES ('host-1',5,'k',now());
+ INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES (5,'claude','roomy@example.com','USD',10)`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude", ""); err != nil || got != "tight@example.com" {
+		t.Fatalf("preferred login reached its limit: %q %v", got, err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES (5,'claude','tight@example.com','USD',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude", ""); err == nil {
+		t.Fatal("would fall back to a capped default lease")
 	}
 	// A host whose provider is routed through Intelligence's gateway (usage_sources.gateway) must
 	// not be pinned to a local broker lease directory even while it still holds leases for
@@ -126,7 +198,7 @@ func TestBrokerLogin(t *testing.T) {
 		VALUES ('host-1', 'claude', '', true, true, now(), now())`); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude"); err != nil || got != "" {
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude", ""); err != nil || got != "" {
 		t.Fatalf("gateway-routed host-1: %q %v, want empty so the gateway routes it", got, err)
 	}
 }

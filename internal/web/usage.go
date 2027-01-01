@@ -37,6 +37,8 @@ var usageFuncs = template.FuncMap{
 	"until":         until,
 	"pct":           pct,
 	"planMeter":     planMeter,
+	"defaultLimit":  func() int { return forecast.Usable },
+	"reserve":       func(limit *int) int { return 100 - *limit },
 	"providerName":  providerName,
 	"join":          strings.Join,
 	"short":         short,
@@ -153,7 +155,7 @@ func planCards(plans fleet.PlansView, logins []credLogin, hist []fleet.Series, p
 
 	for i, l := range logins {
 		if !matched[l.ID] {
-			cards = append(cards, planCard{Plan: fleet.Plan{Provider: l.Provider, Account: l.Login, Label: l.Login, Plan: l.Plan}, Saved: &logins[i]})
+			cards = append(cards, planCard{Plan: fleet.Plan{Provider: l.Provider, Account: l.Login, Label: l.Login, Plan: l.Plan, LimitPct: l.LimitPct}, Saved: &logins[i]})
 		}
 	}
 	slices.SortStableFunc(cards, func(a, b planCard) int { return a.priority() - b.priority() })
@@ -284,7 +286,7 @@ func meterPercents(left, scale float64) (usedText, leftText, position string) {
 	return format(n), leftText, strings.TrimSuffix(leftText, "%")
 }
 
-func planMeter(w fleet.PlanWindow) windowMeter {
+func planMeter(w fleet.PlanWindow, limit *int) windowMeter {
 	if w.Elapsed || w.RemainingPct == nil {
 		return windowMeter{Class: "unknown", Left: "reset, not read since", Width: "0"}
 	}
@@ -292,14 +294,22 @@ func planMeter(w fleet.PlanWindow) windowMeter {
 	used := 100 - left
 	usedText, leftText, width := meterPercents(left, 100)
 	m := windowMeter{Class: "ok", Used: usedText, Left: leftText + " left", Width: width}
+	available, capacity := left, 100.0
+	if limit != nil {
+		capacity = float64(*limit)
+		available = left - (100 - capacity)
+	}
 	switch {
 	case w.Stale:
 		m.Class = "unknown"
 		return m
+	case limit != nil && available <= 0:
+		m.Class, m.Forecast = "out", "Plan limit reached"
+		return m
 	case left == 0:
 		m.Class, m.Forecast = "out", "Limit reached"
 		return m
-	case left <= 20:
+	case available <= capacity/5:
 		m.Class = "low"
 	}
 
@@ -330,22 +340,26 @@ func planMeter(w fleet.PlanWindow) windowMeter {
 	if elapsed < 2 || used < 1 {
 		return m
 	}
-	if left >= timeLeft {
+	if available >= timeLeft*(capacity/100) {
 		m.Class, m.Forecast = "ok", "Should last until reset"
 		return m
 	}
 	// At the average rate so far, time to empty = time spent × quota left / quota used.
 	window := float64(w.Seconds) * float64(time.Second)
-	toEmpty := time.Duration(window * elapsed / 100 * left / used)
+	toEmpty := time.Duration(window * elapsed / 100 * available / used)
 	toReset := time.Duration(window * timeLeft / 100)
 	m.Class = "low"
+	verb := "May run out"
+	if limit != nil {
+		verb = "May reach limit"
+	}
 	switch {
 	case toReset-toEmpty < time.Minute || inDuration(toEmpty) == inDuration(toReset):
-		m.Forecast = "May run out near reset"
+		m.Forecast = verb + " near reset"
 	case toEmpty < time.Minute:
-		m.Forecast = "May run out in under a minute"
+		m.Forecast = verb + " in under a minute"
 	default:
-		m.Forecast = "May run out " + inDuration(toEmpty)
+		m.Forecast = verb + " " + inDuration(toEmpty)
 	}
 	return m
 }

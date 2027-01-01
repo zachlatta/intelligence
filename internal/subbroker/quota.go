@@ -30,11 +30,19 @@ const ReservePct = 5
 //
 // Left is the lowest percent left over the same windows. It only gates (Spent): pace ranks. A
 // window that has reset is full, and a login nothing has read is not held back.
-type Quota struct{ Left, Pace float64 }
+type Quota struct {
+	Left, Pace float64
+	LimitPct   *int
+}
 
-// Spent says the login is at or below the reserve. Such a login is a last resort, never refused:
-// it still serves when no other can.
-func (q Quota) Spent() bool { return q.Left <= ReservePct }
+// Spent puts the default reserve last. Callers exclude an explicit limit
+// entirely, even if no other login can serve.
+func (q Quota) Spent() bool {
+	if q.LimitPct != nil {
+		return q.Left <= float64(100-*q.LimitPct)
+	}
+	return q.Left <= ReservePct
+}
 
 // Compare is positive when q's login is the better choice: one over the reserve before one that is
 // not, then the higher pace, then the most left. Between two at the reserve, the most left first.
@@ -53,8 +61,10 @@ func (q Quota) Compare(o Quota) int {
 // QuotaHeaders are a login's newest quota headers (gateway_login_state.last_headers) and when they
 // were seen.
 type QuotaHeaders struct {
-	Headers map[string]string
-	SeenAt  time.Time
+	Headers  map[string]string
+	SeenAt   time.Time
+	LimitPct *int
+	Group    string // model-specific window prefix, if any
 }
 
 // quotaWindow is what is known of one window. paced: it has a pace. passed: its reset has passed.
@@ -161,26 +171,42 @@ const DefaultQuotaWait = 300 * time.Millisecond
 // transaction, which a failed or cancelled read would end.
 func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[string]QuotaHeaders, now time.Time, wait time.Duration) (map[string]Quota, error) {
 	windows := make(map[string]map[string]quotaWindow, len(logins)) // by login, then window id
+	var limited []string
 	for name, h := range logins {
 		windows[name] = headerWindows(provider, h.Headers, now)
+		if h.LimitPct != nil {
+			limited = append(limited, name)
+		}
 	}
-	readings, err := usagePace(ctx, db, provider, slices.Collect(maps.Keys(logins)), cmp.Or(wait, DefaultQuotaWait))
+	readings, err := usagePace(ctx, db, provider, slices.Collect(maps.Keys(logins)), limited, cmp.Or(wait, DefaultQuotaWait))
 	for _, r := range readings {
 		ws, asked := windows[r.login]
 		if !asked {
 			continue
 		}
+		login := logins[r.login]
+		if group, _, scoped := strings.Cut(r.window, "/"); scoped && group != login.Group {
+			continue
+		}
 		h, ok := ws[r.window]
 		switch {
 		case !ok || h.passed || r.seen.After(logins[r.login].SeenAt):
-			ws[r.window] = quotaWindow{left: r.left, pace: r.left - r.toRun, paced: true}
-		case !h.paced || r.toRun == 0: // 0: the reset keeps moving, so the view compares what is left to nothing
-			ws[r.window] = quotaWindow{left: h.left, pace: h.left - r.toRun, paced: true}
+			w := quotaWindow{left: r.left}
+			if r.toRun != nil {
+				w.pace, w.paced = r.left-*r.toRun, true
+			}
+			ws[r.window] = w
+		case r.toRun == nil:
+			continue
+		case !h.paced || *r.toRun == 0: // 0: the reset keeps moving, so the view compares what is left to nothing
+			ws[r.window] = quotaWindow{left: h.left, pace: h.left - *r.toRun, paced: true}
 		}
 	}
 	out := make(map[string]Quota, len(logins))
 	for name, ws := range windows {
-		out[name] = quotaOf(ws)
+		q := quotaOf(ws)
+		q.LimitPct = logins[name].LimitPct
+		out[name] = q
 	}
 	return out, err
 }
@@ -188,16 +214,21 @@ func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[s
 // paceReading is a usage_pace row: percent left, and percent of the window still to run.
 type paceReading struct {
 	login, window string
-	left, toRun   float64
+	left          float64
+	toRun         *float64
 	seen          time.Time
 }
 
 // usagePace reads the logins' 5h and 7d rows of usage_pace: all of them within wait, or none.
-func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins []string, wait time.Duration) ([]paceReading, error) {
+func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins, limited []string, wait time.Duration) ([]paceReading, error) {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	rows, err := db.Query(ctx, `SELECT account, window_id, remaining_pct::double precision, window_left_pct::double precision, last_observed
-		FROM usage_pace WHERE provider = $1 AND account = ANY($2) AND window_id IN ('5h', '7d') AND remaining_pct IS NOT NULL`, provider, logins)
+	// A configured ceiling still applies when a reading is too old to
+	// establish pace, up to its reset. Keep unconfigured routing unchanged.
+	rows, err := db.Query(ctx, `SELECT c.account,c.window_id,c.remaining_pct,p.window_left_pct::double precision,c.last_observed
+ FROM usage_current c LEFT JOIN usage_pace p USING(provider,account,window_id)
+ WHERE c.provider=$1 AND c.account=ANY($2) AND c.remaining_pct IS NOT NULL
+ AND (c.account=ANY($3) OR (c.window_id IN ('5h','7d') AND p.remaining_pct IS NOT NULL))`, provider, logins, limited)
 	if err != nil {
 		return nil, err
 	}

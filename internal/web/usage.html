@@ -62,6 +62,11 @@
     #fee-form input { font-size: 16px; padding: .3rem; }
     .fee-actions { column-gap: .65rem; }
   }
+  .plan-limit { margin: .45rem 0; font-size: 13px; }
+  .plan-limit summary { color: var(--accent); padding: .45rem 0; }
+  .plan-limit label { display: inline-flex; align-items: center; gap: .4rem; margin: 0; }
+  .plan-limit input[type=number][name=limit] { width: 5rem; font-size: 16px; padding: .35rem; }
+  .plan-limit p { margin: .15rem 0 .6rem; }
   .repairs { font-size: 13px; color: var(--fg-2); }
   .repairs summary { color: var(--accent); padding: .45rem 0; }
   .repairs pre { white-space: pre-wrap; }
@@ -130,8 +135,8 @@
   {{range .Warnings}}<p class="warn">{{.}}</p>{{end}}
   {{range .Notes}}<p class="meta">{{.}}</p>{{end}}
   <p class="meta">{{if .Rates}}{{.Rates}}.{{else}}24h and 7d rates unavailable.{{end}}
-    Assumes today’s share of work per provider, {{.Usable}} usable points per plan and scheduled refills only.
-    Extra plans are counted at the same size as the current ones. Work held back by an empty plan is not seen, so the real need can be higher.</p>
+    Assumes today’s share of work per provider, each plan’s limit and scheduled refills only.
+    Extra plans are counted at the same size as a default plan ({{.Usable}} points). Work held back by an empty plan is not seen, so the real need can be higher.</p>
   <div class="fee-actions">
     <details name="plan-info"><summary>By provider</summary>
       <div id="fee-split">{{range .Split}}<p>{{.}}</p>{{end}}</div>
@@ -159,6 +164,16 @@
   <div class="plan-wrap">
     {{template "plan" (planAt $.Now .Plan)}}
     {{if not .Windows}}<p class="meta">Quota unknown. {{if $.PlanError}}Readings unavailable.{{else}}No reading yet.{{end}}</p>{{end}}
+    <details class="plan-limit">
+      <summary>{{with .LimitPct}}Custom limit · {{.}}%{{else}}Default limit · {{defaultLimit}}%{{end}} · Edit</summary>
+      <p class="meta">Applies to each quota window. At the limit, Intelligence stops selecting this login. Readings can lag behind work in progress. Set 0% to pause selection.</p>
+      <form class="acts" autocomplete="off">
+        <label>Usage limit <input type="number" name="limit" min="0" max="100" step="1" required inputmode="numeric" value="{{with .LimitPct}}{{.}}{{else}}{{defaultLimit}}{{end}}"> %</label>
+        <button type="submit" class="btn sm primary">Save limit</button>
+        {{if .LimitPct}}<button type="submit" class="btn sm" name="resetLimit" formnovalidate>Use default ({{defaultLimit}}%)</button>{{end}}
+        <span class="warn" role="status"></span>
+      </form>
+    </details>
     {{if or (not .Saved) .Saved.HasEmailID}}<div class="repairs"></div>{{end}}
     {{if .Saved}}
       {{if or (ne .Label .Saved.Login) (and .Saved.Plan (ne .Saved.Plan .Plan.Plan))}}<p class="meta">Saved as {{.Saved.Login}} {{.Saved.Plan}}</p>{{end}}

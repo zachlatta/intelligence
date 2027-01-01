@@ -680,3 +680,38 @@ func TestOneReserveForAGroupAndTheModelsKeptFromIt(t *testing.T) {
 	}
 	f.want("the kept model at the same reserve", f.chat("chief", ""), began{route: gpt})
 }
+
+func TestPlanLimitKeptAndManualModels(t *testing.T) {
+	t.Parallel()
+	f := newModelsFixture(t)
+	f.create(Spec{Slug: "chief", Name: "Chief", ModelGroup: f.group})
+	f.chat("chief", "")
+	f.ended()
+	f.ranks(gpt)
+	f.exec(`INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES($1,'claude','one','USD',40)`, f.ann)
+	f.exec(`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-1','claude','one',now(),now())`)
+	f.want("login at custom limit", f.chat("chief", ""), began{route: gpt})
+	tx, err := f.d.Owner.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(f.ctx) //nolint:errcheck
+	engine := workflow.NewEngine(f.d.Owner, time.Now)
+	if _, err := tx.Exec(f.ctx, `INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES ('claude','two',now(),now());
+ INSERT INTO usage_sources(host,provider,account,ok,received_at,auth_source) VALUES('host-1','claude','two',true,now(),'broker');
+ INSERT INTO login_incidents(host,provider,login,reason,source,opened_at,last_seen_at) VALUES('host-1','claude','two','login_expired','meter',now(),now())`); err != nil {
+		t.Fatal(err)
+	}
+	if hosts, err := workflow.HostsWithModel(f.ctx, tx, []string{"host-1"}, "claude", "claude-haiku-5-5"); err != nil || len(hosts) != 0 {
+		t.Errorf("fixed model would use capped plan: %v, %v", hosts, err)
+	}
+	if _, err := engine.ValidateManualModelOverride(f.ctx, tx, f.ann, "host-1", "claude", "claude-haiku-5-5"); err == nil || !strings.Contains(err.Error(), "out of quota") {
+		t.Fatalf("ungrouped override: %v", err)
+	}
+	if _, err := tx.Exec(f.ctx, `UPDATE usage_readings SET window_id='fable/7d' WHERE provider='claude'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ValidateManualModelOverride(f.ctx, tx, f.ann, "host-1", "claude", "claude-haiku-5-5"); err != nil {
+		t.Fatalf("unrelated pool blocked override: %v", err)
+	}
+}

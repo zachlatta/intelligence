@@ -113,6 +113,7 @@ type Plan struct {
 	Hosts    []PlanHost   `json:"hosts,omitempty"`    // each host's auth state for this login
 	Error    string       `json:"error,omitempty"`    // the newest read of it failed
 	Note     string       `json:"note,omitempty"`
+	LimitPct *int         `json:"limitPct"`
 	Windows  []PlanWindow `json:"windows,omitempty"`
 }
 
@@ -145,8 +146,9 @@ var providerOrder = map[string]int{usage.Claude: 0, usage.Codex: 1, usage.Muse: 
 // state (plan_host_auth), in provider order, then cswap slot.
 func List(ctx context.Context, q Querier) (View, error) {
 	var v View
-	rows, err := q.Query(ctx, `SELECT a.provider, a.account, a.label, a.plan, coalesce(a.slot, 0), a.last_seen
+	rows, err := q.Query(ctx, `SELECT a.provider, a.account, a.label, a.plan, coalesce(a.slot, 0), a.last_seen, f.limit_pct
 		FROM usage_accounts a
+		LEFT JOIN plan_fees f ON f.account_id=(SELECT current_account_id()) AND f.provider=a.provider AND f.login=a.account
 		WHERE NOT EXISTS (`+settings.ProvidersOffSQL+` AND key = a.provider)`)
 	if err != nil {
 		return v, err
@@ -154,7 +156,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 	idx := map[[2]string]int{}
 	for rows.Next() {
 		var p Plan
-		if err := rows.Scan(&p.Provider, &p.Account, &p.Label, &p.Plan, &p.Slot, &p.LastSeen); err != nil {
+		if err := rows.Scan(&p.Provider, &p.Account, &p.Label, &p.Plan, &p.Slot, &p.LastSeen, &p.LimitPct); err != nil {
 			rows.Close()
 			return v, err
 		}
@@ -297,24 +299,64 @@ func deref(t *time.Time) time.Time {
 	return t.UTC()
 }
 
+// WindowCovers says whether quota window id (usage_readings.window_id) limits model: a plain one
+// ("7d") limits all of a login's models, a pool's ("fable/7d", "claude-gpt/5h") those with a word of
+// the pool's name in their own.
+func WindowCovers(id, model string) bool {
+	i := strings.LastIndexByte(id, '/')
+	if i < 0 {
+		return true
+	}
+	for word := range strings.SplitSeq(id[:i], "-") {
+		if word != "" && strings.Contains(strings.ToLower(model), strings.ToLower(word)) {
+			return true
+		}
+	}
+	return false
+}
+
 // BrokerLogin is the broker-leased login of provider on host to start an agent on when nothing
 // else chose one (a workflow's orchestrator, a proposal answer): of the logins the host reports
 // as leased, fresh and working, the one with the most headroom (usage_pace), or "" when the host
 // holds no lease of provider or routes provider through Intelligence's gateway (where binding
 // INTELLIGENCE_CREDENTIALS_DIR would bypass the gateway and pin an agent to a short-lived lease
 // file).
-func BrokerLogin(ctx context.Context, q Querier, host, provider string) (string, error) {
-	rows, err := q.Query(ctx, `SELECT a.account FROM plan_host_auth a
-		WHERE a.host = $1 AND a.provider = $2 AND a.auth_source = 'broker' AND a.status = 'active'
-		  AND NOT EXISTS (SELECT 1 FROM usage_sources g WHERE g.host = $1 AND g.provider = $2 AND g.account = '' AND g.gateway AND g.ok AND g.received_at > now() - interval '`+recent+`')
-		ORDER BY (SELECT min(p.pace) FROM usage_pace p WHERE p.provider = a.provider AND p.account = a.account) DESC NULLS LAST, a.account
-		LIMIT 1`, host, provider)
+func BrokerLogin(ctx context.Context, q Querier, host, provider, model string) (string, error) {
+	rows, err := q.Query(ctx, `SELECT a.account, coalesce(f.limit_pct=0,false),
+  ARRAY(SELECT u.window_id FROM usage_current u WHERE f.limit_pct IS NOT NULL
+   AND u.provider=a.provider AND u.account=a.account AND u.remaining_pct<=100-f.limit_pct)
+  FROM plan_host_auth a
+  LEFT JOIN host_keys k ON k.host=a.host
+  LEFT JOIN plan_fees f ON f.account_id=k.account_id AND f.provider=a.provider AND f.login=a.account
+  WHERE a.host = $1 AND a.provider = $2 AND a.auth_source = 'broker' AND a.status = 'active'
+    AND NOT EXISTS (SELECT 1 FROM usage_sources g WHERE g.host = $1 AND g.provider = $2 AND g.account = '' AND g.gateway AND g.ok AND g.received_at > now() - interval '`+recent+`')
+  ORDER BY (SELECT min(p.pace) FROM usage_pace p WHERE p.provider = a.provider AND p.account = a.account) DESC NULLS LAST, a.account`, host, provider)
 	if err != nil {
 		return "", err
 	}
-	logins, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || len(logins) == 0 {
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		found = true
+		var login string
+		var blocked bool
+		var windows []string
+		if err := rows.Scan(&login, &blocked, &windows); err != nil {
+			return "", err
+		}
+		for _, w := range windows {
+			blocked = blocked || WindowCovers(w, model)
+		}
+		if !blocked {
+			return login, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	return logins[0], nil
+	// An empty login would select the host's default lease.
+	if found {
+		return "", fmt.Errorf("all %s leases on %s reached their plan limits", provider, host)
+	}
+	return "", nil
 }

@@ -563,3 +563,17 @@ func TestOrchestratorQuotaWait(t *testing.T) {
 		})
 	}
 }
+func TestPlanLimitRecovery(t *testing.T) {
+	t.Parallel()
+	f := newQuotaRun(t, true)
+	f.pass()
+	f.phase("waiting")
+	f.exec(`INSERT INTO plan_fees(account_id,provider,login,currency,limit_pct) VALUES(1,'antigravity','one','USD',25)`)
+	f.meter(25)
+	f.pass()
+	f.phase("waiting")
+	f.noWake()
+	f.meter(24)
+	f.pass()
+	f.phase("resumed")
+}

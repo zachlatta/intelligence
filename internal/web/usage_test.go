@@ -91,7 +91,7 @@ func TestPlanWindowForecast(t *testing.T) {
 			left, timeLeft := 100-tc.used, 100-tc.elapsed
 			w := fleet.PlanWindow{Seconds: tc.seconds, UsedPct: tc.used, RemainingPct: &left,
 				ResetsAt: now.Add(time.Duration(float64(tc.seconds)*timeLeft/100) * time.Second), WindowLeftPct: &timeLeft}
-			m := planMeter(w)
+			m := planMeter(w, nil)
 			if m.Class != tc.class || m.Forecast != tc.forecast {
 				t.Errorf("meter = %+v, want %s %q", m, tc.class, tc.forecast)
 			}
@@ -158,7 +158,7 @@ func TestPlanWindowFractionalBoundaries(t *testing.T) {
 		left, timeLeft := 100-tc.used, 100-tc.elapsed
 		w := fleet.PlanWindow{Seconds: usage.Week, UsedPct: tc.used, RemainingPct: &left,
 			ResetsAt: time.Now().Add(time.Hour), WindowLeftPct: &timeLeft}
-		m := planMeter(w)
+		m := planMeter(w, nil)
 		if m.Width+"% left" != m.Left || (tc.used == tc.elapsed && m.Width != m.TimeLeft) {
 			t.Errorf("bar and time marker disagree with labels: %+v", m)
 		}
@@ -180,7 +180,7 @@ func TestPlanWindowClampsProviderUsage(t *testing.T) {
 		left, timeLeft := 100-tc.used, 80.0
 		w := fleet.PlanWindow{Seconds: usage.FiveHours, UsedPct: tc.used, RemainingPct: &left,
 			ResetsAt: time.Now().Add(4 * time.Hour), WindowLeftPct: &timeLeft}
-		m := planMeter(w)
+		m := planMeter(w, nil)
 		if m.Used != tc.usedText || m.Left != tc.leftText || m.Width != tc.width || m.Forecast != tc.forecast || m.Comparison != tc.comparison {
 			t.Errorf("provider reported %v%%: got %+v", tc.used, m)
 		}
@@ -201,7 +201,7 @@ func TestPlanWindowWithoutFixedPeriod(t *testing.T) {
 		w := fleet.PlanWindow{Seconds: usage.FiveHours, UsedPct: 60, RemainingPct: &left,
 			ResetsAt: time.Now().Add(225 * time.Minute), WindowLeftPct: &timeLeft}
 		change(&w)
-		m := planMeter(w)
+		m := planMeter(w, nil)
 		if m.Forecast != "" || m.TimeLeft != "" || m.Comparison != "" {
 			t.Errorf("%s: unexpected time comparison %+v", name, m)
 		}

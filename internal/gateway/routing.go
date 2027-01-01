@@ -226,6 +226,7 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 		if c.id == avoid {
 			continue
 		}
+		c.headers.Group = key.Group
 		eligible = append(eligible, c)
 	}
 	if split {
@@ -239,13 +240,29 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 	}
 	// The headers of a bound session's login are as new as its last response, so they alone say
 	// whether it nears its end; only then are the logins compared.
-	if held != nil && !subbroker.HeaderQuota(key.Provider, held.headers.Headers, now).Spent() {
+	if held != nil && held.headers.LimitPct == nil && !subbroker.HeaderQuota(key.Provider, held.headers.Headers, now).Spent() {
 		return r.open(key, held)
 	}
 	if len(eligible) == 0 {
 		return Upstream{}, none
 	}
-	if err := r.fillQuota(ctx, key.Provider, eligible, now); err != nil {
+	quotaErr := r.fillQuota(ctx, key.Provider, eligible, now)
+	// An explicit limit applies even to an existing binding. A failed
+	// meter read must not silently bypass it through the header fallback.
+	eligible = slices.DeleteFunc(eligible, func(c *candidate) bool {
+		return c.headers.LimitPct != nil && (quotaErr != nil || c.quota.Spent())
+	})
+	if len(eligible) == 0 {
+		return Upstream{}, none
+	}
+	if held != nil && !slices.Contains(eligible, held) {
+		if key.Model != "" && !split {
+			// Keep the session's original login for calls outside this pool.
+			session, bound = key.modelSession(), own
+		}
+		held = nil
+	}
+	if err := quotaErr; err != nil {
 		if ctx.Err() != nil {
 			return Upstream{}, ctx.Err() // the client left
 		}
@@ -325,8 +342,9 @@ func (r *Router) open(key RouteKey, c *candidate) (Upstream, error) {
 // new sign-in, with an access token that does not end within loginMargin. Cooling ones are
 // included, to say when the soonest comes back.
 func (r *Router) candidates(ctx context.Context, account int64, provider string, now time.Time) ([]*candidate, error) {
-	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at
+	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at,f.limit_pct
 		FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
+        LEFT JOIN plan_fees f ON f.account_id=l.account_id AND f.provider=l.provider AND f.login=l.login
 		WHERE l.account_id = $1 AND l.provider = $2 AND l.enabled AND l.status <> 'needs_enroll' AND l.access_expires_at > $3
 		ORDER BY l.login, l.id`, account, provider, now.Add(loginMargin))
 	if err != nil {
@@ -338,7 +356,7 @@ func (r *Router) candidates(ctx context.Context, account int64, provider string,
 		c := &candidate{}
 		var cooling, seen *time.Time
 		var headers []byte
-		if err := rows.Scan(&c.id, &c.login, &c.sealed, &cooling, &headers, &seen); err != nil {
+		if err := rows.Scan(&c.id, &c.login, &c.sealed, &cooling, &headers, &seen, &c.headers.LimitPct); err != nil {
 			return nil, err
 		}
 		if cooling != nil {

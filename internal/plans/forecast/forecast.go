@@ -20,8 +20,16 @@ const (
 type Reading = fleet.WeeklyReading
 
 type Supply struct {
-	Used  float64
-	Reset time.Time
+	Used     float64
+	Reset    time.Time
+	LimitPct *int
+}
+
+func (s Supply) capacity() float64 {
+	if s.LimitPct != nil {
+		return float64(*s.LimitPct)
+	}
+	return Usable
 }
 
 type Meter struct {
@@ -198,7 +206,7 @@ func measure(rows []Reading, now time.Time) pace {
 		}
 		if p.start.IsZero() {
 			p.start = r.First
-			p.initial = Supply{r.Used, r.Reset}
+			p.initial = Supply{Used: r.Used, Reset: r.Reset}
 			high, reset, last = r.Used, r.Reset, r.Last
 			continue
 		}
@@ -287,7 +295,8 @@ func neededRefill(ps []pace) bool {
 		pending = waiting
 		for i, s := range pool {
 			if !s.Reset.IsZero() && !s.Reset.After(e.at) {
-				pool[i] = Supply{Reset: s.Reset.Add(Week)}
+				pool[i].Used = 0
+				pool[i].Reset = s.Reset.Add(Week)
 			}
 		}
 		sortByReset(pool)
@@ -305,7 +314,7 @@ func sortByReset(pool []Supply) {
 // Use the soonest-expiring points first, discarding any left at reset.
 func consume(pool []Supply, demand float64) float64 {
 	for i, s := range pool {
-		used := min(demand, max(0, Usable-s.Used))
+		used := min(demand, max(0, s.capacity()-s.Used))
 		pool[i].Used += used
 		demand -= used
 	}
@@ -336,7 +345,8 @@ func project(now time.Time, pool []Supply, rate float64) Gap {
 			break
 		}
 		if i < len(pool) {
-			pool[0] = Supply{Reset: end.Add(Week)}
+			pool[0].Used = 0
+			pool[0].Reset = end.Add(Week)
 			sortByReset(pool)
 		}
 		start = end
@@ -346,8 +356,8 @@ func project(now time.Time, pool []Supply, rate float64) Gap {
 
 // Each plan supplies its usable points once a week. The tolerance keeps
 // binary rounding from adding a plan when the demand is a whole number.
-func extraPlans(weekly float64, plans int) int {
-	return max(0, int(math.Ceil(weekly/Usable-1e-9))-plans)
+func extraPlans(weekly, capacity float64) int {
+	return max(0, int(math.Ceil((weekly-capacity)/Usable-1e-9)))
 }
 
 // Order by the faster pace, to the minute, as the page shows it. A provider
@@ -378,6 +388,7 @@ func Forecast(now time.Time, meters []Meter) Outlook {
 			}
 		}
 		p := measure(m.History, now)
+		p.initial.LimitPct = m.LimitPct
 		groups[m.Provider] = append(groups[m.Provider], p)
 		pools[m.Provider] = append(pools[m.Provider], m.Supply)
 		daily += p.Day
@@ -408,9 +419,13 @@ func Forecast(now time.Time, meters []Meter) Outlook {
 	out.Ready = true
 	out.DayRate, out.WeekRate = daily, weekly
 	for provider, pool := range pools {
+		var capacity float64
+		for _, s := range pool {
+			capacity += s.capacity()
+		}
 		load := func(total float64) Load {
 			rate := total * rates[provider] / daily
-			return Load{Gap: project(now, slices.Clone(pool), rate), Extra: extraPlans(rate*7, len(pool))}
+			return Load{Gap: project(now, slices.Clone(pool), rate), Extra: extraPlans(rate*7, capacity)}
 		}
 		n := Need{Provider: provider, Slow: load(min(weekly, daily)), Fast: load(max(weekly, daily))}
 		if n.Fast.Extra == 0 && n.Fast.Short == 0 {

@@ -1216,6 +1216,18 @@ window used before each reset, so how much of each week each login used), and `p
 auth status for every login: `active`, `standby`, `expiring`, `broken`, `error` or `stale`, with
 its per-host slot, `auth_source` and `login_expires_at`, shown as badges on Plans and `/`).
 
+On Plans, open **Edit** next to a login’s limit to set the percentage used in each
+applicable quota window. **Use default** clears the override. `plan_fees.limit_pct` is
+keyed by owner, provider and login, like the other settings on the card. A missing row
+or null keeps the existing defaults. A limit can be saved before the first reading
+and survives later readings, fee edits and re-enrollment with the same identity.
+Zero pauses selection even without a reading. For positive limits the latest known
+usage blocks selection at or above the limit until reset or a lower reading.
+Model groups still require a qualifying reading. The bars show actual provider quota
+left, with the reserved portion striped for a custom limit. This controls selection
+and routing. In-flight work and use between readings can take a plan past the limit.
+It does not cancel existing work or control use outside Intelligence.
+
 The Plans summary reads `plan_subscriptions` and account-local `plan_fees`. It includes enabled
 broker logins and local logins reported by a host within seven days. It excludes disabled
 providers and logins, anonymous defaults, free plans and inactive plans. Fees are optional,
@@ -1224,18 +1236,19 @@ previous complete hour of gateway requests, at the list price in effect at each.
 request makes that login's hour unknown.
 
 The weekly percentage weights each fresh main `7d` window equally. Separate weekly groups
-warn at 90% used. The outlook compares changes over 24 hours and seven days in quota points
+warn at 90% used by default, or 90% of the configured limit. The outlook compares changes over 24 hours and seven days in quota points
 per day. It ignores decreases until a scheduled reset or a fall of five points confirmed
 by the next run or a sustained final reading. The first observed balance is a baseline.
 Each provider gets its most recent day's fraction of the total rate at both speeds.
-The projection uses balances expiring soonest first, up to the broker reserve, over the
-next seven days. Extra plans are each provider's weekly demand at either speed divided by
-the usable points of one plan, rounded up, less the plans it has now. Providers are listed
+The projection uses balances expiring soonest first, up to each plan’s limit, over the
+next seven days. At either speed, subtract the sum of the weekly limits from a provider’s
+weekly demand. Divide any shortfall by the default usable points and round up for the
+number of extra plans. Providers are listed
 with the first to run out first. One with enough for the week can still run out before a
 refill when its refills are badly spread: that needs no plan, and is not a warning. One that
 uses more than its plans refill can still have enough left for the next seven days: it needs
 plans to keep that pace up afterwards. The
-count assumes extra plans of the same size as the current ones. Work held back by an empty
+count assumes extra plans with the default 95 usable points. Work held back by an empty
 plan never becomes use, so the real need can be higher. Replaying observed demand without
 early refills checks whether those refills were necessary; only one that was is a warning.
 Login limits differ in size, so a point represents one percent
