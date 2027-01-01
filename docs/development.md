@@ -160,14 +160,18 @@ A plain numeric shard such as `2/4` still partitions the whole suite. The Makefi
 The tests that drive pages in headless Chromium through uv and Playwright and live in a
 `*_browser_test.go` file are a package of their own, `internal/web/browsertest`, with their drivers in
 its `testdata`: after a change to one, `make test` runs that package again and takes `internal/web`'s
-result from Go's test cache. What the two packages' tests share (a signed-in test server, a host's
-stream, throwaway data, the Playwright runner) is in `internal/web/webtest`.
+result from Go's test cache. Domain HTTP/DB and V2 container integration suites also split out into
+`internal/web/{mcpweb,hostsweb,botsweb,workflowsweb,v2web}` so they compile and cache independently in
+parallel. Shared test helpers, signed-in server fixtures, and the V2 container rig live in
+`internal/web/webtest`, `internal/web/webtest/app`, and `internal/web/webtest/v2rig`; `make lint`
+enforces `TestNoBrowserTestsInInternalWeb` and `TestInternalWebTestLOCCap` so browser automation stays
+in `browsertest` and `internal/web` does not regrow into a single-threaded compile bottleneck.
 
 The headless Chromium tests of the Bots pages (`TestBotsNextBrowser`, `TestChannelsBrowser`,
 `TestBotChatApprovalCardsBrowser`, `TestBotChatSecretSignoffBrowser`) must not depend on machine load. In
 their Python drivers, use assertions for visible text, focus or completed requests (`expect`,
 `eventually`, `App.until`), then let the layout settle (`drawn`, `still` and `frame_fits` in
-`internal/web/testdata/browser_help.py`). Reserve `wait_for_timeout` for proving an absence or for an
+`internal/web/browsertest/testdata/browser_help.py`). Reserve `wait_for_timeout` for proving an absence or for an
 interval that is being measured, and say which in a comment. When a part fails, its output has the
 server's last requests and log lines, and the path of a screenshot of each open page (`PICTURE`), kept in
 `.factory-scratch/browser-failures/` with up to 50 earlier ones, or in the directory in
@@ -175,7 +179,7 @@ server's last requests and log lines, and the path of a screenshot of each open 
 after 30 s, with what still moved. Two effects of the machine are recognized and printed, which
 shows with `-v` or when the part fails. `NETWORK CHANGED`: Chromium dropped a load that the test started
 because a network interface came or went, as with every container that starts or ends, and it is done
-once more. Every driver in both packages gets that retry from `internal/web/testdata/sitecustomize.py`,
+once more. Every driver in `browsertest` gets that retry from `internal/web/browsertest/testdata/sitecustomize.py`,
 without an import, if its file is named `*_browser.py`. For a load that the page itself starts, wrap the
 action in `page_navigation(page, target)` from `browser_help.py`: it waits for `target` and reloads once
 after that error, without repeating the action. The same hooks print each failed request (`requestfailed`)

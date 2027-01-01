@@ -23,7 +23,7 @@ except Exception as exc:
     sys.exit(77)
 
 sys.dont_write_bytecode = True
-sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
+sys.path.append(str(Path(__file__).resolve().parent))
 from browser_help import confirm_after_double_click  # noqa: E402
 
 base_url, username, password = sys.argv[1:4]

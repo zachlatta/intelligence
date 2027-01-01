@@ -28,7 +28,7 @@ except Exception as exc:
     sys.exit(77)
 
 sys.dont_write_bytecode = True
-sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
+sys.path.append(str(Path(__file__).resolve().parent))
 from browser_help import confirm_after_double_click, drawn, eventually, frame_fits, pictured, still  # noqa: E402
 
 base_url, username, password, tok_id, prop_id, sched_id, run_id, long_prop_id, dep_prop_id = sys.argv[1:10]

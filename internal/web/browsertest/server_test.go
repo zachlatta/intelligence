@@ -42,7 +42,7 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
-	webtest.UseBrowserHelp("../testdata")
+	webtest.UseBrowserHelp("testdata")
 	code := dbtest.RunWithTemplate(m)
 	v2rig.CleanupTemplate()
 	closeSharedBotsPool()

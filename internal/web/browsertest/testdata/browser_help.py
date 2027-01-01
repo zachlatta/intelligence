@@ -255,7 +255,7 @@ def pictures(name, contexts):
         print(f"THE COMPUTER'S NETWORK CHANGED during this part, {len(network_changes)} requests were dropped by the browser for it. The failure may be only that:")
         print("\n".join(network_changes[-10:]))
     given = os.environ.get("BROWSER_FAILURES")
-    out = Path(given or Path(__file__).resolve().parents[3] / ".factory-scratch" / "browser-failures")
+    out = Path(given or Path(__file__).resolve().parents[4] / ".factory-scratch" / "browser-failures")
     try:
         out.mkdir(parents=True, exist_ok=True)
         if not os.access(out, os.W_OK | os.X_OK):
