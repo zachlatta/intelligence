@@ -86,6 +86,21 @@ func pageRoutes(t *testing.T) (routes []string, missed int) {
 	return routes, missed
 }
 
+// The pictures a page may ask for, word for word: testPagePolicies takes what it wants from strictPolicy itself.
+func TestStrictPolicyShowsPicturesOfTheFileSharesAlone(t *testing.T) {
+	t.Parallel()
+	if off := strictPolicy(Config{}); off != "" {
+		t.Errorf("without PDW's review app the policy is %q, want none", off)
+	}
+	const want = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+		"img-src 'self' data: blob: https://files.hackclub.com https://files.zachlatta.com; " +
+		"media-src 'self' blob:; font-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://pdw.example.com; " +
+		"frame-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'"
+	if got := strictPolicy(Config{PDWReviewOrigin: "https://pdw.example.com"}); got != want {
+		t.Errorf("strict policy\n got %s\nwant %s", got, want)
+	}
+}
+
 // Every signed-in page, and the sign-in page, may be framed by this site's own pages alone, and Settings by
 // none. The panels under /embed/ are made to be framed by other apps, and say so.
 //

@@ -134,12 +134,15 @@ for name in ["click", "dblclick", "tap"]:
 class App:
     """One browser page signed in, and the chat it shows."""
 
-    def __init__(self, browser, path=ROOT, wait=True, ahead=True, calm=False, **ctx):
-        """calm: before each press the page has the answers to all it asked (settled); for parts that keep no request waiting.
+    def __init__(self, browser, path=ROOT, wait=True, ahead=True, calm=False, shares=None, **ctx):
+        """shares: answers for the file shares (SHARED), from the first load on; for a part that shows their pictures, as no test asks them.
+        calm: before each press the page has the answers to all it asked (settled); for parts that keep no request waiting.
         ahead: the page saves the chats of the other bots on the device by itself, 1.5 s after a chat is live (ahead.ts); not in a browser that is asked to save data."""
         ctx = {"viewport": {"width": 1280, "height": 800}, **ctx}
         self.ctx = browser.new_context(**ctx)
         self.ctx.add_cookies([{"name": cookie_name, "value": cookie_value, "url": base}])
+        if shares:
+            self.ctx.route(lambda url: url in SHARED.values(), shares)
         if not ahead:
             self.ctx.add_init_script("Object.defineProperty(navigator, 'connection', { value: { saveData: true } })")
         self.page = self.ctx.new_page()
@@ -6643,7 +6646,8 @@ def attach(name, data):
     return api("POST", "/api/attachments", {"name": name, "data": base64.b64encode(data).decode()})["reference"]
 
 
-SHARED = "https://files.zachlatta.com/example-harbour.png"  # the one origin whose pictures a message shows; never asked in a test
+# the file shares, the only other sites whose pictures a message shows: the desktop part has one, the phone part the other
+SHARED = {"desktop": "https://files.hackclub.com/example-harbour.png", "phone": "https://files.zachlatta.com/example-harbour.png"}
 # how large the open picture is drawn, and where its middle is
 PLACED = "e => { const r = e.getBoundingClientRect(); return { w: Math.round(r.width), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; }"
 
@@ -6718,16 +6722,17 @@ def lightbox(browser):
     ref = attach("harbour.png", picture(1200, 800))
     for screen in [{}, PHONE]:
         phone, where = bool(screen), "phone" if screen else "desktop"
-        control("say", thread=chief, text=f"The harbour today.\n\n{ref}\n\n![The harbour from above]({SHARED})\n\nThat is all.")
-        app = App(browser, ROOT, **screen)
+        from_share = SHARED[where]
+        control("say", thread=chief, text=f"The harbour today.\n\n{ref}\n\n![The harbour from above]({from_share})\n\nThat is all.")
+        fails = [True]
+        app = App(browser, ROOT, shares=lambda route: route.abort() if fails[0] else route.fulfill(body=picture(600, 400), content_type="image/png"), **screen)
         page, tabs = app.page, []
         app.ctx.on("page", lambda p: tabs.append(p.url))
         press = lambda at, **options: at.tap(**options) if phone else at.click(**options)
 
         # until it is there its place says so; one that does not come says that, with a way to try again and the file itself
-        held, fails = [], [True]
+        held = []
         page.route("**/api/sql", lambda route: held.append(route) if "FROM attachments" in (route.request.post_data or "") else route.continue_())
-        page.route(SHARED, lambda route: route.abort() if fails[0] else route.fulfill(body=picture(600, 400), content_type="image/png"))
         page.goto(f"{base}{ROOT}/chief")
         page.evaluate("window.samePage = true")
         row = app.row("The harbour today.").last
@@ -6746,7 +6751,7 @@ def lightbox(browser):
         shared = row.locator("[data-picture]").nth(1)
         shared.scroll_into_view_if_needed()
         expect(shared).to_have_attribute("data-picture", "failed")
-        expect(shared.get_by_role("link", name="Open the file")).to_have_attribute("href", SHARED)
+        expect(shared.get_by_role("link", name="Open the file")).to_have_attribute("href", from_share)
         check(page.evaluate(FITS), "the page is wider than the screen")
         shoot(app, f"picture-failed-{where}")
         fails[0] = False

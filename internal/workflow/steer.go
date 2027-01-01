@@ -146,7 +146,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 const SharedDeliverableRule = "Shared deliverables: before changing or republishing anything another run may also touch (a public link, a deck, a site, a shared file), " +
 	"claim it with intelligence workflow claim --run {{run}} <link or name>. A refused claim names the live run that holds it: steer into that run " +
 	"(intelligence workflow steer --run {{run}} --into <run id> --note <file>) rather than building in parallel. " +
-	"When replacing an existing files.zachlatta.com file, pass expected_version (the version you built on, as the file-share skill says) on every replace. " +
+	"When replacing an existing file on files.hackclub.com or files.zachlatta.com, pass expected_version (the version you built on, as the file-share skill says) on every replace. " +
 	"If the service refuses with a 409 or a version conflict, stop and never overwrite: re-read the current version, rebuild the change on it, and report the conflict. " +
 	"Give every rebuilt asset whose content changed a new file name (a short content hash or version suffix, such as map-3f2a9c1.png), and update every reference to it, " +
 	"so browser and CDN caches cannot show the old one; never reuse a published name for new content. Pass this rule to every worker."

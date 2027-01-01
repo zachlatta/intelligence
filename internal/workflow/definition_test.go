@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -301,17 +302,94 @@ func TestOrchestratorPinsWorkersToItsWorkspace(t *testing.T) {
 	}
 }
 
+// fileHosts are the two file shares a run can deliver to.
+var fileHosts = []string{"files.hackclub.com", "files.zachlatta.com"}
+
+// wantBothFileHosts fails for each sentence of text that names one file share and not the other: next to
+// the rule that says which one a file goes to, it would be a second, conflicting instruction.
+func wantBothFileHosts(t *testing.T, name, text string) {
+	t.Helper()
+	for _, sentence := range strings.FieldsFunc(strings.ReplaceAll(text, ". ", "\n"), func(r rune) bool { return r == '\n' }) {
+		if strings.Contains(sentence, fileHosts[0]) != strings.Contains(sentence, fileHosts[1]) {
+			t.Errorf("%s names one file host alone: %s", name, sentence)
+		}
+	}
+}
+
 func TestSavedWorkflowStepsRequirePublicFileDelivery(t *testing.T) {
 	t.Parallel()
-	d := clone(Starting)
-	d.Orchestrator.Instructions = "Custom saved instructions"
-	for i := range d.Steps {
-		for _, prompt := range []string{mustOrchestratorPrompt(t, "Saved", d, Vars{}), mustStepMessage(t, d, i, Vars{})} {
-			for _, want := range []string{"files.zachlatta.com", "public, unguessable", "no authentication", "file-share", "anonymous GET", "text/plain; charset=utf-8", "Pass this file-delivery rule to every worker"} {
-				if !strings.Contains(prompt, want) {
-					t.Errorf("step %d misses file-delivery instruction %q", i, want)
-				}
+	// the choice, its default, then the order of precedence
+	const choice = "For new files, use https://files.hackclub.com for Hack Club work and https://files.zachlatta.com for the account owner's " +
+		"personal projects and anything that must stay off Hack Club infrastructure. If it is unclear, use files.zachlatta.com. " +
+		"For an explicit destination, follow the account owner's request first, then a host named in the saved step instructions. " +
+		"Keep host restrictions and access rules in force. Replace an existing file on its current host."
+	for name, saved := range map[string]string{
+		"Hack Club host": "Upload the report to https://files.hackclub.com and link it.",
+		"personal host":  "Upload the report to https://files.zachlatta.com and link it.",
+		"no host":        "Upload the report and link it.",
+	} {
+		d := clone(Starting)
+		d.Orchestrator.Instructions = "Custom saved instructions"
+		for i := range d.Steps {
+			if d.Steps[i].ID != "public" { // its text is a shared rule too
+				d.Steps[i].Instructions = saved
 			}
+		}
+		for i := range d.Steps {
+			for kind, prompt := range map[string]string{"first message": mustOrchestratorPrompt(t, "Saved", d, Vars{}), "step": mustStepMessage(t, d, i, Vars{})} {
+				for _, want := range []string{"public, unguessable", "no authentication", "file-share", "anonymous GET", "text/plain; charset=utf-8", "Pass this file-delivery rule to every worker"} {
+					if !strings.Contains(prompt, want) {
+						t.Errorf("%s, %s %d misses file-delivery instruction %q", name, kind, i, want)
+					}
+				}
+				if n := strings.Count(prompt, choice); n != 1 {
+					t.Errorf("%s, %s %d says which host to use %d times, want once", name, kind, i, n)
+				}
+				if d.Steps[i].ID != "public" && !strings.Contains(prompt, saved) {
+					t.Errorf("%s, %s %d lost the saved instructions", name, kind, i)
+				}
+				rest := strings.ReplaceAll(strings.ReplaceAll(prompt, choice, ""), saved, "")
+				wantBothFileHosts(t, fmt.Sprintf("%s, %s %d", name, kind, i), rest)
+			}
+		}
+	}
+}
+
+// What is not where a file goes, but what must not happen to one, holds on both file shares.
+func TestFileHostGuardsCoverBothHosts(t *testing.T) {
+	t.Parallel()
+	gate := Starting.Steps[Starting.Index("public")].Instructions
+	for name, c := range map[string]struct{ text, want string }{
+		"replacing a file":  {SharedDeliverableRule, "When replacing an existing file on files.hackclub.com or files.zachlatta.com, pass expected_version"},
+		"public repository": {PublicRepoRule, "Keep files.hackclub.com and files.zachlatta.com URLs to private deliverables out of public repositories, issues and pages."},
+		"public gate":       {gate, "Flag any files.hackclub.com or files.zachlatta.com link to a private deliverable"},
+	} {
+		if !strings.Contains(c.text, c.want) {
+			t.Errorf("%s: the rule misses %q", name, c.want)
+		}
+		wantBothFileHosts(t, name, c.text)
+	}
+}
+
+// The limit on external changes comes long before the file-delivery rule, so what it lets through points there.
+func TestUploadExceptionLeavesTheHostToTheFileDeliveryRule(t *testing.T) {
+	t.Parallel()
+	p := mustOrchestratorPrompt(t, "Saved", Starting, Vars{})
+	const start, end = "Uploading images and Markdown files", "Checkers follow their step's edit limits."
+	_, rest, found := strings.Cut(p, start)
+	exception, _, ended := strings.Cut(rest, end)
+	if !found || !ended {
+		t.Fatal("the upload exception is missing")
+	}
+	for _, want := range []string{"is an exception to this external-change limit", "follow the file-delivery rule below in any step",
+		"access-only changes requested by Zach or an authorized sharing manager", "unless the step forbids the change"} {
+		if !strings.Contains(exception, want) {
+			t.Errorf("the upload exception misses %q: %s", want, exception)
+		}
+	}
+	for _, host := range fileHosts {
+		if strings.Contains(exception, host) {
+			t.Errorf("the upload exception names %s: %s", host, exception)
 		}
 	}
 }
@@ -322,6 +400,11 @@ func TestSavedWorkflowStepsRequirePublicFileDelivery(t *testing.T) {
 // one its landing step named finished with the result only on the run page.
 func TestSavedWorkflowStepsEmailDeliverablesEvenWhenNothingLands(t *testing.T) {
 	t.Parallel()
+	for _, host := range fileHosts {
+		if strings.Contains(DeliverableEmailRule, host) {
+			t.Errorf("the email rule names %s: the file-delivery rule says which host", host)
+		}
+	}
 	d := clone(Starting)
 	d.Orchestrator.Instructions = "Custom saved instructions"
 	d.Steps[len(d.Steps)-1].Instructions = "Land on main the way AGENTS.md says."
@@ -334,6 +417,7 @@ func TestSavedWorkflowStepsEmailDeliverablesEvenWhenNothingLands(t *testing.T) {
 				"Earlier steps draft", "only the last step sends", "when the run ends early (fail or skip to the end)",
 				"search zrl-bot's sent mail from the run's request date", "by subject", "by the report's URL",
 				"in the request thread", "Inspect every match", "a recent-days window",
+				"with links to the full report and files, hosted as the file-delivery rule above says; never only a link or a local path",
 				"once", "Pass this deliverable-email rule to every worker",
 			} {
 				if !strings.Contains(prompt, want) {

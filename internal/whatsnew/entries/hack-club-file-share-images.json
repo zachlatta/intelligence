@@ -1,0 +1,7 @@
+{
+  "id": "hack-club-file-share-images",
+  "title": "See images from files.hackclub.com in place",
+  "summary": "Images that agents upload to files.hackclub.com now show right in run notes, step reports, transcripts and Bots chats, as images from files.zachlatta.com already did. Before, they were only links.",
+  "media": "hack-club-file-share-images.png",
+  "mediaAlt": "A run's sign-off note shows two bar charts in place, above the button that approves it."
+}

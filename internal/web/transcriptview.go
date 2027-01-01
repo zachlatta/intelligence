@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -327,8 +328,9 @@ func markdown(text string) template.HTML {
 	return template.HTML(buf.String()) //nolint:gosec // raw HTML is escaped and unsafe links dropped
 }
 
-// sharedImageHost is the file share, the one other site whose pictures a page shows.
-const sharedImageHost = "files.zachlatta.com"
+// sharedImageHosts are the file shares, the only other sites whose pictures a page shows: markdown draws
+// them, and the page policy (strictMetaPolicy) lets them load.
+var sharedImageHosts = []string{"files.hackclub.com", "files.zachlatta.com"}
 
 // rawHTMLAsText renders inline and block HTML as escaped text, so the reader sees what was written.
 type rawHTMLAsText struct{}
@@ -351,7 +353,7 @@ func (rawHTMLAsText) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 			img := n.(*ast.Image)
 			alt := cmpOr(strings.TrimSpace(string(nodeText(img, src))), "image")
 			dest := string(img.Destination)
-			if u, err := url.Parse(dest); err == nil && u.Scheme == "https" && u.Host == sharedImageHost && u.User == nil {
+			if u, err := url.Parse(dest); err == nil && u.Scheme == "https" && slices.Contains(sharedImageHosts, u.Host) && u.User == nil {
 				_, _ = w.WriteString(`<a href="` + template.HTMLEscapeString(dest) + `" rel="noreferrer noopener" target="_blank"><img class="shared-image" src="` + template.HTMLEscapeString(dest) + `" alt="` + template.HTMLEscapeString(alt) + `" loading="lazy" referrerpolicy="no-referrer"></a>`)
 				return ast.WalkSkipChildren, nil
 			}
