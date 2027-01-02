@@ -269,10 +269,8 @@ func (s *SecretRoutes) upstreamTransport() http.RoundTripper {
 			s.transport = s.Transport
 			return
 		}
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.Proxy = nil // the gateway is the egress
+		t := providerLimits.transport()
 		t.DisableCompression = false
-		t.ForceAttemptHTTP2 = true
 		s.transport = t
 	})
 	return s.transport

@@ -111,9 +111,7 @@ func (h *Hub) upstream() http.RoundTripper {
 		return h.Transport
 	}
 	h.transportOnce.Do(func() {
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.Proxy = nil // the gateway is the egress: never through another proxy
-		h.transport = t
+		h.transport = providerLimits.transport()
 	})
 	return h.transport
 }

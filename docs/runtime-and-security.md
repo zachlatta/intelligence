@@ -1096,6 +1096,17 @@ each CLI behaves behind it.
 - **Pass-through.** Every other request header and the body go upstream byte for byte; the
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
+- **Dead upstream connections.** A network that drops for a moment can leave a connection to a provider
+  dead with no reset, and every request multiplexed on it would hang until the kernel gave up, after
+  about 15 minutes. So every connection the gateway opens to a provider, a secret route's upstream, a
+  token endpoint or a usage meter is dropped within about 30 seconds of going silent
+  (`internal/gateway/upstream.go`): HTTP/2 sends a PING after 15 seconds without a frame and waits 10
+  for the answer, sent bytes may stay unacknowledged for 30 seconds (`TCP_USER_TIMEOUT`, Linux only),
+  and keepalive probes find the ones without a PING (HTTP/1.1, WebSocket). The requests on it get 502
+  (`upstream_unreachable`; a stream under way is `stream_cut`), and the next one opens a new
+  connection. A model that thinks without sending anything is not cut: its server still answers pings
+  and probes. CONNECT tunnels have the same probes and a limit of 2 minutes, since Linux also counts a
+  peer that is there but reads nothing.
 - **Accounting.** A tap reads a copy of each response (gzip or deflate decoded; SSE or JSON) for
   the model and usage: Anthropic's `message_start` and `message_delta` give input, cache write (in
   all, and the parts kept for 5 minutes and an hour: Prompt cache lifetimes, below) and read,

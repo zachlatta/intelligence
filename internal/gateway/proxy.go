@@ -107,7 +107,8 @@ type Proxy struct {
 	// scope has used it is refused with intelligence_budget_exceeded, and signalled.
 	Budgets BudgetGuard
 	// Transport carries upstream requests; nil is a shared one with no proxy and no automatic
-	// compression, so responses pass through as the provider encoded them.
+	// compression, so responses pass through as the provider encoded them, and which drops
+	// connections that died without a word (upstreamLimits).
 	Transport http.RoundTripper
 	// TrustForwardedFromLoopback takes the caller's address from the last X-Forwarded-For entry
 	// when the connection comes from loopback: tailscale serve, terminating TLS in front of the
@@ -167,11 +168,9 @@ func (p *Proxy) upstreamTransport() http.RoundTripper {
 			p.transport = p.Transport
 			return
 		}
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.Proxy = nil               // the gateway is the egress: never through another proxy
+		t := providerLimits.transport()
 		t.DisableCompression = true // pass the provider's encoding through untouched
 		t.MaxIdleConnsPerHost = 64
-		t.ForceAttemptHTTP2 = true
 		p.transport = t
 	})
 	return p.transport

@@ -74,13 +74,10 @@ func (m *ClaudeMeter) client() *http.Client {
 	m.transportOnce.Do(func() {
 		m.transport = m.Transport
 		if m.transport == nil {
-			t := http.DefaultTransport.(*http.Transport).Clone()
-			t.Proxy = nil
-			m.transport = t
+			m.transport = providerLimits.transport()
 		}
 	})
-	return &http.Client{Transport: m.transport, Timeout: 30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return noRedirectClient(m.transport)
 }
 
 // Run reads the meters at once, then every Interval, until ctx ends.

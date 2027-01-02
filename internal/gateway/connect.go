@@ -627,7 +627,7 @@ func (p *ConnectProxy) dial(ctx context.Context, t *Tunnel) (net.Conn, error) {
 		}
 	}
 	port, _ := strconv.ParseUint(t.Port, 10, 16)
-	var d net.Dialer
+	d := tunnelLimits.dialer(0) // ctx bounds it
 	var last error
 	for _, a := range addrs {
 		ap := netip.AddrPortFrom(a.Unmap(), uint16(port))

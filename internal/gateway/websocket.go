@@ -331,7 +331,7 @@ func stripHopByHop(h http.Header) {
 // dialUpstream connects to the provider for a WebSocket handshake: TLS for https, speaking
 // HTTP/1.1 (the upgrade is HTTP/1.1's).
 func dialUpstream(ctx context.Context, u *url.URL) (net.Conn, error) {
-	d := &net.Dialer{Timeout: wsHandshakeTimeout, KeepAlive: 30 * time.Second}
+	d := providerLimits.dialer(wsHandshakeTimeout)
 	host := u.Host
 	switch u.Scheme {
 	case "https":

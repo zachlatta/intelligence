@@ -111,6 +111,11 @@ providers through this one resource. Until the release, the running gateway beha
   `gateway_requests` from the token it verified. One released before that leaves them empty, and the
   database fills them from the request's `credential_id` (trigger `gateway_requests_bot_turn`), so no
   release is needed for `bot_llm_usage`.
+- **Dead upstream connections.** The gateway drops an upstream connection that went silent within about
+  30 seconds and opens a new one (Dead upstream connections in
+  [Agent API gateway](../../docs/runtime-and-security.md#agent-api-gateway-v2)). A gateway released
+  before this leaves requests hanging on it for 15 minutes or more. Release it as above; it needs no
+  migration and no new setting, and rolls back to the previous tag.
 
 ### Ports and the tailnet
 

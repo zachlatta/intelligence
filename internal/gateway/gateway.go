@@ -42,7 +42,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
-	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -300,7 +299,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	// A 401 asks the broker's own refresh (under its advisory lock) for the login, never the
 	// gateway's: the broker library is the only code that spends a refresh token.
 	router := &Router{DB: pool, Box: box, HostRunCap: c.HostRunCap, HostBucketRate: c.HostBucketRate,
-		Refresher: &subbroker.Broker{DB: pool, Box: box, Endpoints: subbroker.DefaultEndpoints(getenv)}}
+		Refresher: loginRefresher(pool, box, getenv)}
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
