@@ -124,14 +124,26 @@ func throughLimits(t *testing.T, h *harness, l upstreamLimits, addr string, root
 	h.proxy.Providers = []*Provider{Anthropic(&url.URL{Scheme: "https", Host: addr})}
 }
 
+// ownConnection is a client that shares no connection to the gateway with another request. The
+// gateway's server closes the connection of an upload it answered before its end, and a request
+// put on that one meanwhile would fail on the near side, whatever became of the upstream.
+func ownConnection(t *testing.T) *http.Client {
+	t.Helper()
+	tr := &http.Transport{DisableCompression: true}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr}
+}
+
 // post sends body through the gateway and returns the whole answer.
 func (h *harness) post(t *testing.T, body io.Reader) (status int, answer string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), recovery)
 	defer cancel()
-	resp, err := rawClient.Do(h.request(t, http.MethodPost, "/anthropic/v1/messages", h.token, body).WithContext(ctx))
+	client := ownConnection(t)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(h.request(t, http.MethodPost, "/anthropic/v1/messages", h.token, body).WithContext(ctx))
 	if err != nil {
-		t.Errorf("the request still hung after %s: %v", recovery, err)
+		t.Errorf("the request got no answer (limit %s): %v", recovery, err)
 		return 0, ""
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -206,7 +218,7 @@ func TestStreamOnADeadConnectionIsCut(t *testing.T) {
 	throughLimits(t, h, l, relay.addr, roots)
 	ctx, cancel := context.WithTimeout(t.Context(), recovery)
 	defer cancel()
-	resp, err := rawClient.Do(h.request(t, http.MethodPost, "/anthropic/v1/messages", h.token, strings.NewReader("{}")).WithContext(ctx))
+	resp, err := ownConnection(t).Do(h.request(t, http.MethodPost, "/anthropic/v1/messages", h.token, strings.NewReader("{}")).WithContext(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
