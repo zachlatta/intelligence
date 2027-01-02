@@ -8,9 +8,9 @@ import (
 func (f fixture) personal(t *testing.T) (string, string, string) {
 	t.Helper()
 	id, tok, gw := f.shell(t, "github.com/acme/app")
-	if _, err := f.d.Owner.Exec(ctx, `WITH b AS (INSERT INTO boxes(account_id,owner_kind,request_id,repo,image,created_by_host)
+	if _, err := f.d.Owner.Exec(ctx, `WITH b AS (INSERT INTO pods(account_id,owner_kind,request_id,repo,image,created_by_host)
  VALUES(1,'personal',gen_random_uuid(),'github.com/acme/app','example.com/runtime@sha256:x','host-a') RETURNING id)
- UPDATE shell_sessions SET box_id=b.id,generation=1 FROM b WHERE shell_sessions.id=$1`, id); err != nil {
+ UPDATE shell_sessions SET pod_id=b.id,generation=1 FROM b WHERE shell_sessions.id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
 	return id, tok, gw

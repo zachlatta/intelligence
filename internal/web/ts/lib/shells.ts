@@ -109,12 +109,12 @@ export async function loadShells(): Promise<ShellsData> {
       `SELECT to_jsonb(a) FROM (SELECT id::text, shell_id::text, host, repo_url, catalog_name, catalog_engine, proxy_host, proxy_path, proxy_methods, scope, requested_at, effective_status, actionable FROM shell_approval_status WHERE shell_ended_at IS NULL AND (actionable OR scope = 'per_run') ORDER BY actionable DESC, CASE WHEN actionable THEN requested_at END, decided_at DESC, id LIMIT 200) a`,
     ),
     querySQLRows(
-      `SELECT to_jsonb(s) FROM (SELECT id::text, host, repo_url, created_at FROM shell_sessions WHERE ended_at IS NULL AND box_id IS NULL ORDER BY created_at DESC LIMIT 100) s`,
+      `SELECT to_jsonb(s) FROM (SELECT id::text, host, repo_url, created_at FROM shell_sessions WHERE ended_at IS NULL AND pod_id IS NULL ORDER BY created_at DESC LIMIT 100) s`,
     ),
     querySQLRows(
       `SELECT to_jsonb(x) FROM (SELECT b.id::text, b.repo, b.phase, b.last_activity_at, b.idle_warned_at, b.reminder_sent_at, p.host, p.queue_reason,
-        (SELECT count(*) FROM box_terminals t WHERE t.box_id=b.id AND t.generation=b.generation AND t.state <> 'exited') AS terminals
-        FROM boxes b JOIN box_placements p ON p.box_id=b.id WHERE b.owner_kind='personal' AND b.deleted_at IS NULL ORDER BY b.last_activity_at DESC LIMIT 100) x`,
+        (SELECT count(*) FROM pod_terminals t WHERE t.pod_id=b.id AND t.generation=b.generation AND t.state <> 'exited') AS terminals
+        FROM pods b JOIN pod_placements p ON p.pod_id=b.id WHERE b.owner_kind='personal' AND b.deleted_at IS NULL ORDER BY b.last_activity_at DESC LIMIT 100) x`,
     ),
   ]);
   return { boxes: objects<PersonalBox>(boxes), approvals: objects<ShellApproval>(approvals), open: objects<ShellSession>(open) };

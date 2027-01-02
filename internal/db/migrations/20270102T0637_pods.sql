@@ -1,7 +1,7 @@
 -- deploy: overlap (nullable host and session fields, no existing bookings change owner)
 -- schema-growth: tables +4, views +1, columns +62, functions +2, triggers +2 (durable workspaces, placement, execution and terminals outlive individual shell credentials)
-ALTER TABLE hosts ADD COLUMN box_ready_at timestamptz;
-CREATE TABLE boxes (
+ALTER TABLE hosts ADD COLUMN pod_ready_at timestamptz;
+CREATE TABLE pods (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     account_id bigint NOT NULL REFERENCES accounts ON DELETE CASCADE,
     request_id uuid NOT NULL,
@@ -31,24 +31,24 @@ CREATE TABLE boxes (
     CHECK ((phase='deleted') = (deleted_at IS NOT NULL))
 );
 
-CREATE FUNCTION box_owner_check() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION pod_owner_check() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP='UPDATE' AND (OLD.id,OLD.account_id,OLD.owner_kind,OLD.run_id) IS DISTINCT FROM
        (NEW.id,NEW.account_id,NEW.owner_kind,NEW.run_id) THEN
-        RAISE EXCEPTION 'box owner is immutable';
+        RAISE EXCEPTION 'pod owner is immutable';
     END IF;
     IF NEW.run_id IS NOT NULL AND NOT EXISTS (SELECT FROM workflow_runs
         WHERE id=NEW.run_id AND account_id=NEW.account_id AND runtime='container') THEN
-        RAISE EXCEPTION 'wrong box owner';
+        RAISE EXCEPTION 'wrong pod owner';
     END IF;
     RETURN NEW;
 END;
 $$;
-CREATE TRIGGER box_owner BEFORE INSERT OR UPDATE OF id,account_id,owner_kind,run_id ON boxes
-    FOR EACH ROW EXECUTE FUNCTION box_owner_check();
+CREATE TRIGGER pod_owner BEFORE INSERT OR UPDATE OF id,account_id,owner_kind,run_id ON pods
+    FOR EACH ROW EXECUTE FUNCTION pod_owner_check();
 
-CREATE TABLE box_placements (
-    box_id uuid PRIMARY KEY,
+CREATE TABLE pod_placements (
+    pod_id uuid PRIMARY KEY,
     account_id bigint NOT NULL,
     pool text NOT NULL DEFAULT 'default',
     host text,
@@ -62,12 +62,12 @@ CREATE TABLE box_placements (
     queue_reason text NOT NULL DEFAULT '',
     placed_at timestamptz,
     lost_at timestamptz,
-    FOREIGN KEY (account_id,box_id) REFERENCES boxes(account_id,id) ON DELETE CASCADE
+    FOREIGN KEY (account_id,pod_id) REFERENCES pods(account_id,id) ON DELETE CASCADE
 );
-CREATE INDEX box_host ON box_placements(host);
+CREATE INDEX pod_host ON pod_placements(host);
 
-CREATE TABLE box_containers (
-    box_id uuid PRIMARY KEY,
+CREATE TABLE pod_containers (
+    pod_id uuid PRIMARY KEY,
     account_id bigint NOT NULL,
     host text NOT NULL,
     container_id text NOT NULL,
@@ -79,12 +79,12 @@ CREATE TABLE box_containers (
     paseo_health text NOT NULL DEFAULT '',
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
-    FOREIGN KEY (account_id,box_id) REFERENCES boxes(account_id,id) ON DELETE CASCADE
+    FOREIGN KEY (account_id,pod_id) REFERENCES pods(account_id,id) ON DELETE CASCADE
 );
 
-CREATE TABLE box_terminals (
+CREATE TABLE pod_terminals (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    box_id uuid NOT NULL,
+    pod_id uuid NOT NULL,
     account_id bigint NOT NULL,
     generation bigint NOT NULL,
     caller_host text NOT NULL,
@@ -93,46 +93,46 @@ CREATE TABLE box_terminals (
     last_activity_at timestamptz NOT NULL DEFAULT now(),
     attached_at timestamptz NOT NULL DEFAULT now(),
     detached_at timestamptz,
-    FOREIGN KEY (account_id,box_id) REFERENCES boxes(account_id,id) ON DELETE CASCADE
+    FOREIGN KEY (account_id,pod_id) REFERENCES pods(account_id,id) ON DELETE CASCADE
 );
-CREATE INDEX box_terminal_generation ON box_terminals(box_id,generation);
+CREATE INDEX pod_terminal_generation ON pod_terminals(pod_id,generation);
 
-ALTER TABLE boxes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own_rows ON boxes FOR SELECT USING (account_id = (SELECT current_account_id()));
-ALTER TABLE box_placements ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own_rows ON box_placements FOR SELECT USING (account_id = (SELECT current_account_id()));
-ALTER TABLE box_containers ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own_rows ON box_containers FOR SELECT USING (account_id = (SELECT current_account_id()));
-ALTER TABLE box_terminals ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own_rows ON box_terminals FOR SELECT USING (account_id = (SELECT current_account_id()));
+ALTER TABLE pods ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_rows ON pods FOR SELECT USING (account_id = (SELECT current_account_id()));
+ALTER TABLE pod_placements ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_rows ON pod_placements FOR SELECT USING (account_id = (SELECT current_account_id()));
+ALTER TABLE pod_containers ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_rows ON pod_containers FOR SELECT USING (account_id = (SELECT current_account_id()));
+ALTER TABLE pod_terminals ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_rows ON pod_terminals FOR SELECT USING (account_id = (SELECT current_account_id()));
 
-ALTER TABLE shell_sessions ADD COLUMN box_id uuid, ADD COLUMN generation bigint,
-    ADD FOREIGN KEY (account_id,box_id) REFERENCES boxes(account_id,id) ON DELETE CASCADE,
-    ADD CHECK ((box_id IS NULL) = (generation IS NULL));
-CREATE UNIQUE INDEX box_epoch ON shell_sessions(box_id,generation) WHERE box_id IS NOT NULL;
-CREATE UNIQUE INDEX box_live_epoch ON shell_sessions(box_id) WHERE ended_at IS NULL AND box_id IS NOT NULL;
-GRANT SELECT (box_id) ON shell_sessions TO intelligence_secret_broker;
+ALTER TABLE shell_sessions ADD COLUMN pod_id uuid, ADD COLUMN generation bigint,
+    ADD FOREIGN KEY (account_id,pod_id) REFERENCES pods(account_id,id) ON DELETE CASCADE,
+    ADD CHECK ((pod_id IS NULL) = (generation IS NULL));
+CREATE UNIQUE INDEX pod_epoch ON shell_sessions(pod_id,generation) WHERE pod_id IS NOT NULL;
+CREATE UNIQUE INDEX pod_live_epoch ON shell_sessions(pod_id) WHERE ended_at IS NULL AND pod_id IS NOT NULL;
+GRANT SELECT (pod_id) ON shell_sessions TO intelligence_secret_broker;
 
-CREATE FUNCTION box_epoch_check() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION pod_epoch_check() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF NOT EXISTS (SELECT FROM boxes b WHERE b.id=NEW.box_id AND b.account_id=NEW.account_id
+    IF NOT EXISTS (SELECT FROM pods b WHERE b.id=NEW.pod_id AND b.account_id=NEW.account_id
         AND b.owner_kind='personal' AND b.generation=NEW.generation AND b.desired_state='running'
         AND b.repo=NEW.repo_url AND b.image=NEW.image) THEN
-        RAISE EXCEPTION 'invalid personal box epoch';
+        RAISE EXCEPTION 'invalid personal pod epoch';
     END IF;
     RETURN NEW;
 END;
 $$;
-CREATE TRIGGER box_epoch_owner BEFORE INSERT OR UPDATE OF box_id,generation,account_id ON shell_sessions
-    FOR EACH ROW WHEN (NEW.box_id IS NOT NULL) EXECUTE FUNCTION box_epoch_check();
+CREATE TRIGGER pod_epoch_owner BEFORE INSERT OR UPDATE OF pod_id,generation,account_id ON shell_sessions
+    FOR EACH ROW WHEN (NEW.pod_id IS NOT NULL) EXECUTE FUNCTION pod_epoch_check();
 
 -- Existing readers still see workflow counts in host_capacity. Stopped workspaces keep disk only.
-CREATE VIEW box_bookings WITH (security_invoker = true) AS
+CREATE VIEW pod_bookings WITH (security_invoker = true) AS
 SELECT p.account_id,p.run_id AS id,p.host,p.req_cpus,p.req_mem,p.services_mem,p.req_disk,p.gpu_uuids,
        r.status='starting' AS starting,false AS personal
 FROM run_placements p JOIN workflow_runs r ON r.id=p.run_id
 WHERE r.status NOT IN ('failed','canceled','succeeded','waiting','parked_signoff','queued','waiting_dependency','dependency_blocked')
-AND NOT EXISTS (SELECT FROM boxes b JOIN box_placements x ON x.box_id=b.id WHERE b.run_id=p.run_id)
+AND NOT EXISTS (SELECT FROM pods b JOIN pod_placements x ON x.pod_id=b.id WHERE b.run_id=p.run_id)
 UNION ALL
 SELECT p.account_id,b.id,p.host,
        CASE WHEN b.phase IN ('starting','running','stopping') THEN p.req_cpus ELSE 0 END,
@@ -140,4 +140,4 @@ SELECT p.account_id,b.id,p.host,
        CASE WHEN b.phase IN ('starting','running','stopping') THEN p.services_mem ELSE 0 END,
        p.req_disk,CASE WHEN b.phase IN ('starting','running','stopping') THEN p.gpu_uuids ELSE '{}' END,
        b.phase='starting',b.owner_kind='personal'
-FROM box_placements p JOIN boxes b ON b.id=p.box_id WHERE b.deleted_at IS NULL;
+FROM pod_placements p JOIN pods b ON b.id=p.pod_id WHERE b.deleted_at IS NULL;

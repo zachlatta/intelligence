@@ -23,10 +23,10 @@ func openBoxDisplay(t *testing.T, ctx context.Context, action, body string) (*we
 	b := openStream(t, h, "host-b")
 	ownerExec(t, d, "UPDATE hosts SET runtime='container',lifecycle='ready',last_seen=now()")
 	id := uuid.NewString()
-	ownerExec(t, d, `INSERT INTO boxes(id,account_id,owner_kind,request_id,phase,created_by_host,image)
+	ownerExec(t, d, `INSERT INTO pods(id,account_id,owner_kind,request_id,phase,created_by_host,image)
  SELECT $1,account_id,'personal',gen_random_uuid(),'running','host-a','image' FROM host_keys WHERE host='host-a'`, id)
-	ownerExec(t, d, `INSERT INTO box_placements(box_id,account_id,host,placed_at) SELECT id,account_id,'host-b',now() FROM boxes`)
-	ownerExec(t, d, `INSERT INTO shell_sessions(box_id,generation,host,account_id,image) SELECT id,generation,'host-b',account_id,image FROM boxes`)
+	ownerExec(t, d, `INSERT INTO pod_placements(pod_id,account_id,host,placed_at) SELECT id,account_id,'host-b',now() FROM pods`)
+	ownerExec(t, d, `INSERT INTO shell_sessions(pod_id,generation,host,account_id,image) SELECT id,generation,'host-b',account_id,image FROM pods`)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	rec := call(t, h, "POST", "/api/boxes/"+id+"/"+action, body, hostJSON(caller))
@@ -132,7 +132,7 @@ func TestBoxDisplayDeadPeer(t *testing.T) {
 	}
 	for {
 		var phase, state string
-		err := d.Owner.QueryRow(ctx, "SELECT b.phase,t.state FROM boxes b JOIN box_terminals t ON b.id=t.box_id WHERE t.id=$1", term).Scan(&phase, &state)
+		err := d.Owner.QueryRow(ctx, "SELECT b.phase,t.state FROM pods b JOIN pod_terminals t ON b.id=t.pod_id WHERE t.id=$1", term).Scan(&phase, &state)
 		if err != nil {
 			t.Fatal(err)
 		}

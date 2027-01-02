@@ -56,7 +56,7 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	publishTestImage(t, g.d, digest)
 	ownerExec(t, g.d, "UPDATE images SET ref=$1 WHERE kind='runtime'", image)
 	host := openStream(t, g.h, "host-a")
-	ownerExec(t, g.d, "UPDATE hosts SET box_ready_at=now(),online_since=now()-interval '1 hour',last_seen=now(),lifecycle='ready'")
+	ownerExec(t, g.d, "UPDATE hosts SET pod_ready_at=now(),online_since=now()-interval '1 hour',last_seen=now(),lifecycle='ready'")
 	api := func(path string, in, out any) {
 		t.Helper()
 		body, _ := json.Marshal(in)
@@ -73,7 +73,7 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	h := g.m.Boxes()
 	defer h.Close()
 	t.Run("workflow", func(t *testing.T) { workflowBoxOnDocker(t, ctx, g, image, h, api) })
-	ownerExec(t, g.d, "UPDATE hosts SET box_ready_at=now(),last_seen=now(),capacity_at=now() WHERE name='host-a'")
+	ownerExec(t, g.d, "UPDATE hosts SET pod_ready_at=now(),last_seen=now(),capacity_at=now() WHERE name='host-a'")
 	var b box.Status
 	api("", boxwire.Action{Request: uuid.NewString()}, &b)
 	if b.Phase != "starting" {
@@ -124,9 +124,9 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatalf("agent job missing: %s %v", out, err)
 	}
 	waitActivity("busy")
-	ownerExec(t, g.d, "UPDATE boxes SET last_activity_at=now()-interval '25 hours' WHERE phase='running'")
+	ownerExec(t, g.d, "UPDATE pods SET last_activity_at=now()-interval '25 hours' WHERE phase='running'")
 	h.Reconcile(ctx, a)
-	if g.count("SELECT count(*) FROM boxes WHERE phase='running' AND last_activity_at>now()-interval '1 hour'") != 1 {
+	if g.count("SELECT count(*) FROM pods WHERE phase='running' AND last_activity_at>now()-interval '1 hour'") != 1 {
 		t.Fatal("agent job did not keep box active")
 	}
 	if _, err := docker(ctx, "exec", first, "sh", "-ec", `kill "$(cat /work/job.pid)"`); err != nil {
@@ -141,9 +141,9 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	if out, err := docker(ctx, "exec", first, "ps", "-eo", "args"); err != nil || !strings.Contains(out, "/codex-code-mode-host --listen grpc+stdio://") {
 		t.Fatalf("missing code mode helper: %v", err)
 	}
-	ownerExec(t, g.d, "UPDATE boxes SET last_activity_at=now()-interval '23 hours 30 minutes' WHERE phase='running'")
+	ownerExec(t, g.d, "UPDATE pods SET last_activity_at=now()-interval '23 hours 30 minutes' WHERE phase='running'")
 	h.Reconcile(ctx, a)
-	if g.count("SELECT count(*) FROM boxes WHERE phase='running' AND idle_warned_at IS NOT NULL") != 1 {
+	if g.count("SELECT count(*) FROM pods WHERE phase='running' AND idle_warned_at IS NOT NULL") != 1 {
 		t.Fatal("idle provider prevented idle warning")
 	}
 
@@ -152,7 +152,7 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 	}
 	waitActivity("busy")
 	h.Reconcile(ctx, a)
-	if g.count("SELECT count(*) FROM boxes WHERE phase='running' AND idle_warned_at IS NULL") != 1 {
+	if g.count("SELECT count(*) FROM pods WHERE phase='running' AND idle_warned_at IS NULL") != 1 {
 		t.Fatal("work did not clear warning")
 	}
 	waitActivity(string(report))
@@ -235,7 +235,7 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatal("unconfirmed discard")
 	}
 	api(path, boxwire.Action{Generation: 2, Manifest: hash}, nil)
-	if g.count("SELECT count(*) FROM box_bookings WHERE host='host-a'") != 1 {
+	if g.count("SELECT count(*) FROM pod_bookings WHERE host='host-a'") != 1 {
 		t.Fatal("released booking before discard")
 	}
 	api("/sync", struct{}{}, &jobs)
@@ -243,7 +243,7 @@ func TestPersonalBoxOnDocker(t *testing.T) {
 		t.Fatalf("no discard assignment")
 	}
 	h.Reconcile(ctx, jobs[0])
-	if g.count("SELECT count(*) FROM box_bookings WHERE host='host-a'") != 0 {
+	if g.count("SELECT count(*) FROM pod_bookings WHERE host='host-a'") != 0 {
 		t.Fatal("discard retained booking")
 	}
 	removed = true
@@ -378,7 +378,7 @@ func workflowBoxOnDocker(t *testing.T, ctx context.Context, g *v2Rig, image stri
 		t.Fatal(err)
 	}
 	h.Reconcile(ctx, a)
-	if g.count("SELECT count(*) FROM boxes WHERE id=$1 AND phase='running'", key.ID) != 1 {
+	if g.count("SELECT count(*) FROM pods WHERE id=$1 AND phase='running'", key.ID) != 1 {
 		t.Fatal("workflow failed to reach running")
 	}
 	if g.count("SELECT count(*) FROM shell_sessions") != 0 || g.count("SELECT count(*) FROM secret_approvals WHERE shell_id IS NOT NULL") != 0 {

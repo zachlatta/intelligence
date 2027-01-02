@@ -53,7 +53,7 @@ func TestBoxOrphan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, "UPDATE boxes SET phase='running'"); err != nil {
+	if _, err := d.Owner.Exec(ctx, "UPDATE pods SET phase='running'"); err != nil {
 		t.Fatal(err)
 	}
 	term, err := s.Attach(ctx, a, b.Key, "")
@@ -64,7 +64,7 @@ func TestBoxOrphan(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts(name,last_seen,stream_id) VALUES('host-a',$1,gen_random_uuid())`, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO shell_sessions(account_id,host,image,box_id,generation) SELECT account_id,'host-a',image,id,generation FROM boxes`); err != nil {
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO shell_sessions(account_id,host,image,pod_id,generation) SELECT account_id,'host-a',image,id,generation FROM pods`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Sweep(ctx); err != nil {

@@ -14,11 +14,11 @@ func TestBoxMint(t *testing.T) {
 		t.Fatal(err)
 	}
 	var id string
-	err := d.Owner.QueryRow(ctx, `WITH b AS (INSERT INTO boxes(account_id,owner_kind,request_id,image,created_by_host,phase)
+	err := d.Owner.QueryRow(ctx, `WITH b AS (INSERT INTO pods(account_id,owner_kind,request_id,image,created_by_host,phase)
  VALUES(1,'personal',gen_random_uuid(),'example.com/runtime@sha256:x','host-a','running') RETURNING id),
- p AS (INSERT INTO box_placements(box_id,account_id,host) SELECT id,1,'host-a' FROM b),
- c AS (INSERT INTO box_containers(box_id,account_id,host,container_id,generation,phase) SELECT id,1,'host-a','container',1,'running' FROM b)
- INSERT INTO shell_sessions(account_id,host,box_id,generation,image) SELECT 1,'host-a',id,1,'example.com/runtime@sha256:x' FROM b RETURNING id::text`).Scan(&id)
+ p AS (INSERT INTO pod_placements(pod_id,account_id,host) SELECT id,1,'host-a' FROM b),
+ c AS (INSERT INTO pod_containers(pod_id,account_id,host,container_id,generation,phase) SELECT id,1,'host-a','container',1,'running' FROM b)
+ INSERT INTO shell_sessions(account_id,host,pod_id,generation,image) SELECT 1,'host-a',id,1,'example.com/runtime@sha256:x' FROM b RETURNING id::text`).Scan(&id)
 	if err != nil {
 		t.Fatal(err)
 	}

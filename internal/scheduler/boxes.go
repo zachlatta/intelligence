@@ -13,8 +13,8 @@ import (
 func PlaceBox(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) (string, error) {
 	req := Request{Arch: "amd64"}
 	err := tx.QueryRow(ctx, `SELECT pool,coalesce(host,''),req_cpus,req_mem,services_mem,req_disk,labels,gpus
- FROM box_placements p JOIN boxes b ON b.id=p.box_id
- WHERE p.account_id=$1 AND p.box_id=$2 AND b.phase='queued' AND b.desired_state='running' FOR UPDATE`, account, id).
+ FROM pod_placements p JOIN pods b ON b.id=p.pod_id
+ WHERE p.account_id=$1 AND p.pod_id=$2 AND b.phase='queued' AND b.desired_state='running' FOR UPDATE`, account, id).
 		Scan(&req.Pool, &req.Host, &req.CPUs, &req.Mem, &req.services, &req.Disk, &req.Labels, &req.GPUs)
 	if err != nil {
 		return "", err
@@ -29,15 +29,15 @@ func PlaceBox(ctx context.Context, tx pgx.Tx, account int64, id string, now time
 	hosts = slices.DeleteFunc(hosts, func(h *host) bool { return h.ephemeral || !h.durable })
 	if req.Host != "" {
 		req.Disk = 0
-	} // already in box_bookings
+	} // already in pod_bookings
 	candidates, h := weigh(hosts, req, "", DefaultWeights)
 	if h == nil {
-		_, err = tx.Exec(ctx, "UPDATE box_placements SET queue_reason=$2 WHERE box_id=$1", id, queueReason(req, hosts, candidates))
+		_, err = tx.Exec(ctx, "UPDATE pod_placements SET queue_reason=$2 WHERE pod_id=$1", id, queueReason(req, hosts, candidates))
 		return "", err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE box_placements SET host=$2,placed_at=$3,gpu_uuids=coalesce($4::text[],'{}'),queue_reason='',lost_at=NULL WHERE box_id=$1`, id, h.name, now, h.takeGPUs(req)); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE pod_placements SET host=$2,placed_at=$3,gpu_uuids=coalesce($4::text[],'{}'),queue_reason='',lost_at=NULL WHERE pod_id=$1`, id, h.name, now, h.takeGPUs(req)); err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(ctx, "UPDATE boxes SET phase='starting',updated_at=$2 WHERE id=$1", id, now)
+	_, err = tx.Exec(ctx, "UPDATE pods SET phase='starting',updated_at=$2 WHERE id=$1", id, now)
 	return h.name, err
 }

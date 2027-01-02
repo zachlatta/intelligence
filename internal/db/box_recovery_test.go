@@ -16,7 +16,7 @@ func TestBoxRecoveryAndRollback(t *testing.T) {
 	d := dbtest.New(t)
 	now := time.Now()
 	dbtest.Reader(t, d, "host-a")
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts(name,last_seen,stream_id,online_since,runtime,pool,arch,cpus,mem_total,disk_of,disk_total,disk_free,docker_version,capacity_at,box_ready_at)
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts(name,last_seen,stream_id,online_since,runtime,pool,arch,cpus,mem_total,disk_of,disk_total,disk_free,docker_version,capacity_at,pod_ready_at)
  VALUES('host-a',$1,gen_random_uuid(),$1::timestamptz-interval '1 hour','container','default','amd64',16,64000000000,'docker',120000000000,110000000000,'27',$1,$1)`, now); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestBoxRecoveryAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	var epoch, container string
-	if err := d.Owner.QueryRow(ctx, `SELECT e.id::text,c.container_id FROM shell_sessions e JOIN box_containers c ON e.box_id=c.box_id WHERE e.box_id=$1`, b.ID).Scan(&epoch, &container); err != nil {
+	if err := d.Owner.QueryRow(ctx, `SELECT e.id::text,c.container_id FROM shell_sessions e JOIN pod_containers c ON e.pod_id=c.pod_id WHERE e.pod_id=$1`, b.ID).Scan(&epoch, &container); err != nil {
 		t.Fatal(err)
 	}
 	tokens := runcreds.Store{DB: d.Owner}
@@ -55,7 +55,7 @@ func TestBoxRecoveryAndRollback(t *testing.T) {
 	// Hold the box lock in the attach transaction until a simultaneous
 	// idle probe is waiting behind it.
 	if _, err := d.Owner.Exec(ctx, `CREATE FUNCTION hold_attach() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(9876); RETURN NEW; END; $$;
- CREATE TRIGGER hold_attach BEFORE INSERT ON box_terminals FOR EACH ROW EXECUTE FUNCTION hold_attach()`); err != nil {
+ CREATE TRIGGER hold_attach BEFORE INSERT ON pod_terminals FOR EACH ROW EXECUTE FUNCTION hold_attach()`); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := d.Owner.Begin(ctx)

@@ -137,8 +137,8 @@ func (a *app) display(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) displaySession(ctx context.Context, d *displayEnd) (string, bool) {
 	var id string
-	err := a.cfg.DB.QueryRow(ctx, `SELECT e.id::text FROM shell_sessions e JOIN boxes b ON b.id=e.box_id
- JOIN box_terminals t ON t.box_id=b.id AND t.generation=e.generation
+	err := a.cfg.DB.QueryRow(ctx, `SELECT e.id::text FROM shell_sessions e JOIN pods b ON b.id=e.pod_id
+ JOIN pod_terminals t ON t.pod_id=b.id AND t.generation=e.generation
  WHERE e.account_id=$1 AND b.id=$2 AND b.generation=$3 AND e.generation=$3 AND e.host=$4
  AND b.phase='running' AND e.ended_at IS NULL AND t.id=$5 AND t.state='attached'`, d.actor.Account, d.key.ID, d.key.Generation, d.target.Host, d.request.ID).Scan(&id)
 	return id, err == nil
@@ -181,7 +181,7 @@ func (a *app) copyDisplay(ctx context.Context, d *displayEnd, client, remote *we
 			if _, ok := a.displaySession(ctx, d); !ok || a.boxStream(ctx, d.actor) == "" || a.boxStream(ctx, d.target) == "" {
 				return nil
 			}
-			if _, err := a.cfg.DB.Exec(ctx, "UPDATE box_terminals SET last_activity_at=$2 WHERE id=$1 AND state='attached'", d.request.ID, a.cfg.Now()); err != nil {
+			if _, err := a.cfg.DB.Exec(ctx, "UPDATE pod_terminals SET last_activity_at=$2 WHERE id=$1 AND state='attached'", d.request.ID, a.cfg.Now()); err != nil {
 				return nil
 			}
 			// A forwarded frame proves progress on both sockets. A pong can

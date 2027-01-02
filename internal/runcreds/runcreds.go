@@ -315,9 +315,9 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		} else if col == "shell_id" {
 			var ended, bound bool
 			// Locking the session serializes mints for it.
-			err := tx.QueryRow(ctx, `SELECT e.host, e.ended_at IS NOT NULL, e.box_id IS NULL OR EXISTS (
- SELECT FROM boxes b JOIN box_containers c ON c.box_id=b.id JOIN box_placements p ON p.box_id=b.id
- WHERE b.id=e.box_id AND b.account_id=e.account_id AND b.owner_kind='personal' AND b.phase IN ('starting','running')
+			err := tx.QueryRow(ctx, `SELECT e.host, e.ended_at IS NOT NULL, e.pod_id IS NULL OR EXISTS (
+ SELECT FROM pods b JOIN pod_containers c ON c.pod_id=b.id JOIN pod_placements p ON p.pod_id=b.id
+ WHERE b.id=e.pod_id AND b.account_id=e.account_id AND b.owner_kind='personal' AND b.phase IN ('starting','running')
  AND b.generation=e.generation AND c.generation=e.generation AND e.generation=$3
  AND c.container_id=$4 AND c.host=e.host AND p.host=e.host AND p.lost_at IS NULL
  AND EXISTS(SELECT FROM hosts h JOIN host_keys k ON k.host=h.name
@@ -383,8 +383,8 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		// placement. The run lock above also serializes box transitions.
 		if col == "run_id" {
 			var allowed bool
-			err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM boxes WHERE run_id=$1) OR EXISTS(
- SELECT FROM boxes b JOIN box_containers c ON c.box_id=b.id JOIN box_placements p ON p.box_id=b.id
+			err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM pods WHERE run_id=$1) OR EXISTS(
+ SELECT FROM pods b JOIN pod_containers c ON c.pod_id=b.id JOIN pod_placements p ON p.pod_id=b.id
  JOIN workflow_runs r ON r.id=b.run_id
  WHERE b.run_id=$1 AND b.account_id=$2 AND b.phase IN ('starting','running')
  AND r.status IN ('starting','running') AND p.host=$3 AND p.lost_at IS NULL

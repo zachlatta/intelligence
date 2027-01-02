@@ -44,9 +44,9 @@ type Status struct {
 var ErrConflict = errors.New("box state changed or operation unavailable")
 
 const projection = `SELECT b.id::text,b.generation,b.repo,b.branch,b.image,coalesce(p.host,''),b.phase,p.queue_reason,coalesce(b.run_id::text,''),
- coalesce(b.snapshot_meta->>'manifest',''),ARRAY(SELECT t.id::text FROM box_terminals t WHERE t.box_id=b.id AND t.generation=b.generation AND t.state<>'exited' ORDER BY t.attached_at),
+ coalesce(b.snapshot_meta->>'manifest',''),ARRAY(SELECT t.id::text FROM pod_terminals t WHERE t.pod_id=b.id AND t.generation=b.generation AND t.state<>'exited' ORDER BY t.attached_at),
  b.last_activity_at,b.stopped_at,b.idle_warned_at,b.reminder_sent_at
- FROM boxes b JOIN box_placements p ON p.box_id=b.id WHERE b.account_id=$1 AND b.owner_kind=$2 AND coalesce(b.run_id::text,'')=$3`
+ FROM pods b JOIN pod_placements p ON p.pod_id=b.id WHERE b.account_id=$1 AND b.owner_kind=$2 AND coalesce(b.run_id::text,'')=$3`
 
 func scan(row pgx.Row) (b Status, err error) {
 	err = row.Scan(&b.ID, &b.Generation, &b.Repo, &b.Branch, &b.Image, &b.Host, &b.Phase, &b.Reason, &b.runID, &b.Manifest, &b.Terminals, &b.LastActivity, &b.Stopped, &b.Warned, &b.Reminder)
@@ -83,7 +83,7 @@ func (s Store) Create(ctx context.Context, o Owner, c Spec) (b Status, err error
 		a.Host = host
 		var id string
 		now := s.Now()
-		err = tx.QueryRow(ctx, `INSERT INTO boxes(account_id,owner_kind,request_id,repo,branch,image,created_by_host,created_at,last_activity_at,run_id)
+		err = tx.QueryRow(ctx, `INSERT INTO pods(account_id,owner_kind,request_id,repo,branch,image,created_by_host,created_at,last_activity_at,run_id)
  VALUES($1,$8,$2,$3,$4,$5,$6,$7,$7,NULLIF($9,'')::uuid) ON CONFLICT(account_id,request_id) DO NOTHING RETURNING id::text`,
 			a.Account, c.Request, c.Repo, c.Branch, c.Image, a.Host, now, a.kind, a.runID).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -118,15 +118,15 @@ func (a binding) place(ctx context.Context, tx pgx.Tx, id string, now time.Time)
 			return err
 		}
 	} else {
-		if _, err = tx.Exec(ctx, "INSERT INTO box_placements(account_id,box_id) VALUES($1,$2) ON CONFLICT(box_id) DO NOTHING", account, id); err != nil {
+		if _, err = tx.Exec(ctx, "INSERT INTO pod_placements(account_id,pod_id) VALUES($1,$2) ON CONFLICT(pod_id) DO NOTHING", account, id); err != nil {
 			return err
 		}
 		host, err = scheduler.PlaceBox(ctx, tx, account, id, now)
 		if err != nil || host == "" {
 			return err
 		}
-		if err = tx.QueryRow(ctx, `INSERT INTO shell_sessions(account_id,box_id,generation,host,repo_url,image)
- SELECT account_id,id,generation,$2,repo,image FROM boxes WHERE id=$1 AND owner_kind='personal' RETURNING generation`, id, host).Scan(&gen); err != nil {
+		if err = tx.QueryRow(ctx, `INSERT INTO shell_sessions(account_id,pod_id,generation,host,repo_url,image)
+ SELECT account_id,id,generation,$2,repo,image FROM pods WHERE id=$1 AND owner_kind='personal' RETURNING generation`, id, host).Scan(&gen); err != nil {
 			return err
 		}
 	}
@@ -134,8 +134,8 @@ func (a binding) place(ctx context.Context, tx pgx.Tx, id string, now time.Time)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO box_containers(account_id,box_id,generation,host,container_id,phase)
- VALUES($1,$2,$3,$4,$5,'starting') ON CONFLICT(box_id) DO UPDATE SET generation=$3,host=$4,container_id=$5,
+	_, err = tx.Exec(ctx, `INSERT INTO pod_containers(account_id,pod_id,generation,host,container_id,phase)
+ VALUES($1,$2,$3,$4,$5,'starting') ON CONFLICT(pod_id) DO UPDATE SET generation=$3,host=$4,container_id=$5,
  phase='starting',created_at=now(),updated_at=now(),paseo_health='',telemetry='{}'`, account, id, gen, host, name)
 	return err
 }
@@ -177,13 +177,13 @@ func stop(ctx context.Context, tx pgx.Tx, b Status, now time.Time) error {
 		return ErrConflict
 	}
 	if b.runID != "" {
-		if _, err := tx.Exec(ctx, `UPDATE run_credentials SET revoked_at=$3,revoke_reason='container_exit' WHERE run_id=$1 AND generation=$2 AND revoked_at IS NULL AND container_id=(SELECT container_id FROM box_containers WHERE box_id=$4)`, b.runID, b.Generation, now, b.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE run_credentials SET revoked_at=$3,revoke_reason='container_exit' WHERE run_id=$1 AND generation=$2 AND revoked_at IS NULL AND container_id=(SELECT container_id FROM pod_containers WHERE pod_id=$4)`, b.runID, b.Generation, now, b.ID); err != nil {
 			return err
 		}
-	} else if _, err := tx.Exec(ctx, `UPDATE shell_sessions SET ended_at=$2,end_reason='exit' WHERE box_id=$1 AND ended_at IS NULL`, b.ID, now); err != nil {
+	} else if _, err := tx.Exec(ctx, `UPDATE shell_sessions SET ended_at=$2,end_reason='exit' WHERE pod_id=$1 AND ended_at IS NULL`, b.ID, now); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE boxes SET desired_state='stopped',phase=CASE WHEN phase='queued' AND $3 THEN 'stopped' ELSE 'stopping' END,
+	_, err := tx.Exec(ctx, `UPDATE pods SET desired_state='stopped',phase=CASE WHEN phase='queued' AND $3 THEN 'stopped' ELSE 'stopping' END,
  stopped_at=$2,updated_at=$2 WHERE id=$1`, b.ID, now, b.Host == "")
 	return err
 }
@@ -200,7 +200,7 @@ func (s Store) Resume(ctx context.Context, o Owner, k Key) error {
 			return ErrConflict
 		}
 		now := s.Now()
-		_, err := tx.Exec(ctx, `UPDATE boxes SET generation=generation+1,desired_state='running',phase='queued',last_activity_at=$2,
+		_, err := tx.Exec(ctx, `UPDATE pods SET generation=generation+1,desired_state='running',phase='queued',last_activity_at=$2,
  updated_at=$2,stopped_at=NULL,reminder_sent_at=NULL,idle_warned_at=NULL,snapshot_meta='{}',recovery_status='' WHERE id=$1`, b.ID, now)
 		if err != nil {
 			return err
@@ -222,7 +222,7 @@ func (s Store) Delete(ctx context.Context, o Owner, k Key, manifest string) erro
 		if b.Phase != "stopped" || b.Host != "" && (manifest == "" || manifest != b.Manifest) {
 			return ErrConflict
 		}
-		_, err := tx.Exec(ctx, `UPDATE boxes SET desired_state='deleted',updated_at=$2,
+		_, err := tx.Exec(ctx, `UPDATE pods SET desired_state='deleted',updated_at=$2,
  phase=CASE WHEN $3 THEN 'deleted' ELSE 'removing' END,deleted_at=CASE WHEN $3 THEN $2::timestamptz END WHERE id=$1`, k.ID, s.Now(), b.Host == "")
 		return err
 	})
@@ -252,14 +252,14 @@ func (s Store) connect(ctx context.Context, a binding, k Key, term, action strin
 			return ErrConflict
 		}
 		now := s.Now()
-		if _, err := tx.Exec(ctx, "UPDATE boxes SET last_activity_at=$2,idle_warned_at=NULL WHERE id=$1", k.ID, now); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE pods SET last_activity_at=$2,idle_warned_at=NULL WHERE id=$1", k.ID, now); err != nil {
 			return err
 		}
 		if term != "" {
-			return tx.QueryRow(ctx, `UPDATE box_terminals SET state='attached',caller_host=$4,attached_at=$5,last_activity_at=$5,detached_at=NULL
- WHERE id=$1 AND box_id=$2 AND generation=$3 AND state='detached' RETURNING id::text`, term, k.ID, k.Generation, a.Host, now).Scan(&term)
+			return tx.QueryRow(ctx, `UPDATE pod_terminals SET state='attached',caller_host=$4,attached_at=$5,last_activity_at=$5,detached_at=NULL
+ WHERE id=$1 AND pod_id=$2 AND generation=$3 AND state='detached' RETURNING id::text`, term, k.ID, k.Generation, a.Host, now).Scan(&term)
 		}
-		return tx.QueryRow(ctx, `INSERT INTO box_terminals(account_id,box_id,generation,caller_host,state,attached_at,last_activity_at)
+		return tx.QueryRow(ctx, `INSERT INTO pod_terminals(account_id,pod_id,generation,caller_host,state,attached_at,last_activity_at)
  VALUES($1,$2,$3,$4,'attached',$5,$5) RETURNING id::text`, a.Account, k.ID, k.Generation, a.Host, now).Scan(&term)
 	})
 	return term, err
@@ -269,8 +269,8 @@ func (s Store) Detach(ctx context.Context, o Owner, k Key, term string, exit *in
 	a := o.binding()
 	return s.change(ctx, a, k, "detach", func(tx pgx.Tx, b Status) error {
 		now := s.Now()
-		tag, err := tx.Exec(ctx, `UPDATE box_terminals SET state=CASE WHEN $5::integer IS NULL THEN 'detached' ELSE 'exited' END,
- exit_code=$5,detached_at=$6,last_activity_at=$6 WHERE id=$1 AND box_id=$2 AND generation=$3 AND caller_host=$4 AND state='attached'`,
+		tag, err := tx.Exec(ctx, `UPDATE pod_terminals SET state=CASE WHEN $5::integer IS NULL THEN 'detached' ELSE 'exited' END,
+ exit_code=$5,detached_at=$6,last_activity_at=$6 WHERE id=$1 AND pod_id=$2 AND generation=$3 AND caller_host=$4 AND state='attached'`,
 			term, k.ID, k.Generation, a.Host, exit, now)
 		if err != nil {
 			return err
@@ -278,7 +278,7 @@ func (s Store) Detach(ctx context.Context, o Owner, k Key, term string, exit *in
 		if tag.RowsAffected() != 1 {
 			return ErrConflict
 		}
-		_, err = tx.Exec(ctx, "UPDATE boxes SET last_activity_at=$2,idle_warned_at=NULL WHERE id=$1", b.ID, now)
+		_, err = tx.Exec(ctx, "UPDATE pods SET last_activity_at=$2,idle_warned_at=NULL WHERE id=$1", b.ID, now)
 		return err
 	})
 }

@@ -168,7 +168,7 @@ func (a *app) createBox(w http.ResponseWriter, r *http.Request, actor box.Actor,
 }
 
 func (a *app) syncBoxes(ctx context.Context, actor box.Actor) ([]boxwire.Assignment, error) {
-	if tag, err := a.cfg.DB.Exec(ctx, `UPDATE hosts SET box_ready_at=$2 WHERE name=$1 AND runtime IN ('container','both') AND NOT intermittent`, actor.Host, a.cfg.Now()); err != nil || tag.RowsAffected() != 1 {
+	if tag, err := a.cfg.DB.Exec(ctx, `UPDATE hosts SET pod_ready_at=$2 WHERE name=$1 AND runtime IN ('container','both') AND NOT intermittent`, actor.Host, a.cfg.Now()); err != nil || tag.RowsAffected() != 1 {
 		return nil, box.ErrConflict
 	}
 	disabled, err := fleet.DisabledProviders(ctx, a.cfg.DB)

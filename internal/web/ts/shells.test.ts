@@ -83,7 +83,7 @@ describe("the Shells page", () => {
       (globalThis as Record<string, unknown>).fetch = async (url: string, opts: { body?: string }) => {
         if (url === "/api/sql") {
           const q = String((JSON.parse(opts.body || "{}") as { query?: string }).query);
-          const out = q.includes("shell_approval_status") ? rows.approvals : q.includes("FROM boxes") ? [] : [session(S1), session(S2)];
+          const out = q.includes("shell_approval_status") ? rows.approvals : q.includes("FROM pods") ? [] : [session(S1), session(S2)];
           return { ok: true, status: 200, text: async () => JSON.stringify({ rows: out.map((x) => [x]) }) };
         }
         calls.push(url);

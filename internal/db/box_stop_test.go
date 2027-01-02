@@ -19,7 +19,7 @@ func TestBoxStopTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `UPDATE box_placements SET host='host-a'; UPDATE boxes SET phase='running',storage_path='work'`); err != nil {
+	if _, err := d.Owner.Exec(ctx, `UPDATE pod_placements SET host='host-a'; UPDATE pods SET phase='running',storage_path='work'`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Attach(ctx, a, b.Key, ""); err != nil {
@@ -39,7 +39,7 @@ func TestBoxStopTerminal(t *testing.T) {
 		t.Error("removed without storage inspection")
 	}
 	var recovery string
-	if err := d.Owner.QueryRow(ctx, "SELECT recovery_status FROM boxes WHERE id=$1", b.ID).Scan(&recovery); err != nil || recovery != "storage unavailable" {
+	if err := d.Owner.QueryRow(ctx, "SELECT recovery_status FROM pods WHERE id=$1", b.ID).Scan(&recovery); err != nil || recovery != "storage unavailable" {
 		t.Error("lost storage not flagged", recovery, err)
 	}
 }

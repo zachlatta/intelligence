@@ -19,7 +19,7 @@ func TestBoxCancelResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `UPDATE box_placements SET host='host-a'; UPDATE boxes SET phase='stopped',desired_state='stopped',storage_path='work',snapshot_meta='{"manifest":"old"}'`); err != nil {
+	if _, err := d.Owner.Exec(ctx, `UPDATE pod_placements SET host='host-a'; UPDATE pods SET phase='stopped',desired_state='stopped',storage_path='work',snapshot_meta='{"manifest":"old"}'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Resume(ctx, a, b.Key); err != nil {

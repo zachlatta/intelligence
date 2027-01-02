@@ -45,7 +45,7 @@ func TestBoxHostAccess(t *testing.T) {
 	post(201)
 	read(200)
 	var recorded bool
-	if err := d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT FROM audit a JOIN boxes b ON b.id::text=a.object_id
+	if err := d.Owner.QueryRow(t.Context(), `SELECT EXISTS(SELECT FROM audit a JOIN pods b ON b.id::text=a.object_id
  WHERE a.action='box.create' AND a.actor_id='host-a' AND a.account_id=b.account_id AND a.object_kind='box')`).Scan(&recorded); err != nil || !recorded {
 		t.Fatal("missing host audit", err)
 	}

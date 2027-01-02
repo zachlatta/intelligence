@@ -41,7 +41,7 @@ func TestBoxWorkflowAdapter(t *testing.T) {
 		t.Fatal("foreign run")
 	}
 	var count, epochs int
-	if err := d.Owner.QueryRow(ctx, "SELECT count(*),(SELECT count(*) FROM shell_sessions) FROM box_bookings WHERE host='host-a'").Scan(&count, &epochs); err != nil || count != 1 || epochs != 0 {
+	if err := d.Owner.QueryRow(ctx, "SELECT count(*),(SELECT count(*) FROM shell_sessions) FROM pod_bookings WHERE host='host-a'").Scan(&count, &epochs); err != nil || count != 1 || epochs != 0 {
 		t.Fatalf("bookings %d personal epochs %d %v", count, epochs, err)
 	}
 	if _, err := s.Create(ctx, owner, spec); err != nil {

@@ -2025,7 +2025,8 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
 ### Box ownership
 
 The box store, host sync and runner share one lifecycle for a workspace and
-its container generations. A personal box uses a shell session per generation.
+its container generations. Each box has a row in `pods`. A personal box uses
+one shell session per generation, linked by `shell_sessions.pod_id`.
 A workflow box adopts the scheduler's existing admission and uses the run's
 credentials and broker policy. The host checks the box generation and keeps
 the relay token outside the guest. Workflow boxes allow command execution

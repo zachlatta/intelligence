@@ -59,7 +59,7 @@ type gpu struct {
 func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now time.Time) ([]*host, error) {
 	rows, err := tx.Query(ctx, `SELECT c.host, c.lifecycle, host_availability(h, $3), coalesce(c.arch, ''), c.docker_version, h.ephemeral,
             coalesce(NOT h.intermittent AND NOT h.draining AND h.archived_at IS NULL
-                AND h.stream_id IS NOT NULL AND h.box_ready_at > $3 - interval '1 minute'
+                AND h.stream_id IS NOT NULL AND h.pod_ready_at > $3 - interval '1 minute'
                 AND c.capacity_at IS NOT NULL AND NOT EXISTS (SELECT FROM devbox_instances d WHERE d.host_name=h.name),false),
 			c.labels, c.runtimes, c.capacity_at, c.gpu_error <> '', coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
 			coalesce(c.allocatable_disk, 0), coalesce(c.disk_free, 0), m.mem_available_min IS NOT NULL,
@@ -101,7 +101,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	booked, err := tx.Query(ctx, `SELECT p.host, sum(p.req_cpus), sum(p.req_mem + p.services_mem)::bigint, sum(p.req_disk)::bigint,
 			coalesce(sum(p.req_mem + p.services_mem) FILTER (WHERE p.starting), 0)::bigint,
             count(*) FILTER (WHERE personal AND req_cpus>0)
-		FROM box_bookings p
+		FROM pod_bookings p
 		WHERE p.host = ANY($1)
 		GROUP BY p.host`, names)
 	if err != nil {
@@ -164,7 +164,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		}
 	}
 	gpus, err := tx.Query(ctx, `SELECT h.name, g->>'uuid', (g->>'index')::int AS idx, g->>'model', (g->>'vramBytes')::bigint,
-			EXISTS (SELECT 1 FROM box_bookings p
+			EXISTS (SELECT 1 FROM pod_bookings p
 			        WHERE p.host = h.name AND g->>'uuid' = ANY(p.gpu_uuids))
 		FROM hosts h, jsonb_array_elements(h.gpus) g WHERE h.name = ANY($1) ORDER BY h.name, idx`, names)
 	if err != nil {

@@ -14,7 +14,7 @@ func TestBoxLifecycle(t *testing.T) {
 	d := dbtest.New(t)
 	now := time.Now()
 	dbtest.Reader(t, d, "host-a")
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name,last_seen,stream_id,online_since,runtime,pool,arch,cpus,mem_total,disk_of,disk_total,disk_free,docker_version,capacity_at,box_ready_at)
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name,last_seen,stream_id,online_since,runtime,pool,arch,cpus,mem_total,disk_of,disk_total,disk_free,docker_version,capacity_at,pod_ready_at)
  VALUES ('host-a',$1,gen_random_uuid(),$1::timestamptz-interval '1 hour','container','default','amd64',16,64000000000,'docker',120000000000,110000000000,'27',$1,$1)`, now); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestBoxLifecycle(t *testing.T) {
 	if err := s.Delete(ctx, a, b.Key, ""); err == nil {
 		t.Error("unchecked deletion")
 	}
-	if _, err := d.Owner.Exec(ctx, "UPDATE hosts SET box_ready_at=$1,last_seen=$1,capacity_at=$1", now); err != nil {
+	if _, err := d.Owner.Exec(ctx, "UPDATE hosts SET pod_ready_at=$1,last_seen=$1,capacity_at=$1", now); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Resume(ctx, a, b.Key); err != nil {
