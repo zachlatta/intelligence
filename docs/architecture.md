@@ -45,7 +45,10 @@ One binary, with these commands:
 - `intelligence runner [checkpoint [--out DIR]]`: a V2 run container's command: it clones the run's
   repository, restores its checkpoint, serves its own Paseo daemon to the host on a socket, and
   writes checkpoints (Run containers (V2), below).
-- `intelligence shell [--repo <owner>/<repo>] [--secret <name>]...`: a person's shell in an idle V2 container on their host,
+- `intelligence shell [--repo <owner>/<repo>] [--branch <name>]`: opens a persistent personal box on an available host and
+  attaches to it. `list`, `status`, `attach`, `exec`, `stop`, `resume` and `remove` act on one from any connected host
+  (Personal boxes in `docs/runtime-and-security.md`).
+- `intelligence shell --local [--repo <owner>/<repo>] [--secret <name>]...`: a person's shell in an idle V2 container on their host,
   with the agents ready in it, removed when the shell ends (Shell sessions (V2) in `docs/runtime-and-security.md`).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key. `intelligence workflow input
@@ -598,10 +601,17 @@ The hierarchy is hosts > workspaces > agents:
   revocation) and
   `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
   read-only PDW access, each with a `credentials` row of kind `host_pdw`): Subscription broker, below.
+- Boxes (`internal/box`; Box ownership in `docs/runtime-and-security.md`): `boxes` (each durable workspace: its owner, a
+  person or a workflow run, repository, image, desired state, phase, generation, last activity, and its idle warning,
+  stop and 30-day reminder), `box_placements` (its host, resources and why it waits), `box_containers` (its current
+  generation's container) and `box_terminals` (each terminal or command: who attached from where, state and exit code,
+  never what it showed). The view `box_bookings` is the room that runs and boxes hold on each host, which the scheduler
+  counts. `hosts.box_ready_at` is when a host last said it can run one. Each change of a box is in `audit`, `box.*`,
+  with the calling and the target host and the generation.
 - Run credentials and the agent API gateway (V2; only the run-credential routes below write
   them, and nothing in V1 calls those):
-  `shell_sessions` (each `intelligence shell`: its host, repository, image, start and end; ending one
-  revokes its credential), with the view `shell_approval_status` (what each asked its owner for),
+  `shell_sessions` (each `intelligence shell --local`, and each generation of a personal box (`box_id`, `generation`):
+  its host, repository, image, start and end; ending one revokes its credential), with the view `shell_approval_status` (what each asked its owner for),
   `run_credentials` (each run container's root credential: its run, host, container id, generation, scopes, the token's SHA-256
   only, last heartbeat, idle timeout, hard expiry, suspension, and revocation in `revoked_at` with
   `revoke_reason`; at most one live credential per run; revoking one revokes everything

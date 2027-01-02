@@ -710,7 +710,21 @@ origin (another site's request is refused with 403), and those with a body must 
   is not a published runtime image (`images` of `kind = 'runtime'`: the container-image allowlist, checked
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
-- `intelligence shell`'s routes (Shell sessions (V2) in `docs/runtime-and-security.md`), each with the host key:
+- Personal boxes' routes (Personal boxes in `docs/runtime-and-security.md`), each with the key of a connected permanent
+  host: 403 for a burst devbox, a host with no live stream, or a call from inside a container. Reads are SQL. A host key
+  with the header `X-Box-Read` may send `POST /api/sql` one query, the box list that `intelligence shell list` uses.
+  - `POST /api/boxes` `{"request", "repo", "branch"}` (`request` is a UUID, and the same one again answers with the same box; both
+    others may be empty): 201 with the box, `ID`, `Generation`, `Phase` and the rest. 400 for a bad name, 409 when the GitHub App
+    does not reach the repository or no runtime image is published.
+  - `POST /api/boxes/{id}/stop`, `.../resume` and `.../remove`, each with `{"generation"}`, and for `remove` the `manifest` of the
+    stopped files: 200 `{"accepted": true}`. 409 when the box has changed since or is not in a phase that allows it.
+  - `POST /api/boxes/{id}/attach` `{"generation", "terminal"}` (`terminal` empty for a new one) and `.../exec` `{"generation", "args"}`:
+    201 `{"Token", "Terminal"}`, a ticket for one display that ends in 20 seconds.
+  - `GET /api/boxes/display`: the WebSocket that carries a terminal's binary frames (`internal/boxwire`), for the caller and for
+    the box's host, each with its ticket in `X-Box-Ticket`.
+  - `POST /api/boxes/sync` `{}`: what the calling host should run, stop or remove; it also says that the host can run boxes.
+    `POST /api/boxes/report`: what it found of one (`boxwire.Report`).
+- `intelligence shell --local`'s routes (Shell sessions (V2) in `docs/runtime-and-security.md`), each with the host key:
   - `POST /api/v2/shells` `{"id", "repo", "secrets"}` (empty for none; `id` is a UUID that the host chooses, so that it
     can end a session whose answer it never got): opens a session on the calling host, and asks the
     owner for read-only PDW and each proxy secret that waits for them. 201 `{"id", "image", "repo", "providers",

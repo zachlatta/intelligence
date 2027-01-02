@@ -1,5 +1,5 @@
 -- deploy: overlap (nullable host and session fields, no existing bookings change owner)
--- schema-growth: tables +5, views +1, columns +71, functions +2, triggers +2 (durable workspaces, placement, execution and terminals outlive individual shell credentials)
+-- schema-growth: tables +4, views +1, columns +62, functions +2, triggers +2 (durable workspaces, placement, execution and terminals outlive individual shell credentials)
 ALTER TABLE hosts ADD COLUMN box_ready_at timestamptz;
 CREATE TABLE boxes (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -97,19 +97,6 @@ CREATE TABLE box_terminals (
 );
 CREATE INDEX box_terminal_generation ON box_terminals(box_id,generation);
 
-CREATE TABLE box_events (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    box_id uuid,
-    account_id bigint NOT NULL REFERENCES accounts ON DELETE CASCADE,
-    generation bigint,
-    caller_host text NOT NULL,
-    target_host text NOT NULL DEFAULT '',
-    action text NOT NULL,
-    result text NOT NULL,
-    at timestamptz NOT NULL DEFAULT now(),
-    FOREIGN KEY (account_id,box_id) REFERENCES boxes(account_id,id) ON DELETE CASCADE
-);
-CREATE INDEX box_history ON box_events(box_id,at);
 ALTER TABLE boxes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON boxes FOR SELECT USING (account_id = (SELECT current_account_id()));
 ALTER TABLE box_placements ENABLE ROW LEVEL SECURITY;
@@ -118,8 +105,6 @@ ALTER TABLE box_containers ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON box_containers FOR SELECT USING (account_id = (SELECT current_account_id()));
 ALTER TABLE box_terminals ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON box_terminals FOR SELECT USING (account_id = (SELECT current_account_id()));
-ALTER TABLE box_events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own_rows ON box_events FOR SELECT USING (account_id = (SELECT current_account_id()));
 
 ALTER TABLE shell_sessions ADD COLUMN box_id uuid, ADD COLUMN generation bigint,
     ADD FOREIGN KEY (account_id,box_id) REFERENCES boxes(account_id,id) ON DELETE CASCADE,

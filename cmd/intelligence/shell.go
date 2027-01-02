@@ -18,7 +18,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
-const shellUsage = `usage: intelligence shell [--repo <owner>/<repo>] [--secret <name>]...
+const shellUsage = `usage: intelligence shell --local [--repo <owner>/<repo>] [--secret <name>]...
 
 Opens a shell in a new, idle V2 container on this host, and removes the container when the shell ends.
 Claude Code, Codex and Antigravity are ready in it, through the gateway, with the image's tools and git.
@@ -37,7 +37,7 @@ no stands until you open another. PDW is asked for in every shell, when the acco
            with each / in the name as %2F. Its value never enters the container.
 
 Everything in the container goes when the shell ends, commits that nobody pushed included, and a shell
-cannot push. Input that is not a terminal is run as a script: echo 'make test' | intelligence shell --repo <owner>/<repo>
+cannot push. Input that is not a terminal is run as a script: echo 'make test' | intelligence shell --local --repo <owner>/<repo>
 It exits with the shell's own status.
 `
 

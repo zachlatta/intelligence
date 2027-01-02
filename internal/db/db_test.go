@@ -558,19 +558,19 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
 	rows, err := d.Owner.Query(ctx, `
 		SELECT 'relation ' || relname FROM pg_class
 			WHERE relnamespace = 'public'::regnamespace AND relname ~ 'box'
-              AND relname NOT IN ('boxes','box_bookings','box_placements','box_containers','box_terminals','box_events',
-                'box_history','box_host','box_epoch','box_live_epoch','box_terminal_generation','box_events_id_seq')
+              AND relname NOT IN ('boxes','box_bookings','box_placements','box_containers','box_terminals',
+                'box_host','box_epoch','box_live_epoch','box_terminal_generation')
               AND NOT EXISTS (SELECT FROM pg_index i WHERE i.indexrelid=pg_class.oid AND i.indrelid IN
-                ('boxes'::regclass,'box_placements'::regclass,'box_containers'::regclass,'box_terminals'::regclass,'box_events'::regclass))
+                ('boxes'::regclass,'box_placements'::regclass,'box_containers'::regclass,'box_terminals'::regclass))
 			  AND relname !~ '^(old_)?devbox_(proposals|proposal_status|instances|instance_events|status|budget_alerts|credential_leases|images|quote_defaults|allowed_work|spend_limit)'
 		UNION ALL SELECT 'column ' || c.relname || '.' || a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
 			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v') AND a.attnum > 0 AND a.attname ~ 'box'
-              AND NOT (a.attname='box_id' AND c.relname IN ('shell_sessions','box_placements','box_containers','box_terminals','box_events'))
+              AND NOT (a.attname='box_id' AND c.relname IN ('shell_sessions','box_placements','box_containers','box_terminals'))
               AND NOT (c.relname='hosts' AND a.attname='box_ready_at')
 			  AND c.relname NOT IN ('devbox_proposals', 'devbox_proposal_status', 'devbox_instances', 'devbox_instance_events', 'devbox_status', 'devbox_budget_alerts', 'old_devbox_images', 'devbox_quote_defaults', 'devbox_allowed_work', 'devbox_spend_limits', 'devbox_spend_limit_changes', 'devbox_spend_limit_server', 'devbox_spend_limit_history')
 		UNION ALL SELECT 'constraint ' || conname FROM pg_constraint
 			WHERE connamespace = 'public'::regnamespace AND conname ~ 'box'
-              AND conrelid NOT IN ('boxes'::regclass,'box_placements'::regclass,'box_containers'::regclass,'box_terminals'::regclass,'box_events'::regclass)
+              AND conrelid NOT IN ('boxes'::regclass,'box_placements'::regclass,'box_containers'::regclass,'box_terminals'::regclass)
               AND NOT (conrelid='shell_sessions'::regclass AND conname='shell_sessions_account_id_box_id_fkey')
 			  AND conname !~ '^devbox_(proposals|instances|instance_events|budget_alerts|credential_leases|images|quote_defaults|allowed_work|spend_limits|spend_limit_changes|spend_limit_server)_'
 		UNION ALL SELECT 'policy ' || polname || ': ' || pg_get_expr(polqual, polrelid) FROM pg_policy

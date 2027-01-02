@@ -4,7 +4,7 @@
 //	intelligence host       run on a host: stream its Paseo daemon and its plans' usage to the server, run the server's commands, and stay on its version
 //	intelligence probe      run as root on a Linux host: the eBPF probe that charges each agent's CPU and OOM kills
 //	intelligence workflow   move a workflow run, from its agents on a host (intelligence workflow -h)
-//	intelligence shell      open a shell in an idle V2 container on this host, with the agents ready in it (intelligence shell -h)
+//	intelligence shell      open, list or reattach to a persistent box on an available host (intelligence shell -h); --local opens a temporary one here
 //	intelligence sql        read any Intelligence state with read-only SQL, with this host's key (intelligence sql -h)
 //	intelligence schema     list the tables and views to query; intelligence describe <name>: one's columns
 //	intelligence readme     print the SQL guide: where things live and example queries

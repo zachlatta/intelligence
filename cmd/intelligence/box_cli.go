@@ -35,6 +35,9 @@ Opens a persistent workspace on an available host. Press Ctrl-] to detach.
 Exit ends a terminal. Stop ends access and keeps the files. Resume starts a new session.
 The box can use the account's proxy secrets, read-only warehouse and App repositories.
 Only run trusted code. Git pushes are disabled.
+
+For a temporary shell in a container on this host, or to ask for one secret with --secret,
+see intelligence shell --local -h
 `
 
 type boxCLI struct {
